@@ -1,394 +1,329 @@
 import { useState } from 'react'
-import { useParams } from 'react-router-dom'
-import { ServerCog, Shield, Clock, Info, Server, ServerOff, Pause } from 'lucide-react'
+import { Link, useParams } from 'react-router-dom'
+import { AlertTriangle, ArrowLeft, Clock, Info, RefreshCw, ServerCog, Shield, ShieldAlert } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
+import api from '@lib/api'
+import { formatDate, getApiError, isRecord } from '@lib/api-contracts'
 import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@components/ui/table'
 import { Badge } from '@components/ui/badge'
 import { Button } from '@components/ui/button'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@components/ui/dropdown-menu'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@components/ui/tabs'
-import api from '@lib/api'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@components/ui/table'
+import { PageHeader } from '@components/PageHeader'
+import { ServiceStatusBadge } from '@components/StatusBadge'
+import { EmptyState, ErrorState, LoadingState } from '@components/ui/states'
 
 interface ServiceDetail {
   id: string
   agent_id: string
-  agent_hostname: string
+  agent_hostname?: string | null
+  collected_at: string
+  sequence: number
   name: string
-  display_name: string
-  status: 'RUNNING' | 'STOPPED' | 'PAUSED' | 'START_PENDING' | 'STOP_PENDING' | 'CONTINUE_PENDING' | 'PAUSE_PENDING'
-  start_type: 'AUTO' | 'MANUAL' | 'DISABLED' | 'DELAYED_AUTO'
-  binary_path: string
-  service_type: string
-  dependencies: string[]
-  account: string
-  exe_sha256: string
-  signature_info: {
-    is_signed: boolean
-    signer_name: string
-    issuer_name: string
-    timestamp: string
-    is_trusted: boolean
+  display_name: string | null
+  description: string | null
+  status: string
+  start_type: string
+  pid: number | null
+  binary_path: string | null
+  service_type: string | null
+  dependencies: string[] | null
+  account: string | null
+  exe_sha256: string | null
+}
+
+interface Indicator {
+  label: string
+  detail: string
+  severity: 'warning' | 'review'
+}
+
+function deriveIndicators(service: ServiceDetail): Indicator[] {
+  const indicators: Indicator[] = []
+  const path = service.binary_path?.trim() ?? ''
+  const lower = path.toLowerCase()
+  if (path && /\\(users|temp|tmp|appdata|public|downloads)\\/.test(lower)) {
+    indicators.push({
+      label: 'User-writable executable location',
+      detail: 'The executable path is under a user profile or temporary directory. Standard Windows services normally run from Program Files or System32.',
+      severity: 'warning',
+    })
   }
-  config_audit: {
-    is_path_quoted: boolean
-    has_spaces_in_path: boolean
-    is_unquoted_with_spaces: boolean
-    path_exists: boolean
-    binary_writable_by_user: boolean
-    directory_writable_by_user: boolean
-    binary_owner: string
-    directory_owner: string
-    is_in_writable_location: boolean
-    has_suspicious_name: boolean
-    has_suspicious_binary_name: boolean
+  if (path && /\\users\\public\\/.test(lower)) {
+    indicators.push({
+      label: 'Public profile path',
+      detail: 'The service binary is in a path writable by any local user.',
+      severity: 'warning',
+    })
   }
-  created_at: string
-  updated_at: string
+  if (/^[a-z]:\\[^" ]+ [^" ]+/.test(path) && !path.startsWith('"')) {
+    indicators.push({
+      label: 'Unquoted path containing spaces',
+      detail: 'An unquoted service path with spaces can be interpreted ambiguously by Windows. Confirm the intended executable.',
+      severity: 'warning',
+    })
+  }
+  if (service.account && /localsystem/i.test(service.account) && /\\(users|temp|appdata|public)\\/.test(lower)) {
+    indicators.push({
+      label: 'Privileged account with user-writable binary',
+      detail: 'The service runs as LocalSystem while its executable is in a user-writable location. This combination is a common privilege-escalation pattern.',
+      severity: 'warning',
+    })
+  }
+  if (service.account && /^(\.\\)?[^\\]+$/.test(service.account) && !/localsystem|localservice|networkservice|nt authority|nt service/i.test(service.account)) {
+    indicators.push({
+      label: 'Custom service account',
+      detail: `The service uses the account "${service.account}". Verify that this account is expected and has only the required privileges.`,
+      severity: 'review',
+    })
+  }
+  const normalizedStartType = service.start_type?.toLowerCase()
+  const normalizedStatus = service.status?.toLowerCase()
+  if ((normalizedStartType === 'auto' || normalizedStartType === 'automatic') && normalizedStatus === 'stopped') {
+    indicators.push({
+      label: 'Automatic service not running',
+      detail: 'The service is configured to start automatically but is currently stopped. This may be normal during maintenance or may indicate a failed start.',
+      severity: 'review',
+    })
+  }
+  return indicators
+}
+
+function Detail({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</dt>
+      <dd className="mt-1 break-words text-sm">{children}</dd>
+    </div>
+  )
 }
 
 export function ServiceInvestigationPage() {
   const { id } = useParams<{ id: string }>()
-  const [activeTab, setActiveTab] = useState<string>('overview')
+  const [activeTab, setActiveTab] = useState('overview')
 
-  const { data: service, isLoading } = useQuery<ServiceDetail>({
+  const serviceQuery = useQuery<ServiceDetail>({
     queryKey: ['service', 'detail', id],
-    queryFn: async () => {
-      const response = await api.get(`/api/v1/services/${id}`)
-      return response.data
-    },
-    enabled: !!id,
+    queryFn: async () => (await api.get(`/api/v1/telemetry/services/${id}`)).data,
+    enabled: Boolean(id),
+    refetchInterval: 30_000,
+    retry: 1,
   })
 
-  if (isLoading) {
-    return (
-      <div className="flex h-screen items-center justify-center">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
-      </div>
-    )
-  }
+  const service = serviceQuery.data
 
+  if (serviceQuery.isLoading) return <LoadingState label="Loading service telemetry…" className="min-h-[50vh]" />
+  if (serviceQuery.isError) {
+    return <ErrorState title="Service unavailable" message={getApiError(serviceQuery.error)} onRetry={() => void serviceQuery.refetch()} className="min-h-[50vh]" />
+  }
   if (!service) {
     return (
-      <div className="flex h-screen items-center justify-center">
-        <Card className="w-full max-w-md mx-auto">
-          <CardContent className="text-center py-8">
-            <ServerCog className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Service Not Found</h2>
-            <p className="mt-2 text-muted-foreground">The service you're looking for doesn't exist or has been removed.</p>
-            <Button className="mt-4" onClick={() => window.history.back()}>Go Back</Button>
-          </CardContent>
-        </Card>
-      </div>
+      <EmptyState
+        icon={<ServerCog className="h-10 w-10" />}
+        title="Service not found"
+        description="This service telemetry record is no longer available."
+        action={
+          <Button asChild variant="outline">
+            <Link to="/services">
+              <ArrowLeft className="mr-2 h-4 w-4" /> Back to services
+            </Link>
+          </Button>
+        }
+        className="min-h-[50vh]"
+      />
     )
   }
 
-  const serviceData = service
+  const indicators = deriveIndicators(service)
+  const dependencies = Array.isArray(service.dependencies) ? service.dependencies : []
+  const raw = isRecord(service) ? service : {}
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">Service Investigation</h1>
-          <p className="text-muted-foreground">Investigate service details and configuration</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Badge variant="outline" className="text-sm">
-            <ServerCog className="mr-2 h-4 w-4" />
-            {serviceData.display_name || serviceData.name}
-          </Badge>
-        </div>
+    <div>
+      <div className="mb-4">
+        <Button asChild variant="ghost" size="sm">
+          <Link to="/services">
+            <ArrowLeft className="mr-2 h-4 w-4" /> Services
+          </Link>
+        </Button>
       </div>
 
-      <Tabs value={activeTab} onValueChange={(value: string) => setActiveTab(value as 'overview' | 'config' | 'security' | 'history')} className="mb-4">
-        <TabsList className="grid w-full grid-cols-4">
-          <TabsTrigger value="overview"><Info className="mr-2 h-4 w-4" /> Overview</TabsTrigger>
-          <TabsTrigger value="config"><ServerCog className="mr-2 h-4 w-4" /> Configuration</TabsTrigger>
-          <TabsTrigger value="security"><Shield className="mr-2 h-4 w-4" /> Security</TabsTrigger>
-          <TabsTrigger value="history"><Clock className="mr-2 h-4 w-4" /> History</TabsTrigger>
+      <PageHeader
+        title={service.display_name || service.name}
+        description={`Service telemetry from ${service.agent_hostname ?? service.agent_id}`}
+        meta={
+          <>
+            <ServiceStatusBadge status={service.status} />
+            <Badge className="badge-info">{service.start_type}</Badge>
+            <span>Collected {formatDate(service.collected_at)}</span>
+          </>
+        }
+        actions={
+          <Button variant="outline" size="sm" onClick={() => void serviceQuery.refetch()} disabled={serviceQuery.isFetching}>
+            <RefreshCw className={`mr-2 h-4 w-4 ${serviceQuery.isFetching ? 'animate-spin' : ''}`} /> Refresh
+          </Button>
+        }
+      />
+
+      <Tabs value={activeTab} onValueChange={setActiveTab}>
+        <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1">
+          <TabsTrigger value="overview">
+            <Info className="mr-2 h-4 w-4" /> Overview
+          </TabsTrigger>
+          <TabsTrigger value="security">
+            <Shield className="mr-2 h-4 w-4" /> Security review
+          </TabsTrigger>
+          <TabsTrigger value="raw">
+            <Clock className="mr-2 h-4 w-4" /> Raw telemetry
+          </TabsTrigger>
         </TabsList>
 
-        <TabsContent value="overview" className="space-y-6">
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium">Service Name</CardTitle>
+        <TabsContent value="overview" className="space-y-4">
+          <div className="grid gap-4 lg:grid-cols-3">
+            <Card className="lg:col-span-2">
+              <CardHeader>
+                <CardTitle className="text-base">Service configuration</CardTitle>
               </CardHeader>
               <CardContent>
-                <div className="text-2xl font-bold">{service.name}</div>
-                <p className="text-xs text-muted-foreground">{service.display_name}</p>
+                <dl className="grid gap-4 sm:grid-cols-2">
+                  <Detail label="Service name">
+                    <code className="font-mono text-xs">{service.name}</code>
+                  </Detail>
+                  <Detail label="Display name">{service.display_name ?? '—'}</Detail>
+                  <Detail label="State">
+                    <ServiceStatusBadge status={service.status} />
+                  </Detail>
+                  <Detail label="Startup type">{service.start_type}</Detail>
+                  <Detail label="Service account">{service.account ?? 'Not reported'}</Detail>
+                  <Detail label="Process ID">{service.pid ?? 'Not running'}</Detail>
+                  <Detail label="Service type">{service.service_type ?? '—'}</Detail>
+                  <Detail label="Telemetry sequence">{service.sequence}</Detail>
+                  <Detail label="Endpoint">{service.agent_hostname ?? service.agent_id}</Detail>
+                  <Detail label="Last collected">{formatDate(service.collected_at)}</Detail>
+                  <Detail label="Description">
+                    <span className="text-muted-foreground">{service.description ?? 'No description provided by the service.'}</span>
+                  </Detail>
+                  <Detail label="Dependencies">
+                    {dependencies.length ? (
+                      <span className="flex flex-wrap gap-1">
+                        {dependencies.map((dependency) => (
+                          <Badge key={dependency} className="badge-info">
+                            {dependency}
+                          </Badge>
+                        ))}
+                      </span>
+                    ) : (
+                      'None reported'
+                    )}
+                  </Detail>
+                </dl>
               </CardContent>
             </Card>
+
             <Card>
-              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium">Status</CardTitle>
+              <CardHeader>
+                <CardTitle className="text-base">Executable</CardTitle>
               </CardHeader>
-              <CardContent>
-                {getStatusBadge(service.status)}
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium">Start Type</CardTitle>
-              </CardHeader>
-              <CardContent>
-                {getStartTypeBadge(service.start_type)}
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium">Account</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <span className="text-sm font-mono">{service.account}</span>
+              <CardContent className="space-y-3">
+                <div>
+                  <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Binary path</p>
+                  <code className="mt-1 block break-all rounded bg-muted p-2 text-xs">{service.binary_path ?? 'Not reported'}</code>
+                </div>
+                <div>
+                  <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">SHA-256</p>
+                  <code className="mt-1 block break-all rounded bg-muted p-2 font-mono text-xs">{service.exe_sha256 ?? 'Not collected'}</code>
+                </div>
+                <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-muted-foreground">
+                  The telemetry API does not provide Authenticode signer or file-reputation data for services. No signature claim is shown here.
+                </div>
               </CardContent>
             </Card>
           </div>
+        </TabsContent>
 
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-            <Card>
-              <CardHeader>
-                <CardTitle>Binary Path</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <code className="text-xs text-muted-foreground break-all">{service.binary_path}</code>
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>Service Type</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <Badge variant="outline">{service.service_type}</Badge>
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>Dependencies</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="flex flex-wrap gap-1">
-                  {service.dependencies.map((dep, i) => (
-                    <Badge key={i} variant="outline" className="text-xs">{dep}</Badge>
+        <TabsContent value="security" className="space-y-4">
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">Configuration indicators</CardTitle>
+            </CardHeader>
+            <CardContent>
+              {indicators.length === 0 ? (
+                <EmptyState
+                  icon={<Shield className="h-10 w-10 text-emerald-500" />}
+                  title="No configuration indicators"
+                  description="The checks on this page did not flag the reported path, account or start configuration. This is not a guarantee that the service is benign; review endpoint alerts for detection evidence."
+                />
+              ) : (
+                <div className="space-y-3">
+                  {indicators.map((indicator) => (
+                    <div
+                      key={indicator.label}
+                      className={`rounded-md border p-4 ${indicator.severity === 'warning' ? 'border-amber-500/40 bg-amber-500/5' : 'border-border bg-muted/30'}`}
+                    >
+                      <div className="flex items-start gap-3">
+                        <ShieldAlert className={`mt-0.5 h-4 w-4 shrink-0 ${indicator.severity === 'warning' ? 'text-amber-500' : 'text-muted-foreground'}`} />
+                        <div>
+                          <p className="text-sm font-medium">{indicator.label}</p>
+                          <p className="mt-1 text-sm text-muted-foreground">{indicator.detail}</p>
+                          <Badge className={indicator.severity === 'warning' ? 'badge-high mt-2' : 'badge-info mt-2'}>
+                            {indicator.severity === 'warning' ? 'Review recommended' : 'Context to verify'}
+                          </Badge>
+                        </div>
+                      </div>
+                    </div>
                   ))}
                 </div>
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>SHA256</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <code className="font-mono text-xs">{service.exe_sha256 || 'N/A'}</code>
-              </CardContent>
-            </Card>
-          </div>
+              )}
+              <div className="mt-4 rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
+                These indicators are derived in the browser from the service path, account and state returned by the telemetry API. They are
+                configuration observations, not detection-engine findings. Confirm them against the executable, its signature and related alerts
+                before taking action.
+              </div>
+            </CardContent>
+          </Card>
         </TabsContent>
 
-        <TabsContent value="config" className="space-y-6">
+        <TabsContent value="raw">
           <Card>
             <CardHeader>
-              <CardTitle>Service Configuration</CardTitle>
+              <CardTitle className="text-base">Raw service telemetry</CardTitle>
             </CardHeader>
             <CardContent>
-              <div className="grid gap-4 md:grid-cols-2">
-                <div>
-                  <div className="text-sm font-medium text-muted-foreground">Binary Path</div>
-                  <div className="font-mono text-sm break-all">{service.binary_path}</div>
-                </div>
-                <div>
-                  <div className="text-sm font-medium text-muted-foreground">Service Type</div>
-                  <div>{service.service_type}</div>
-                </div>
-                <div>
-                  <div className="text-sm font-medium text-muted-foreground">Start Type</div>
-                  <div>{getStartTypeBadge(service.start_type)}</div>
-                </div>
-                <div>
-                  <div className="text-sm font-medium text-muted-foreground">Account</div>
-                  <div>{service.account}</div>
-                </div>
-                <div>
-                  <div className="text-sm font-medium text-muted-foreground">Dependencies</div>
-                  <div>
-                    <div className="flex flex-wrap gap-1">
-                      {service.dependencies.map((dep, i) => (
-                        <Badge key={i} variant="outline" className="text-xs">{dep}</Badge>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-                <div>
-                  <div className="text-sm font-medium text-muted-foreground">SHA256</div>
-                  <div className="font-mono text-xs">{service.exe_sha256 || 'N/A'}</div>
-                </div>
+              <div className="table-container">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Field</TableHead>
+                      <TableHead>Value</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {Object.entries(raw).map(([key, value]) => (
+                      <TableRow key={key}>
+                        <TableCell className="font-mono text-xs">{key}</TableCell>
+                        <TableCell className="max-w-3xl">
+                          <code className="block whitespace-pre-wrap break-all text-xs text-muted-foreground">
+                            {value === null || value === undefined ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value)}
+                          </code>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
               </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="security" className="space-y-6">
-          <Card>
-            <CardHeader>
-              <CardTitle>Security Audit</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="grid gap-4 md:grid-cols-2">
-                <div className="space-y-2">
-                  <div className="text-sm font-medium">Path Quoted</div>
-                  <div>{service.config_audit.is_path_quoted ? (
-                    <Badge className="badge-success">Yes</Badge>
-                  ) : (
-                    <Badge className="badge-destructive">No</Badge>
-                  )}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Has Spaces in Path</div>
-                  <div>{service.config_audit.has_spaces_in_path ? (
-                    <Badge className="badge-destructive">Yes</Badge>
-                  ) : (
-                    <Badge className="badge-success">No</Badge>
-                  )}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Unquoted with Spaces</div>
-                  <div>{service.config_audit.is_unquoted_with_spaces ? (
-                    <Badge className="badge-destructive">Yes - Risk</Badge>
-                  ) : (
-                    <Badge className="badge-success">No</Badge>
-                  )}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Path Exists</div>
-                  <div>{service.config_audit.path_exists ? (
-                    <Badge className="badge-success">Yes</Badge>
-                  ) : (
-                    <Badge className="badge-destructive">No - Missing</Badge>
-                  )}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Binary Writable by User</div>
-                  <div>{service.config_audit.binary_writable_by_user ? (
-                    <Badge className="badge-destructive">Yes - Risk</Badge>
-                  ) : (
-                    <Badge className="badge-success">No</Badge>
-                  )}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Directory Writable by User</div>
-                  <div>{service.config_audit.directory_writable_by_user ? (
-                    <Badge className="badge-destructive">Yes - Risk</Badge>
-                  ) : (
-                    <Badge className="badge-success">No</Badge>
-                  )}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Binary Owner</div>
-                  <div className="font-mono text-sm">{service.config_audit.binary_owner}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Directory Owner</div>
-                  <div className="font-mono text-sm">{service.config_audit.directory_owner}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Suspicious Name</div>
-                  <div>{service.config_audit.has_suspicious_name ? (
-                    <Badge className="badge-destructive">Yes - Risk</Badge>
-                  ) : (
-                    <Badge className="badge-success">No</Badge>
-                  )}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Suspicious Binary Name</div>
-                  <div>{service.config_audit.has_suspicious_binary_name ? (
-                    <Badge className="badge-destructive">Yes - Risk</Badge>
-                  ) : (
-                    <Badge className="badge-success">No</Badge>
-                  )}</div>
-                </div>
+              <div className="mt-4 flex items-start gap-2 text-xs text-muted-foreground">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <p>
+                  The backend exposes the latest service telemetry record, not a configuration-change history. Historical changes cannot be
+                  reconstructed from this API.
+                </p>
               </div>
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <CardTitle>Digital Signature</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="grid gap-4 md:grid-cols-2">
-                <div className="space-y-2">
-                  <div className="text-sm font-medium">Signed</div>
-                  <div>{service.signature_info.is_signed ? (
-                    <Badge className="badge-success">Yes</Badge>
-                  ) : (
-                    <Badge className="badge-destructive">No</Badge>
-                  )}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Trusted</div>
-                  <div>{service.signature_info.is_trusted ? (
-                    <Badge className="badge-success">Yes</Badge>
-                  ) : (
-                    <Badge className="badge-destructive">No</Badge>
-                  )}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Signer</div>
-                  <div className="text-sm">{service.signature_info.signer_name || 'N/A'}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Issuer</div>
-                  <div className="text-sm">{service.signature_info.issuer_name || 'N/A'}</div>
-                </div>
-                <div className="space-y-2">
-                  <div className="text-sm font-medium text-muted-foreground">Timestamp</div>
-                  <div className="text-sm">{service.signature_info.timestamp ? formatDate(service.signature_info.timestamp) : 'N/A'}</div>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="history" className="space-y-6">
-          <Card>
-            <CardHeader>
-              <CardTitle>Configuration History</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <p className="text-muted-foreground text-center py-8">Configuration history tracking coming soon</p>
             </CardContent>
           </Card>
         </TabsContent>
       </Tabs>
     </div>
   )
-}
-
-function getStatusBadge(status: string) {
-  switch (status) {
-    case 'RUNNING':
-      return <Badge className="badge-success"><Server className="mr-1 h-3 w-3" /> Running</Badge>
-    case 'STOPPED':
-      return <Badge className="badge-offline"><ServerOff className="mr-1 h-3 w-3" /> Stopped</Badge>
-    case 'PAUSED':
-      return <Badge className="badge-stale"><Pause className="mr-1 h-3 w-3" /> Paused</Badge>
-    default:
-      return <Badge>{status}</Badge>
-  }
-}
-
-function getStartTypeBadge(type: string) {
-  const colors: Record<string, string> = {
-    AUTO: 'badge-success',
-    DELAYED_AUTO: 'badge-success',
-    MANUAL: 'badge-stale',
-    DISABLED: 'badge-offline',
-  }
-  return <Badge className={colors[type] || 'badge-info'}>{type}</Badge>
-}
-
-function formatDate(date: string) {
-  return new Date(date).toLocaleString()
 }
 
 export default ServiceInvestigationPage

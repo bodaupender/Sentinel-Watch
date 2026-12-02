@@ -1,248 +1,283 @@
-import { useState } from 'react'
-import { Server, Search, Filter, FilterX, Wifi, WifiOff, AlertCircle, MoreHorizontal, Download, Shield, Cpu, ServerCog, ChevronLeft, ChevronRight } from 'lucide-react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useMemo, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  ChevronRight,
+  Server,
+  ShieldAlert,
+} from 'lucide-react'
+import { useQuery } from '@tanstack/react-query'
+import api from '@lib/api'
+import { formatDate, formatNumber, formatRelative, getApiError, toPageResult } from '@lib/api-contracts'
 import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@components/ui/table'
 import { Input } from '@components/ui/input'
-import { Badge } from '@components/ui/badge'
 import { Button } from '@components/ui/button'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@components/ui/dropdown-menu'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
-import { cn } from '@lib/utils'
-import api from '@lib/api'
+import { PageHeader } from '@components/PageHeader'
+import { EndpointStatusBadge } from '@components/StatusBadge'
+import { EmptyState, ErrorState, LoadingState } from '@components/ui/states'
 import { EnrollAgentHelp } from '@components/EnrollAgentHelp'
-import { formatDate } from '@lib/utils'
 
-interface AgentDetail {
+export interface Agent {
   id: string
   hostname: string
   machine_guid: string
   os_version: string
   agent_version: string
-  ip_address: string
-  status: 'online' | 'offline' | 'stale' | 'unregistered'
-  last_seen: string
-  last_heartbeat: string
+  ip_address: string | null
+  status: 'online' | 'offline' | 'stale' | 'unregistered' | string
+  last_seen: string | null
+  last_heartbeat: string | null
   config_version: number
-  tags: string
-  health_data: {
-    cpu_percent: number
-    memory_mb: number
-    memory_percent: number
-    disk_free_gb: number
-    disk_total_gb: number
-    network_bytes_sent: number
-    network_bytes_recv: number
-    queue_depth: number
-    batches_sent: number
-    batches_failed: number
-    events_sent: number
-    events_rejected: number
-    last_heartbeat: string
-    last_config_poll: string
-  }
-  health_alerts: string[]
+  tags: string | null
+  created_at: string
+  updated_at: string
 }
 
-interface AgentListResponse {
-  data: AgentDetail[]
-  total: number
-  page: number
-  page_size: number
-  total_pages: number
+type SortKey = 'hostname' | 'last_seen' | 'status' | 'os_version'
+
+function SortableHead({
+  label,
+  column,
+  sort,
+  order,
+  onSort,
+}: {
+  label: string
+  column: SortKey
+  sort: SortKey
+  order: 'asc' | 'desc'
+  onSort: (column: SortKey) => void
+}) {
+  const active = sort === column
+  return (
+    <TableHead>
+      <button
+        type="button"
+        onClick={() => onSort(column)}
+        className="inline-flex items-center gap-1 font-medium hover:text-foreground"
+        aria-label={`Sort by ${label}`}
+      >
+        {label}
+        {active ? (
+          order === 'asc' ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />
+        ) : (
+          <ArrowUpDown className="h-3.5 w-3.5 opacity-40" />
+        )}
+      </button>
+    </TableHead>
+  )
 }
 
 export function EndpointManagementPage() {
-  const [search, setSearch] = useState('')
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(50)
-  const [sort, setSort] = useState<'last_seen' | 'hostname' | 'status' | 'os_version'>('last_seen')
+  const [searchParams, setSearchParams] = useSearchParams()
+  const [search, setSearch] = useState(searchParams.get('search') ?? '')
+  const [statusFilter, setStatusFilter] = useState(searchParams.get('status') ?? 'all')
+  const [sort, setSort] = useState<SortKey>('last_seen')
   const [order, setOrder] = useState<'asc' | 'desc'>('desc')
-  const [statusFilter, setStatusFilter] = useState('all')
+  const [page, setPage] = useState(1)
+  const pageSize = 25
 
-  const { data: agentsResponse, isLoading, error } = useQuery<AgentListResponse>({
-    queryKey: ['agents', page, pageSize, sort, order, statusFilter],
+  // Keep shareable query-string links working without re-fetching on every keystroke.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const next = new URLSearchParams()
+      if (search.trim()) next.set('search', search.trim())
+      if (statusFilter !== 'all') next.set('status', statusFilter)
+      setSearchParams(next, { replace: true })
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [search, statusFilter, setSearchParams])
+
+  useEffect(() => setPage(1), [search, statusFilter, sort, order])
+
+  const agentsQuery = useQuery({
+    queryKey: ['agents', 'inventory', page, pageSize, search.trim(), statusFilter, sort, order],
     queryFn: async () => {
       const params = new URLSearchParams({
-        page: page.toString(),
-        limit: pageSize.toString(),
+        page: String(page),
+        limit: String(pageSize),
         sort,
         order,
-        ...(statusFilter !== 'all' && { status: statusFilter }),
       })
-      const response = await api.get<AgentListResponse>(`/api/v1/agents?${params.toString()}`)
-      return response.data
+      if (search.trim()) params.set('search', search.trim())
+      if (statusFilter !== 'all') params.set('status', statusFilter)
+      const payload = (await api.get(`/api/v1/agents?${params.toString()}`)).data
+      return toPageResult<Agent>(payload, page, pageSize)
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
+    placeholderData: (previous) => previous,
+    refetchInterval: 30_000,
   })
 
-  const filteredAgents = agentsResponse?.data || []
+  const result = agentsQuery.data
+  const agents = useMemo(() => result?.data ?? [], [result])
 
-  const handleSort = (column: typeof sort) => {
-    if (sort === column) {
-      setOrder(order === 'asc' ? 'desc' : 'asc')
-    } else {
+  const handleSort = (column: SortKey) => {
+    if (sort === column) setOrder((current) => (current === 'asc' ? 'desc' : 'asc'))
+    else {
       setSort(column)
-      setOrder('asc')
+      setOrder(column === 'hostname' ? 'asc' : 'desc')
     }
   }
 
-  const getStatusBadge = (status: string) => {
-    switch (status) {
-      case 'online':
-        return <Badge className="badge-online"><Wifi className="mr-1 h-3 w-3" /> Online</Badge>
-      case 'offline':
-        return <Badge className="badge-offline"><WifiOff className="mr-1 h-3 w-3" /> Offline</Badge>
-      case 'stale':
-        return <Badge className="badge-stale"><AlertCircle className="mr-1 h-3 w-3" /> Stale</Badge>
-      case 'unregistered':
-        return <Badge className="badge-offline">Unregistered</Badge>
-      default:
-        return <Badge>{status}</Badge>
-    }
-  }
-
-  if (isLoading) {
-    return (
-      <div className="flex h-screen items-center justify-center">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
-      </div>
-    )
-  }
+  const totalLabel = result?.total !== null && result?.total !== undefined ? formatNumber(result.total) : `${agents.length}+`
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">Endpoint Management</h1>
-          <p className="text-muted-foreground">Manage and monitor enrolled endpoints</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <EnrollAgentHelp />
-        </div>
-      </div>
+    <div>
+      <PageHeader
+        title="Endpoints"
+        description="Enrolled Windows endpoints, agent connectivity and last-seen telemetry."
+        meta={
+          <>
+            <span>Connectivity is derived from agent heartbeats</span>
+            <span aria-hidden="true">·</span>
+            <span>Refreshes every 30 seconds</span>
+          </>
+        }
+        actions={<EnrollAgentHelp />}
+      />
 
       <Card>
         <CardHeader>
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <CardTitle>Enrolled Agents ({agentsResponse?.data?.length || 0})</CardTitle>
-            <div className="flex items-center gap-2">
-              <div className="relative w-64">
-                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+            <CardTitle className="text-base">Endpoint inventory ({totalLabel})</CardTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-full sm:w-72">
+                <Server className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
-                  placeholder="Search agents..."
+                  aria-label="Search endpoints"
+                  placeholder="Search hostname…"
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  className="pl-10"
+                  onChange={(event) => setSearch(event.target.value)}
+                  className="pl-9"
                 />
               </div>
-              <select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="flex h-10 w-40 items-center rounded-md border border-input bg-background px-3 py-2 text-sm"
-              >
-                <option value="all">All Status</option>
-                <option value="online">Online</option>
-                <option value="offline">Offline</option>
-                <option value="stale">Stale</option>
-              </select>
+              <Select value={statusFilter} onValueChange={setStatusFilter}>
+                <SelectTrigger className="w-44" aria-label="Filter by connectivity">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All connectivity</SelectItem>
+                  <SelectItem value="online">Online</SelectItem>
+                  <SelectItem value="stale">Degraded (stale)</SelectItem>
+                  <SelectItem value="offline">Offline</SelectItem>
+                  <SelectItem value="unregistered">Unregistered</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
           </div>
         </CardHeader>
         <CardContent>
-          <div className="table-container">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead onClick={() => handleSort('hostname')}>Hostname</TableHead>
-                  <TableHead>IP Address</TableHead>
-                  <TableHead>OS</TableHead>
-                  <TableHead>Version</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Last Seen</TableHead>
-                  <TableHead>Tags</TableHead>
-                  <TableHead className="text-right">Actions</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {filteredAgents.map((agent) => (
-                  <TableRow key={agent.id}>
-                    <TableCell className="font-medium">{agent.hostname}</TableCell>
-                    <TableCell>{agent.ip_address || 'N/A'}</TableCell>
-                    <TableCell>{agent.os_version}</TableCell>
-                    <TableCell>{agent.agent_version}</TableCell>
-                    <TableCell>{getStatusBadge(agent.status)}</TableCell>
-                    <TableCell>{formatRelativeTime(agent.last_seen)}</TableCell>
-                    <TableCell>
-                      <span className="text-sm text-muted-foreground">{agent.tags || '—'}</span>
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon" className="h-8 w-8">
-                            <MoreHorizontal className="h-4 w-4" />
+          {agentsQuery.isLoading ? (
+            <LoadingState label="Loading endpoint inventory…" />
+          ) : agentsQuery.isError ? (
+            <ErrorState message={getApiError(agentsQuery.error)} onRetry={() => void agentsQuery.refetch()} />
+          ) : agents.length === 0 ? (
+            <EmptyState
+              icon={<Server className="h-10 w-10" />}
+              title={search || statusFilter !== 'all' ? 'No endpoints match these filters' : 'No endpoints enrolled'}
+              description={
+                search || statusFilter !== 'all'
+                  ? 'Adjust the search term or connectivity filter to see more of the inventory.'
+                  : 'Install the SentinelWatch Windows agent and enroll it with a valid token. Endpoint records appear here after registration.'
+              }
+              action={!search && statusFilter === 'all' ? <EnrollAgentHelp /> : undefined}
+            />
+          ) : (
+            <>
+              <div className="table-container">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <SortableHead label="Hostname" column="hostname" sort={sort} order={order} onSort={handleSort} />
+                      <TableHead>IP address</TableHead>
+                      <SortableHead label="Operating system" column="os_version" sort={sort} order={order} onSort={handleSort} />
+                      <TableHead>Agent</TableHead>
+                      <SortableHead label="Connectivity" column="status" sort={sort} order={order} onSort={handleSort} />
+                      <SortableHead label="Last seen" column="last_seen" sort={sort} order={order} onSort={handleSort} />
+                      <TableHead>Registered</TableHead>
+                      <TableHead className="text-right">Details</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {agents.map((agent) => (
+                      <TableRow key={agent.id}>
+                        <TableCell>
+                          <Link to={`/endpoints/${agent.id}`} className="font-medium hover:text-primary hover:underline">
+                            {agent.hostname}
+                          </Link>
+                          <p className="font-mono text-[11px] text-muted-foreground">{agent.id.slice(0, 8)}…</p>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs">{agent.ip_address ?? '—'}</TableCell>
+                        <TableCell className="max-w-[240px]">
+                          <span className="block truncate text-sm" title={agent.os_version}>
+                            {agent.os_version}
+                          </span>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs">{agent.agent_version}</TableCell>
+                        <TableCell>
+                          <EndpointStatusBadge status={agent.status} />
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap text-sm">
+                          {agent.last_seen ? (
+                            <span title={formatDate(agent.last_seen)}>{formatRelative(agent.last_seen)}</span>
+                          ) : (
+                            <span className="text-muted-foreground">Never</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
+                          {formatDate(agent.created_at)}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Button asChild variant="ghost" size="sm">
+                            <Link to={`/endpoints/${agent.id}`} aria-label={`Open ${agent.hostname}`}>
+                              Open <ChevronRight className="ml-1 h-4 w-4" />
+                            </Link>
                           </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          <DropdownMenuItem>View Details</DropdownMenuItem>
-                          <DropdownMenuItem>View Processes</DropdownMenuItem>
-                          <DropdownMenuItem>View Services</DropdownMenuItem>
-                          <DropdownMenuItem>View Alerts</DropdownMenuItem>
-                          <DropdownMenuItem className="text-destructive">Unenroll</DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-          <div className="flex items-center justify-between mt-4">
-            <p className="text-sm text-muted-foreground">
-              Showing {(page - 1) * pageSize + 1} to {Math.min(page * pageSize, agentsResponse?.total || 0)} of {agentsResponse?.total || 0} results
-            </p>
-            <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page === 1}>
-                <ChevronLeft className="h-4 w-4" />
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => setPage(p => p + 1)} disabled={page >= (agentsResponse?.total_pages || 1)}>
-                <ChevronRight className="h-4 w-4" />
-              </Button>
-            </div>
-          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+
+              <div className="mt-4 flex flex-col gap-3 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+                <p>
+                  {result?.total !== null && result?.total !== undefined
+                    ? `Showing ${(page - 1) * pageSize + 1}–${Math.min(page * pageSize, result.total)} of ${formatNumber(result.total)} endpoints`
+                    : `Showing ${agents.length} endpoints on this page`}
+                  {agentsQuery.isFetching && ' · refreshing…'}
+                </p>
+                <div className="flex items-center gap-2">
+                  <Button variant="outline" size="sm" onClick={() => setPage((value) => Math.max(1, value - 1))} disabled={!result?.hasPreviousPage || agentsQuery.isFetching}>
+                    Previous
+                  </Button>
+                  <span className="px-1 text-xs">Page {page}{result?.totalPages ? ` of ${result.totalPages}` : ''}</span>
+                  <Button variant="outline" size="sm" onClick={() => setPage((value) => value + 1)} disabled={!result?.hasNextPage || agentsQuery.isFetching}>
+                    Next
+                  </Button>
+                </div>
+              </div>
+            </>
+          )}
         </CardContent>
       </Card>
+
+      {!agentsQuery.isLoading && !agentsQuery.isError && agents.length > 0 && (
+        <div className="mt-4 flex items-start gap-2 rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <p>
+            <strong className="font-medium text-foreground">Connectivity is not inferred from registration.</strong> Online means a heartbeat was
+            received within three minutes; degraded means the last heartbeat is between three and fifteen minutes old. Older or missing
+            heartbeats are shown as offline. Open an endpoint to inspect its reported health and telemetry.
+          </p>
+        </div>
+      )}
     </div>
   )
-}
-
-function getStatusBadge(status: string) {
-  switch (status) {
-    case 'online':
-      return <Badge className="badge-online"><Wifi className="mr-1 h-3 w-3" /> Online</Badge>
-    case 'offline':
-      return <Badge className="badge-offline"><WifiOff className="mr-1 h-3 w-3" /> Offline</Badge>
-    case 'stale':
-      return <Badge className="badge-stale"><AlertCircle className="mr-1 h-3 w-3" /> Stale</Badge>
-    default:
-      return <Badge>{status}</Badge>
-  }
-}
-
-function formatRelativeTime(dateString: string) {
-  const date = new Date(dateString)
-  const now = new Date()
-  const diffMs = now.getTime() - date.getTime()
-  const diffSecs = Math.floor(diffMs / 1000)
-  const diffMins = Math.floor(diffSecs / 60)
-  const diffHours = Math.floor(diffMins / 60)
-  const diffDays = Math.floor(diffHours / 24)
-
-  if (diffSecs < 60) return 'just now'
-  if (diffMins < 60) return `${diffMins}m ago`
-  if (diffHours < 24) return `${diffHours}h ago`
-  if (diffDays < 7) return `${diffDays}d ago`
-  return new Date(dateString).toLocaleDateString()
 }
 
 export default EndpointManagementPage

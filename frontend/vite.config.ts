@@ -2,6 +2,12 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'path'
 
+// Development API target. Override with VITE_DEV_API_TARGET when the backend
+// runs on a non-default port (scripts/dev-start.sh uses 8000, while the
+// local Windows launcher uses 8001).
+const API_TARGET = process.env.VITE_DEV_API_TARGET || 'http://127.0.0.1:8001'
+const WS_TARGET = API_TARGET.replace(/^http/, 'ws')
+
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [react()],
@@ -17,23 +23,26 @@ export default defineConfig({
   },
   server: {
     port: 3000,
-    host: '127.0.0.1',
+    // Bind all interfaces so the app is reachable through the preview proxy.
+    host: '0.0.0.0',
+    // Allow sandbox/proxy preview hosts in development.
+    allowedHosts: true,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8001',
+        target: API_TARGET,
         changeOrigin: true,
         secure: false,
       },
       '/health': {
-        target: 'http://127.0.0.1:8001',
+        target: API_TARGET,
         changeOrigin: true,
       },
       '/ready': {
-        target: 'http://127.0.0.1:8001',
+        target: API_TARGET,
         changeOrigin: true,
       },
       '/ws': {
-        target: 'ws://127.0.0.1:8001',
+        target: WS_TARGET,
         ws: true,
       },
     },
