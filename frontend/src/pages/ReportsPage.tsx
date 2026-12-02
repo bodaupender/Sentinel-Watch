@@ -1,30 +1,33 @@
-import { useState } from 'react'
-import { AlertTriangle, AlertTriangle as AlertTriangleIcon2, Shield, Clock, CheckCircle, XCircle, MoreHorizontal, Server, Download, Calendar, FileText } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { Calendar, Download, FileJson, Server, ShieldAlert } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@components/ui/card'
-import { Label } from '@components/ui/label'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@components/ui/table'
-import { Input } from '@components/ui/input'
-import { Badge } from '@components/ui/badge'
-import { Button } from '@components/ui/button'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@components/ui/tabs'
-import api from '@lib/api'
-import { formatDate, formatRelativeTime } from '@lib/utils'
+import { toast } from 'sonner'
 import {
-  BarChart as RechartsBarChart,
   Bar,
+  BarChart as RechartsBarChart,
+  CartesianGrid,
+  Cell,
+  Line,
+  LineChart,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
   XAxis,
   YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-  PieChart,
-  Pie,
-  Cell,
-  LineChart,
-  Line,
 } from 'recharts'
+import api from '@lib/api'
+import { formatNumber, getApiError } from '@lib/api-contracts'
+import { downloadApiFile } from '@lib/download'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@components/ui/card'
+import { Button } from '@components/ui/button'
+import { Input } from '@components/ui/input'
+import { Label } from '@components/ui/label'
+import { Badge } from '@components/ui/badge'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@components/ui/tabs'
+import { PageHeader } from '@components/PageHeader'
+import { EmptyState, ErrorState, LoadingState } from '@components/ui/states'
 
 interface AlertReport {
   total_alerts: number
@@ -38,13 +41,14 @@ interface AlertReport {
 interface EndpointReport {
   total_endpoints: number
   enrolled_endpoints?: number
+  unregistered_endpoints?: number
   by_status: Record<string, number>
   by_os: Record<string, number>
   by_version: Record<string, number>
   alerts_per_endpoint: Record<string, number>
 }
 
-const SEVERITY_COLORS = {
+const SEVERITY_COLORS: Record<string, string> = {
   critical: '#ef4444',
   high: '#f97316',
   medium: '#eab308',
@@ -52,468 +56,485 @@ const SEVERITY_COLORS = {
   info: '#6b7280',
 }
 
-const STATUS_COLORS = {
-  new: '#ef4444',
-  investigating: '#f97316',
-  true_positive: '#22c55e',
-  false_positive: '#3b82f6',
-  benign: '#6b7280',
-  resolved: '#22c55e',
-  suppressed: '#6b7280',
+const CHART_COLORS = ['#06b6d4', '#3b82f6', '#22c55e', '#eab308', '#f97316', '#a855f7', '#64748b']
+
+function toIsoDateInput(date: Date) {
+  return date.toISOString().slice(0, 10)
+}
+
+function startOfInputDate(value: string) {
+  return new Date(`${value}T00:00:00`).toISOString()
+}
+
+function endOfInputDate(value: string) {
+  return new Date(`${value}T23:59:59.999`).toISOString()
 }
 
 export function ReportsPage() {
-  const [activeTab, setActiveTab] = useState<string>('alerts')
-  const [dateRange, setDateRange] = useState<{ from: Date | undefined; to: Date | undefined }>({
-    from: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000),
-    to: new Date(),
-  })
+  const [tab, setTab] = useState('alerts')
+  const [from, setFrom] = useState(() => toIsoDateInput(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)))
+  const [to, setTo] = useState(() => toIsoDateInput(new Date()))
+  const [exportSeverity, setExportSeverity] = useState('all')
+  const [exportStatus, setExportStatus] = useState('all')
+  const [investigationAlertId, setInvestigationAlertId] = useState('')
+  const [exporting, setExporting] = useState<string | null>(null)
 
-  const { data: alertReport, isLoading: alertLoading } = useQuery<AlertReport>({
-    queryKey: ['reports', 'alerts', { from: dateRange?.from?.toISOString(), to: dateRange?.to?.toISOString() }],
+  const range = useMemo(() => {
+    if (!from || !to) return null
+    if (new Date(from) > new Date(to)) return null
+    return { start: startOfInputDate(from), end: endOfInputDate(to) }
+  }, [from, to])
+
+  const alertReportQuery = useQuery({
+    queryKey: ['reports', 'alerts', range?.start, range?.end],
     queryFn: async () => {
-      const params = new URLSearchParams({
-        start_time: dateRange.from?.toISOString() || '',
-        end_time: dateRange.to?.toISOString() || '',
-      })
-      const response = await api.get(`/api/v1/reports/alerts?${params.toString()}`)
-      return response.data
+      const params = new URLSearchParams({ start_time: range?.start ?? '', end_time: range?.end ?? '' })
+      return (await api.get(`/api/v1/reports/alerts?${params.toString()}`)).data as AlertReport
     },
+    enabled: Boolean(range),
   })
 
-  const { data: endpointReport, isLoading: endpointLoading } = useQuery<EndpointReport>({
-    queryKey: ['reports', 'endpoints'],
+  const endpointReportQuery = useQuery({
+    queryKey: ['reports', 'endpoints', range?.start, range?.end],
     queryFn: async () => {
-      const response = await api.get('/api/v1/reports/endpoints')
-      return response.data
+      const params = new URLSearchParams({ start_time: range?.start ?? '', end_time: range?.end ?? '' })
+      return (await api.get(`/api/v1/reports/endpoints?${params.toString()}`)).data as EndpointReport
     },
+    enabled: Boolean(range),
   })
 
-  const formatNumber = (num: number) => new Intl.NumberFormat().format(num)
+  const severityData = useMemo(
+    () =>
+      ['critical', 'high', 'medium', 'low', 'info']
+        .map((name) => ({ name, value: alertReportQuery.data?.by_severity?.[name] ?? 0, color: SEVERITY_COLORS[name] }))
+        .filter((item) => item.value > 0),
+    [alertReportQuery.data],
+  )
 
-  const severityData = [
-    { name: 'Critical', value: alertReport?.by_severity?.critical || 0, color: SEVERITY_COLORS.critical },
-    { name: 'High', value: alertReport?.by_severity?.high || 0, color: SEVERITY_COLORS.high },
-    { name: 'Medium', value: alertReport?.by_severity?.medium || 0, color: SEVERITY_COLORS.medium },
-    { name: 'Low', value: alertReport?.by_severity?.low || 0, color: SEVERITY_COLORS.low },
-    { name: 'Info', value: alertReport?.by_severity?.info || 0, color: SEVERITY_COLORS.info },
-  ].filter(d => d.value > 0)
+  const statusData = useMemo(
+    () =>
+      Object.entries(alertReportQuery.data?.by_status ?? {})
+        .map(([name, value], index) => ({ name: name.replace(/_/g, ' '), value, color: CHART_COLORS[index % CHART_COLORS.length] }))
+        .filter((item) => item.value > 0),
+    [alertReportQuery.data],
+  )
 
-  const statusData = Object.entries(alertReport?.by_status || {}).map(([status, count]) => ({
-    name: status.replace('_', ' ').toUpperCase(),
-    value: count,
-    color: STATUS_COLORS[status as keyof typeof STATUS_COLORS] || '#6b7280',
-  })).filter(d => d.value > 0)
+  const timelineData = useMemo(
+    () =>
+      (alertReportQuery.data?.timeline ?? []).map((item) => ({
+        time: new Date(item.hour).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+        count: item.count,
+      })),
+    [alertReportQuery.data],
+  )
 
-  const timelineData = alertReport?.timeline?.map((t: any) => ({
-    time: new Date(t.hour).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
-    count: t.count,
-  })) ?? []
+  const osData = useMemo(
+    () => Object.entries(endpointReportQuery.data?.by_os ?? {}).map(([os, count]) => ({ os: os || 'Unknown', count })),
+    [endpointReportQuery.data],
+  )
 
-  const osData = Object.entries(endpointReport?.by_os || {}).map(([os, count]) => ({ os, count }))
+  const versionData = useMemo(
+    () =>
+      Object.entries(endpointReportQuery.data?.by_version ?? {}).map(([version, count], index) => ({
+        version: version || 'Unknown',
+        count,
+        color: CHART_COLORS[index % CHART_COLORS.length],
+      })),
+    [endpointReportQuery.data],
+  )
+
+  const topEndpoints = useMemo(
+    () => Object.entries(endpointReportQuery.data?.alerts_per_endpoint ?? {}).sort(([, a], [, b]) => b - a).slice(0, 10),
+    [endpointReportQuery.data],
+  )
+
+  const runExport = async (key: string, path: string, fallback: string) => {
+    setExporting(key)
+    try {
+      await downloadApiFile(path, fallback)
+      toast.success('Export downloaded')
+    } catch (error) {
+      toast.error(getApiError(error))
+    } finally {
+      setExporting(null)
+    }
+  }
+
+  const exportAlertParams = () => {
+    const params = new URLSearchParams()
+    if (range) {
+      params.set('start_time', range.start)
+      params.set('end_time', range.end)
+    }
+    if (exportSeverity !== 'all') params.set('severity', exportSeverity)
+    if (exportStatus !== 'all') params.set('status_filter', exportStatus)
+    return params.toString()
+  }
+
+  const exportInvestigation = async () => {
+    const alertId = investigationAlertId.trim()
+    if (!alertId) {
+      toast.error('Enter an alert ID to export')
+      return
+    }
+    setExporting('investigation-json')
+    try {
+      const response = await api.get(`/api/v1/reports/investigation/${encodeURIComponent(alertId)}`)
+      const blob = new Blob([JSON.stringify(response.data, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = `investigation-${alertId}.json`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      URL.revokeObjectURL(url)
+      toast.success('Investigation export downloaded')
+    } catch (error) {
+      toast.error(getApiError(error))
+    } finally {
+      setExporting(null)
+    }
+  }
+
+  const invalidRange = !range
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">Reports</h1>
-          <p className="text-muted-foreground">Generate and export security reports</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm">
+    <div>
+      <PageHeader
+        title="Reports"
+        description="Organisation-scoped alert and endpoint reporting generated by the backend."
+        meta={
+          <>
+            <span>Exports are limited to 10,000 rows by the backend</span>
+            <span aria-hidden="true">·</span>
+            <span>Investigation exports include alert evidence, nearby events and audit history</span>
+          </>
+        }
+        actions={
+          <Button
+            variant="outline"
+            onClick={() => void runExport('alerts-summary', `/api/v1/reports/alerts/export?${exportAlertParams()}`, 'alerts.csv')}
+            disabled={exporting !== null || invalidRange}
+          >
             <Download className="mr-2 h-4 w-4" />
-            Export All
+            {exporting === 'alerts-summary' ? 'Exporting…' : 'Export alerts CSV'}
           </Button>
-        </div>
-      </div>
+        }
+      />
 
-      <div className="flex flex-col sm:flex-row gap-4 mb-6">
-        <div className="relative w-48">
-          <Calendar className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <input
-            type="date"
-            value={dateRange.from?.toISOString().split('T')[0] || ''}
-            onChange={(e) => setDateRange({ ...dateRange, from: e.target.value ? new Date(e.target.value) : undefined })}
-            className="pl-10 h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-          />
-        </div>
-        <div className="relative w-48">
-          <Calendar className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <input
-            type="date"
-            value={dateRange.to?.toISOString().split('T')[0] || ''}
-            onChange={(e) => setDateRange({ ...dateRange, to: e.target.value ? new Date(e.target.value) : undefined })}
-            className="pl-10 h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-          />
-        </div>
-        <Button variant="outline" onClick={() => setDateRange({ from: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000), to: new Date() })}>
-          Last 7 Days
-        </Button>
-        <Button variant="outline" onClick={() => setDateRange({ from: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000), to: new Date() })}>
-          Last 30 Days
-        </Button>
-      </div>
+      <Card className="mb-4">
+        <CardContent className="pt-6">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-end">
+            <div className="space-y-1.5">
+              <Label htmlFor="report-from">From</Label>
+              <div className="relative">
+                <Calendar className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <Input id="report-from" type="date" value={from} max={to} onChange={(event) => setFrom(event.target.value)} className="w-full pl-9 lg:w-48" />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="report-to">To</Label>
+              <div className="relative">
+                <Calendar className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <Input id="report-to" type="date" value={to} min={from} max={toIsoDateInput(new Date())} onChange={(event) => setTo(event.target.value)} className="w-full pl-9 lg:w-48" />
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" onClick={() => { setFrom(toIsoDateInput(new Date(Date.now() - 24 * 60 * 60 * 1000))); setTo(toIsoDateInput(new Date())) }}>
+                Last 24 hours
+              </Button>
+              <Button variant="outline" onClick={() => { setFrom(toIsoDateInput(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000))); setTo(toIsoDateInput(new Date())) }}>
+                Last 7 days
+              </Button>
+              <Button variant="outline" onClick={() => { setFrom(toIsoDateInput(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000))); setTo(toIsoDateInput(new Date())) }}>
+                Last 30 days
+              </Button>
+            </div>
+            {invalidRange && <p className="text-sm text-destructive">Select a valid date range to generate reports.</p>}
+          </div>
+        </CardContent>
+      </Card>
 
-      <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
-        <TabsList className="grid w-full grid-cols-4">
-          <TabsTrigger value="alerts"><AlertTriangleIcon2 className="mr-2 h-4 w-4" /> Alerts</TabsTrigger>
+      <Tabs value={tab} onValueChange={setTab}>
+        <TabsList className="flex h-auto flex-wrap justify-start">
+          <TabsTrigger value="alerts"><ShieldAlert className="mr-2 h-4 w-4" /> Alerts</TabsTrigger>
           <TabsTrigger value="endpoints"><Server className="mr-2 h-4 w-4" /> Endpoints</TabsTrigger>
-          <TabsTrigger value="investigation"><FileText className="mr-2 h-4 w-4" /> Investigation</TabsTrigger>
-          <TabsTrigger value="audit"><FileText className="mr-2 h-4 w-4" /> Audit</TabsTrigger>
+          <TabsTrigger value="exports"><Download className="mr-2 h-4 w-4" /> Exports</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="alerts" className="space-y-6">
-          {alertLoading ? (
-            <div className="flex h-64 items-center justify-center">
-              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
-            </div>
+        <TabsContent value="alerts" className="space-y-4">
+          {alertReportQuery.isLoading ? (
+            <LoadingState label="Generating alert report…" />
+          ) : alertReportQuery.isError ? (
+            <ErrorState message={getApiError(alertReportQuery.error)} onRetry={() => void alertReportQuery.refetch()} />
+          ) : !alertReportQuery.data || alertReportQuery.data.total_alerts === 0 ? (
+            <EmptyState title="No alerts in the selected period" description="Change the date range or wait for detections to be generated." />
           ) : (
             <>
-              <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4 mb-6">
-                <Card>
-                  <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                    <CardTitle className="text-sm font-medium">Total Alerts</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="text-3xl font-bold">{formatNumber(alertReport?.total_alerts || 0)}</div>
-                    <p className="text-xs text-muted-foreground">Total alerts in period</p>
-                  </CardContent>
-                </Card>
-                <Card>
-                  <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                    <CardTitle className="text-sm font-medium">Critical</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="text-3xl font-bold text-red-500">{formatNumber(alertReport?.by_severity?.critical || 0)}</div>
-                    <p className="text-xs text-muted-foreground">Critical severity</p>
-                  </CardContent>
-                </Card>
-                <Card>
-                  <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                    <CardTitle className="text-sm font-medium">High</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="text-3xl font-bold text-orange-500">{formatNumber(alertReport?.by_severity?.high || 0)}</div>
-                    <p className="text-xs text-muted-foreground">High severity</p>
-                  </CardContent>
-                </Card>
-                <Card>
-                  <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                    <CardTitle className="text-sm font-medium">Medium</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="text-3xl font-bold text-yellow-500">{formatNumber(alertReport?.by_severity?.medium || 0)}</div>
-                    <p className="text-xs text-muted-foreground">Medium severity</p>
-                  </CardContent>
-                </Card>
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <MetricCard label="Total alerts" value={formatNumber(alertReportQuery.data.total_alerts)} />
+                <MetricCard label="Critical" value={formatNumber(alertReportQuery.data.by_severity?.critical ?? 0)} tone="text-red-500" />
+                <MetricCard label="High" value={formatNumber(alertReportQuery.data.by_severity?.high ?? 0)} tone="text-orange-500" />
+                <MetricCard label="Top affected endpoint" value={Object.entries(alertReportQuery.data.by_agent ?? {}).sort(([, a], [, b]) => b - a)[0]?.[0] ?? '—'} small />
               </div>
 
-              <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-7">
-                <Card className="col-span-4 lg:col-span-3">
+              <div className="grid gap-4 lg:grid-cols-7">
+                <Card className="lg:col-span-4">
                   <CardHeader>
-                    <CardTitle>Alert Timeline</CardTitle>
+                    <CardTitle className="text-base">Alert timeline</CardTitle>
+                    <CardDescription>Hourly alert volume in the selected period</CardDescription>
                   </CardHeader>
                   <CardContent>
-                    <ResponsiveContainer width="100%" height={300}>
-                      <LineChart data={timelineData}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
-                        <XAxis dataKey="time" stroke="hsl(var(--muted-foreground))" fontSize={12} />
-                        <YAxis stroke="hsl(var(--muted-foreground))" fontSize={12} />
-                        <Tooltip
-                          contentStyle={{
-                            backgroundColor: 'hsl(var(--popover))',
-                            border: '1px solid hsl(var(--border))',
-                            borderRadius: '8px',
-                          }}
-                        />
-                        <Line
-                          type="monotone"
-                          dataKey="count"
-                          stroke="hsl(var(--primary))"
-                          strokeWidth={2}
-                          dot={false}
-                          activeDot={{ r: 6 }}
-                        />
-                      </LineChart>
-                    </ResponsiveContainer>
-                  </CardContent>
-                </Card>
-
-                <Card className="col-span-3 lg:col-span-2">
-                  <CardHeader>
-                    <CardTitle>Alerts by Severity</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    {severityData.length > 0 ? (
-                      <ResponsiveContainer width="100%" height={300}>
-                        <PieChart>
-                          <Pie
-                            data={severityData}
-                            cx="50%"
-                            cy="50%"
-                            innerRadius={60}
-                            outerRadius={100}
-                            paddingAngle={2}
-                            dataKey="value"
-                            nameKey="name"
-                            label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}
-                            labelLine={false}
-                          >
-                            {severityData.map((entry, index) => (
-                              <Cell key={`cell-${index}`} fill={entry.color} />
-                            ))}
-                          </Pie>
-                          <Tooltip
-                            contentStyle={{
-                              backgroundColor: 'hsl(var(--popover))',
-                              border: '1px solid hsl(var(--border))',
-                              borderRadius: '8px',
-                            }}
-                          />
-                        </PieChart>
-                      </ResponsiveContainer>
+                    {timelineData.length === 0 ? (
+                      <p className="py-10 text-center text-sm text-muted-foreground">No timeline buckets were generated for this period.</p>
                     ) : (
-                      <p className="text-muted-foreground text-center py-8">No alert data available</p>
-                    )}
-                  </CardContent>
-                </Card>
-
-                <Card className="col-span-3 lg:col-span-2">
-                  <CardHeader>
-                    <CardTitle>Alerts by Status</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    {statusData.length > 0 ? (
-                      <ResponsiveContainer width="100%" height={300}>
-                        <PieChart>
-                          <Pie
-                            data={statusData}
-                            cx="50%"
-                            cy="50%"
-                            innerRadius={60}
-                            outerRadius={100}
-                            paddingAngle={2}
-                            dataKey="value"
-                            nameKey="name"
-                            label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}
-                            labelLine={false}
-                          >
-                            {statusData.map((entry, index) => (
-                              <Cell key={`cell-${index}`} fill={entry.color} />
-                            ))}
-                          </Pie>
-                          <Tooltip
-                            contentStyle={{
-                              backgroundColor: 'hsl(var(--popover))',
-                              border: '1px solid hsl(var(--border))',
-                              borderRadius: '8px',
-                            }}
-                          />
-                        </PieChart>
-                      </ResponsiveContainer>
-                    ) : (
-                      <p className="text-muted-foreground text-center py-8">No status data available</p>
-                    )}
-                  </CardContent>
-                </Card>
-              </div>
-            </>
-          )}
-        </TabsContent>
-
-        <TabsContent value="endpoints" className="space-y-6">
-          {endpointLoading ? (
-            <div className="flex h-64 items-center justify-center">
-              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
-            </div>
-          ) : (
-            <>
-              <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4 mb-6">
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Enrolled Endpoints</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="text-3xl font-bold">{formatNumber(endpointReport?.enrolled_endpoints ?? endpointReport?.total_endpoints ?? 0)}</div>
-                    <p className="text-xs text-muted-foreground">Total enrolled endpoints</p>
-                  </CardContent>
-                </Card>
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Online</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="text-3xl font-bold text-green-500">{formatNumber(endpointReport?.by_status?.online || 0)}</div>
-                    <p className="text-xs text-muted-foreground">Online endpoints</p>
-                  </CardContent>
-                </Card>
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Offline</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="text-3xl font-bold text-red-500">{formatNumber(endpointReport?.by_status?.offline || 0)}</div>
-                    <p className="text-xs text-muted-foreground">Offline endpoints</p>
-                  </CardContent>
-                </Card>
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Stale</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="text-3xl font-bold text-yellow-500">{formatNumber(endpointReport?.by_status?.stale || 0)}</div>
-                    <p className="text-xs text-muted-foreground">Stale endpoints</p>
-                  </CardContent>
-                </Card>
-              </div>
-
-              <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-7">
-                <Card className="col-span-4 lg:col-span-3">
-                  <CardHeader>
-                    <CardTitle>Endpoints by OS</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    {osData.length > 0 ? (
-                      <ResponsiveContainer width="100%" height={300}>
-                        <RechartsBarChart data={osData} layout="vertical">
+                      <ResponsiveContainer width="100%" height={280}>
+                        <LineChart data={timelineData} margin={{ left: -16, right: 8, top: 8 }}>
                           <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
-                          <XAxis type="number" stroke="hsl(var(--muted-foreground))" fontSize={12} />
-                          <YAxis type="category" dataKey="os" width={150} stroke="hsl(var(--muted-foreground))" fontSize={12} />
-                          <Tooltip
-                            contentStyle={{
-                              backgroundColor: 'hsl(var(--popover))',
-                              border: '1px solid hsl(var(--border))',
-                              borderRadius: '8px',
-                            }}
-                          />
-                          <Bar dataKey="count" fill="hsl(var(--primary))" radius={[0, 4, 4, 0]} maxBarSize={32} />
-                        </RechartsBarChart>
+                          <XAxis dataKey="time" stroke="hsl(var(--muted-foreground))" fontSize={11} tickMargin={8} />
+                          <YAxis allowDecimals={false} stroke="hsl(var(--muted-foreground))" fontSize={11} />
+                          <Tooltip contentStyle={{ backgroundColor: 'hsl(var(--popover))', border: '1px solid hsl(var(--border))', borderRadius: '8px' }} />
+                          <Line type="monotone" dataKey="count" stroke="hsl(var(--primary))" strokeWidth={2} dot={false} />
+                        </LineChart>
                       </ResponsiveContainer>
-                    ) : (
-                      <p className="text-muted-foreground text-center py-8">No OS data available</p>
                     )}
                   </CardContent>
                 </Card>
 
-                <Card className="col-span-3 lg:col-span-2">
+                <Card className="lg:col-span-3">
                   <CardHeader>
-                    <CardTitle>Endpoints by Version</CardTitle>
+                    <CardTitle className="text-base">Alerts by severity</CardTitle>
                   </CardHeader>
                   <CardContent>
-                    {Object.keys(endpointReport?.by_version || {}).length > 0 ? (
-                      <ResponsiveContainer width="100%" height={300}>
+                    {severityData.length === 0 ? (
+                      <p className="py-10 text-center text-sm text-muted-foreground">No severity data.</p>
+                    ) : (
+                      <ResponsiveContainer width="100%" height={280}>
                         <PieChart>
-                          <Pie
-                            data={Object.entries(endpointReport?.by_version || {}).map(([version, count]) => ({ version, count }))}
-                            cx="50%"
-                            cy="50%"
-                            innerRadius={60}
-                            outerRadius={100}
-                            paddingAngle={2}
-                            dataKey="count"
-                            nameKey="version"
-                            label={({ version, percent }) => `${version} ${(percent * 100).toFixed(0)}%`}
-                            labelLine={false}
-                          >
-                            {Object.entries(endpointReport?.by_version || {}).map((_, index) => (
-                              <Cell key={`cell-${index}`} fill={`hsl(var(--chart-${index}))`} />
+                          <Pie data={severityData} dataKey="value" nameKey="name" innerRadius={55} outerRadius={95} paddingAngle={2}>
+                            {severityData.map((entry) => (
+                              <Cell key={entry.name} fill={entry.color} />
                             ))}
                           </Pie>
-                          <Tooltip
-                            contentStyle={{
-                              backgroundColor: 'hsl(var(--popover))',
-                              border: '1px solid hsl(var(--border))',
-                              borderRadius: '8px',
-                            }}
-                          />
+                          <Tooltip contentStyle={{ backgroundColor: 'hsl(var(--popover))', border: '1px solid hsl(var(--border))', borderRadius: '8px' }} />
                         </PieChart>
                       </ResponsiveContainer>
-                    ) : (
-                      <p className="text-muted-foreground text-center py-8">No version data available</p>
                     )}
-                  </CardContent>
-                </Card>
-
-                <Card className="col-span-4 lg:col-span-3">
-                  <CardHeader>
-                    <CardTitle>Alerts per Endpoint (Last 7 Days)</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="space-y-3 max-h-96 overflow-y-auto">
-                      {Object.entries(endpointReport?.alerts_per_endpoint || {})
-                        .sort(([, a], [, b]) => b - a)
-                        .slice(0, 20)
-                        .map(([agent, count]) => (
-                          <div key={agent} className="flex items-center justify-between">
-                            <span className="text-sm truncate max-w-xs">{agent}</span>
-                            <Badge variant="secondary">{count}</Badge>
-                          </div>
-                        ))}
-                      {Object.keys(endpointReport?.alerts_per_endpoint || {}).length === 0 && (
-                        <p className="text-muted-foreground text-center py-4">No alert data available</p>
-                      )}
+                    <div className="mt-2 flex flex-wrap justify-center gap-3">
+                      {severityData.map((entry) => (
+                        <span key={entry.name} className="flex items-center gap-1.5 text-xs capitalize text-muted-foreground">
+                          <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: entry.color }} />
+                          {entry.name}: {entry.value}
+                        </span>
+                      ))}
                     </div>
                   </CardContent>
                 </Card>
+
+                <Card className="lg:col-span-3">
+                  <CardHeader>
+                    <CardTitle className="text-base">Alerts by status</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    {statusData.length === 0 ? (
+                      <p className="py-10 text-center text-sm text-muted-foreground">No status data.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {statusData.map((item) => (
+                          <div key={item.name} className="flex items-center justify-between rounded-md border px-3 py-2">
+                            <span className="text-sm capitalize">{item.name}</span>
+                            <Badge className="badge-info">{formatNumber(item.value)}</Badge>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+
+                <Card className="lg:col-span-4">
+                  <CardHeader>
+                    <CardTitle className="text-base">Alerts by detection rule</CardTitle>
+                    <CardDescription>Rule IDs as recorded on alerts in the selected period</CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <KeyValueList entries={Object.entries(alertReportQuery.data.by_rule ?? {}).sort(([, a], [, b]) => b - a).slice(0, 10)} empty="No rule attribution available." />
+                  </CardContent>
+                </Card>
               </div>
             </>
           )}
         </TabsContent>
 
-        <TabsContent value="investigation" className="space-y-6">
-          <Card>
-            <CardHeader>
-              <CardTitle>Investigation Export</CardTitle>
-              <CardDescription>Export detailed investigation data for a specific alert</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="space-y-4">
-                <div>
-                  <Label htmlFor="investigation-alert-id">Alert ID</Label>
-                  <Input
-                    placeholder="Enter alert ID to export investigation"
-                    className="w-full max-w-md"
-                  />
-                </div>
-                <Button variant="outline" className="w-full max-w-md">
-                  <Download className="mr-2 h-4 w-4" />
-                  Export Investigation
-                </Button>
+        <TabsContent value="endpoints" className="space-y-4">
+          {endpointReportQuery.isLoading ? (
+            <LoadingState label="Generating endpoint report…" />
+          ) : endpointReportQuery.isError ? (
+            <ErrorState message={getApiError(endpointReportQuery.error)} onRetry={() => void endpointReportQuery.refetch()} />
+          ) : !endpointReportQuery.data ? (
+            <EmptyState title="No endpoint report available" description="The backend returned no report data." />
+          ) : (
+            <>
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <MetricCard label="Enrolled endpoints" value={formatNumber(endpointReportQuery.data.total_endpoints)} />
+                <MetricCard label="With active credentials" value={formatNumber(endpointReportQuery.data.enrolled_endpoints ?? 0)} tone="text-emerald-500" />
+                <MetricCard label="Without active credentials" value={formatNumber(endpointReportQuery.data.unregistered_endpoints ?? 0)} tone="text-amber-500" />
+                <MetricCard label="Online" value={formatNumber(endpointReportQuery.data.by_status?.online ?? 0)} tone="text-emerald-500" />
               </div>
-            </CardContent>
-          </Card>
+
+              <div className="grid gap-4 lg:grid-cols-2">
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="text-base">Endpoints by operating system</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    {osData.length === 0 ? (
+                      <p className="py-10 text-center text-sm text-muted-foreground">No operating system inventory available.</p>
+                    ) : (
+                      <ResponsiveContainer width="100%" height={Math.max(220, osData.length * 36)}>
+                        <RechartsBarChart data={osData} layout="vertical" margin={{ left: 16, right: 16 }}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
+                          <XAxis type="number" allowDecimals={false} stroke="hsl(var(--muted-foreground))" fontSize={11} />
+                          <YAxis type="category" dataKey="os" width={150} stroke="hsl(var(--muted-foreground))" fontSize={11} />
+                          <Tooltip contentStyle={{ backgroundColor: 'hsl(var(--popover))', border: '1px solid hsl(var(--border))', borderRadius: '8px' }} />
+                          <Bar dataKey="count" fill="hsl(var(--primary))" radius={[0, 4, 4, 0]} maxBarSize={24} />
+                        </RechartsBarChart>
+                      </ResponsiveContainer>
+                    )}
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="text-base">Endpoints by agent version</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    {versionData.length === 0 ? (
+                      <p className="py-10 text-center text-sm text-muted-foreground">No agent version data available.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {versionData.map((item) => (
+                          <div key={item.version} className="flex items-center justify-between rounded-md border px-3 py-2">
+                            <span className="font-mono text-sm">{item.version}</span>
+                            <Badge className="badge-info">{formatNumber(item.count)}</Badge>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+
+                <Card className="lg:col-span-2">
+                  <CardHeader>
+                    <CardTitle className="text-base">Alerts per endpoint (last 7 days)</CardTitle>
+                    <CardDescription>This breakdown is fixed to the backend's seven-day window, independent of the report date range.</CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <KeyValueList entries={topEndpoints} empty="No endpoint alert activity in the last seven days." />
+                  </CardContent>
+                </Card>
+              </div>
+            </>
+          )}
         </TabsContent>
 
-        <TabsContent value="audit" className="space-y-6">
-          <Card>
-            <CardHeader className="flex flex-row sm:flex-row sm:items-center sm:justify-between">
-              <CardTitle>Audit Log Export</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="flex flex-col sm:flex-row gap-4">
-                <div className="relative w-48">
-                  <Calendar className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                  <input
-                    type="date"
-                    className="pl-10 h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-                  />
+        <TabsContent value="exports" className="space-y-4">
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Alert CSV export</CardTitle>
+                <CardDescription>Server-generated CSV of alert records matching the selected filters.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label>Severity</Label>
+                    <Select value={exportSeverity} onValueChange={setExportSeverity}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">All severities</SelectItem>
+                        {['critical', 'high', 'medium', 'low', 'info'].map((item) => (
+                          <SelectItem key={item} value={item} className="capitalize">{item}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Status</Label>
+                    <Select value={exportStatus} onValueChange={setExportStatus}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">All statuses</SelectItem>
+                        {['new', 'investigating', 'true_positive', 'false_positive', 'benign', 'resolved', 'suppressed'].map((item) => (
+                          <SelectItem key={item} value={item} className="capitalize">{item.replace(/_/g, ' ')}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
-                <div className="relative w-48">
-                  <Calendar className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                  <input
-                    type="date"
-                    className="pl-10 h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-                  />
-                </div>
-                <Button variant="outline">
+                <Button onClick={() => void runExport('alerts', `/api/v1/reports/alerts/export?${exportAlertParams()}`, 'alerts.csv')} disabled={exporting !== null || invalidRange}>
                   <Download className="mr-2 h-4 w-4" />
-                  Export CSV
+                  {exporting === 'alerts' ? 'Exporting…' : 'Download alerts CSV'}
                 </Button>
-              </div>
-            </CardContent>
-          </Card>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Investigation export</CardTitle>
+                <CardDescription>Exports alert data, evidence records, related events within ±1 hour, and audit history.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="space-y-1.5">
+                  <Label htmlFor="investigation-alert-id">Alert ID</Label>
+                  <Input
+                    id="investigation-alert-id"
+                    value={investigationAlertId}
+                    onChange={(event) => setInvestigationAlertId(event.target.value)}
+                    placeholder="Paste an alert UUID"
+                    className="font-mono"
+                  />
+                  <p className="text-xs text-muted-foreground">Find the ID in Alerts or Investigations. The backend returns 404 if the alert is outside your organisation.</p>
+                </div>
+                <Button onClick={() => void exportInvestigation()} disabled={exporting !== null || !investigationAlertId.trim()}>
+                  <FileJson className="mr-2 h-4 w-4" />
+                  {exporting === 'investigation-json' ? 'Exporting…' : 'Download investigation JSON'}
+                </Button>
+              </CardContent>
+            </Card>
+          </div>
         </TabsContent>
       </Tabs>
+    </div>
+  )
+}
+
+function MetricCard({ label, value, tone, small }: { label: string; value: string; tone?: string; small?: boolean }) {
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm font-medium text-muted-foreground">{label}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <p className={`font-bold ${small ? 'truncate text-lg' : 'text-3xl'} ${tone ?? ''}`} title={small ? value : undefined}>
+          {value}
+        </p>
+        <p className="mt-1 text-xs text-muted-foreground">Selected report period</p>
+      </CardContent>
+    </Card>
+  )
+}
+
+function KeyValueList({ entries, empty }: { entries: Array<[string, number]>; empty: string }) {
+  if (entries.length === 0) return <p className="py-6 text-center text-sm text-muted-foreground">{empty}</p>
+  return (
+    <div className="max-h-80 space-y-2 overflow-y-auto">
+      {entries.map(([key, value]) => (
+        <div key={key} className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+          <span className="truncate font-mono text-xs" title={key}>{key}</span>
+          <Badge className="badge-info shrink-0">{formatNumber(value)}</Badge>
+        </div>
+      ))}
     </div>
   )
 }
