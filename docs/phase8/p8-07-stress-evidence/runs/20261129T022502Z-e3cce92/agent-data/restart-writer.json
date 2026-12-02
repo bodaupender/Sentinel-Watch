@@ -1,0 +1,106 @@
+{
+  "data_dir": "C:\\Users\\lenovo\\Downloads\\CYBER SECURITY PROJECTS\\Project by Unified Mentor 3\\SentinelWatch\\docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\agent-data\\scenario-d-restart",
+  "data_dir_files": [
+    "health_metrics.json"
+  ],
+  "hard_exit": true,
+  "memory_counters": {
+    "lifetime": {
+      "batches_attempted": 2,
+      "batches_created": 2,
+      "batches_failed": 1,
+      "batches_retried": 1,
+      "batches_sent": 0,
+      "events_rejected": 100,
+      "events_sent": 0,
+      "records_acknowledged": 0,
+      "records_dropped": 0
+    },
+    "session": {
+      "batches_attempted": 2,
+      "batches_created": 2,
+      "batches_failed": 1,
+      "batches_retried": 1,
+      "batches_sent": 0,
+      "events_rejected": 100,
+      "events_sent": 0,
+      "records_acknowledged": 0,
+      "records_dropped": 0
+    },
+    "store": {
+      "counters": {
+        "batches_attempted": 2,
+        "batches_created": 2,
+        "batches_failed": 1,
+        "batches_retried": 1,
+        "batches_sent": 0,
+        "events_rejected": 100,
+        "events_sent": 0,
+        "records_acknowledged": 0,
+        "records_dropped": 0
+      },
+      "first_started_at": "2026-11-29T02:30:27.454590+00:00",
+      "last_started_at": "2026-11-29T02:30:27.454590+00:00",
+      "restart_count": 1,
+      "updated_at": "2026-11-29T02:30:47.146818+00:00",
+      "version": 1
+    }
+  },
+  "metrics_path": "C:\\Users\\lenovo\\Downloads\\CYBER SECURITY PROJECTS\\Project by Unified Mentor 3\\SentinelWatch\\docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\agent-data\\scenario-d-restart\\health_metrics.json",
+  "pid": 39608,
+  "queue_before_exit": {
+    "per_type": {
+      "eventlog": {
+        "bytes": 0,
+        "dropped": 0,
+        "records": 0,
+        "saturation": 0.0
+      },
+      "process": {
+        "bytes": 3400693,
+        "dropped": 0,
+        "records": 2900,
+        "saturation": 0.29
+      },
+      "service": {
+        "bytes": 0,
+        "dropped": 0,
+        "records": 0,
+        "saturation": 0.0
+      },
+      "startup": {
+        "bytes": 0,
+        "dropped": 0,
+        "records": 0,
+        "saturation": 0.0
+      }
+    },
+    "saturation": 0.29,
+    "total_bytes": 3400693,
+    "total_dropped": 0,
+    "total_records": 2900
+  },
+  "started_at": "2026-11-29T02:30:27.406101+00:00",
+  "state_file_bytes": 380,
+  "state_file_on_disk": {
+    "load_error": null,
+    "snapshot": {
+      "counters": {
+        "batches_attempted": 1,
+        "batches_created": 0,
+        "batches_failed": 1,
+        "batches_retried": 1,
+        "batches_sent": 0,
+        "events_rejected": 100,
+        "events_sent": 0,
+        "records_acknowledged": 0,
+        "records_dropped": 0
+      },
+      "first_started_at": "2026-11-29T02:30:27.454590+00:00",
+      "last_started_at": "2026-11-29T02:30:27.454590+00:00",
+      "restart_count": 1,
+      "updated_at": "2026-11-29T02:30:47.146818+00:00",
+      "version": 1
+    }
+  }
+}

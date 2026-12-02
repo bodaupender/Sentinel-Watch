@@ -25,6 +25,9 @@ from .api.v1.enrollment_tokens import router as enrollment_tokens_router
 from .api.v1.organizations import router as organizations_router
 from .api.v1.events import router as events_router
 from .logging import get_logger, setup_logging, setup_audit_logging
+from .observability import RequestObservabilityMiddleware
+from .retention import RetentionScheduler
+from .security.headers import apply_security_headers, cache_control_for_path
 from .security.rate_limit import RateLimitMiddleware
 
 
@@ -52,12 +55,21 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("schema_verified", tables=schema_info["tables_found"])
 
+    # Retention enforcement (SW-015). The scheduler sleeps for one interval
+    # before its first run so startup work is not delayed by a purge.
+    retention_scheduler = None
+    if config.retention.enabled:
+        retention_scheduler = RetentionScheduler(config.retention)
+        await retention_scheduler.start()
+
     logger.info("application_started")
 
     yield
 
     # Shutdown
     logger.info("application_stopping")
+    if retention_scheduler is not None:
+        await retention_scheduler.stop()
     await close_database()
     logger.info("application_stopped")
 
@@ -93,28 +105,28 @@ def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
         allow_headers=config.cors.allowed_headers_list,
     )
 
-    # Security headers middleware
+    # Security headers middleware (WP-09 / SW-401). The header contract lives in
+    # ``security.headers`` so it can be asserted without building an application.
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["X-XSS-Protection"] = "1; mode=block"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        if config.tls.enabled:
-            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains; preload"
+        apply_security_headers(
+            response.headers,
+            path=request.url.path,
+            tls_enabled=config.tls.enabled,
+        )
+        # Token-bearing authentication responses must not be stored anywhere.
+        cache_control = cache_control_for_path(request.url.path)
+        if cache_control and "cache-control" not in response.headers:
+            response.headers["Cache-Control"] = cache_control
         return response
 
-    # Request ID middleware
-    @app.middleware("http")
-    async def request_id_middleware(request: Request, call_next):
-        import uuid
-        request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
-        request.state.request_id = request_id
-
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = request_id
-        return response
+    # Request correlation, access logging and Prometheus metrics (WP-09 / SW-402).
+    # Added last so it is the outermost middleware: the request ID exists before
+    # security headers, CORS and rate limiting run, and a 429 is still measured
+    # and logged. This replaces the previous request-ID middleware, so
+    # ``request.state.request_id`` remains available to handlers.
+    app.add_middleware(RequestObservabilityMiddleware)
 
     # Global exception handler
     @app.exception_handler(Exception)
@@ -239,6 +251,16 @@ def create_argument_parser() -> argparse.ArgumentParser:
 
     db_fresh_parser = subparsers.add_parser("db-fresh", help="Create fresh database for environment")
     db_fresh_parser.add_argument("--environment", choices=["development", "test", "production"], default="development", help="Target environment")
+
+    db_retention_parser = subparsers.add_parser(
+        "db-retention", help="Apply the configured data-retention policy now"
+    )
+    db_retention_parser.add_argument(
+        "--dry-run", action="store_true", help="Report what would be deleted without deleting"
+    )
+    db_retention_parser.add_argument(
+        "--batch-size", type=int, default=None, help="Rows deleted per committed batch"
+    )
 
     return parser
 
@@ -391,13 +413,50 @@ def database_info_cli(config: BackendConfig) -> int:
     from .db_init import get_database_info
 
     try:
-        info = asyncio.run(get_database_info())
+        # get_database_info() is synchronous: it only inspects configuration and
+        # file metadata. Wrapping it in asyncio.run() raised
+        # "a coroutine was expected" and made `db-info` unusable.
+        info = get_database_info()
         for key, value in info.items():
             print(f"{key}: {value}")
         return 0
     except Exception as e:
         print(f"Failed to get database info: {e}", file=sys.stderr)
         return 1
+
+
+def retention_cli(config: BackendConfig, dry_run: bool, batch_size: Optional[int]) -> int:
+    """Apply the retention policy from the command line."""
+    import asyncio
+    from .database import close_database, get_engine
+    from .retention import run_retention_cleanup
+
+    async def _run():
+        get_engine()
+        try:
+            return await run_retention_cleanup(
+                policy=config.retention, dry_run=dry_run, batch_size=batch_size
+            )
+        finally:
+            await close_database()
+
+    try:
+        report = asyncio.run(_run())
+    except Exception as e:
+        print(f"Retention run failed: {e}", file=sys.stderr)
+        return 1
+
+    for item in report.results:
+        if item.skipped_reason:
+            print(f"{item.table}: skipped ({item.skipped_reason})")
+        else:
+            print(
+                f"{item.table}: {item.deleted if not dry_run else item.matched} "
+                f"row(s) {'would be deleted' if dry_run else 'deleted'} "
+                f"(older than {item.older_than_days}d, batches={item.batches})"
+            )
+    print(f"Total: {report.total_deleted if not dry_run else sum(r.matched for r in report.results)}")
+    return 0
 
 
 def fresh_database_cli(config: BackendConfig, environment: str) -> int:
@@ -464,6 +523,8 @@ def main() -> int:
         return database_info_cli(config)
     elif args.command == "db-fresh":
         return fresh_database_cli(config, args.environment)
+    elif args.command == "db-retention":
+        return retention_cli(config, args.dry_run, args.batch_size)
 
     # Run server
     import uvicorn

@@ -44,7 +44,7 @@ class TestDetectionEnginePositive:
             'process_name in ["sihost.exe", "svch0st.exe"] and process_exe not in expected_paths',
         )
         engine = _make_engine([rule])
-        telemetry = {"process_name": "svch0st.exe", "process_exe": "C:\\Temp\\evil.exe"}
+        telemetry = {"process_name": "svch0st.exe", "process_exe": r"C:\Temp\evil.exe", "expected_paths": ["C:\\Windows\\System32"]}
         results = engine.evaluate(telemetry)
         assert len(results) == 1
         assert results[0].rule_id == "PR-LOOKALIKE"
@@ -192,6 +192,51 @@ class TestErrorPropagation:
         engine = _make_engine([good_rule])
         results = engine.evaluate({"process_name": "test.exe"})
         assert len(results) == 1
+
+
+# ---------- SW-002 regression: exception contract ----------
+
+class TestConditionErrorContract:
+    """The exception name used in `except` clauses must be bound at import time."""
+
+    def test_condition_evaluation_error_is_importable_from_rule_model(self):
+        from sentinelwatch_backend.detection_rules import rule_model
+        from sentinelwatch_backend.detection_rules.condition_evaluator import (
+            ConditionEvaluationError,
+        )
+
+        assert rule_model.ConditionEvaluationError is ConditionEvaluationError
+
+    def test_valid_rule_evaluates_without_name_error(self):
+        rule = _make_rule("VALID", 'process_name == "test.exe"')
+        results = _make_engine([rule]).evaluate({"process_name": "test.exe"})
+        assert [r.rule_id for r in results] == ["VALID"]
+
+    def test_invalid_condition_raises_condition_evaluation_error(self):
+        """A structural parse error must surface as ConditionEvaluationError,
+        never as a secondary NameError from inside the handler."""
+        from sentinelwatch_backend.detection_rules.condition_evaluator import (
+            ConditionEvaluationError,
+        )
+
+        rule = _make_rule("MALFORMED", "(process_name")
+        with pytest.raises(ConditionEvaluationError):
+            _make_engine([rule]).evaluate({"process_name": "test.exe"})
+
+    def test_non_structural_error_is_contained(self):
+        """Unexpected evaluation errors are handled per-rule: no crash, no alert."""
+        # Comparing an int against a non-numeric string raises TypeError inside
+        # the evaluator, which is a non-structural error.
+        rule = _make_rule("TYPE-ERR", 'process_pid > "not-a-number"')
+        results = _make_engine([rule]).evaluate({"process_pid": 1234})
+        assert results == []
+
+    def test_one_broken_rule_does_not_block_valid_rules(self):
+        """Handled failures must not silently drop records processed by other rules."""
+        good = _make_rule("D-GOOD", 'process_name == "test.exe"')
+        noisy = _make_rule("D-NOISY", 'process_pid > "not-a-number"')
+        results = _make_engine([good, noisy]).evaluate({"process_name": "test.exe", "process_pid": 9})
+        assert [r.rule_id for r in results] == ["D-GOOD"]
 
 
 # ---------- existing rule suite smoke test ----------

@@ -1,0 +1,97 @@
+{
+  "run_dir": "C:\\Users\\lenovo\\Downloads\\CYBER SECURITY PROJECTS\\Project by Unified Mentor 3\\SentinelWatch\\docs\\phase8\\p8-08-frontend-evidence\\runs\\20261130T005106Z-e3cce92",
+  "temp_workdir": "C:\\Users\\lenovo\\AppData\\Local\\Temp\\p8_08_runtime_xleix119",
+  "database": "C:\\Users\\lenovo\\AppData\\Local\\Temp\\p8_08_runtime_0sd1bgp7\\p8-08.db",
+  "backend_port": 8121,
+  "proxy_port": 8120,
+  "frontend_port": 3000,
+  "started_at": "2026-12-01T03:16:28.847434+00:00",
+  "git_head": "e3cce92",
+  "python": "C:\\Program Files\\Python312\\python.exe",
+  "python_version": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+  "modes": [
+    "live",
+    "empty",
+    "http500",
+    "unavailable",
+    "unauthorized",
+    "forbidden",
+    "auth_expired"
+  ],
+  "notes": [
+    "Isolated temp SQLite database; the developer's backend on 8001 and backend/data are untouched.",
+    "/api/v1/auth/* stays live in fault modes except auth_expired so page-level failures do not destroy the session under test.",
+    "/api/v1/events/stream is stubbed with 503; the SSE live-update bridge is out of scope for P8-08."
+  ],
+  "proxy_ready": true,
+  "backend_pid": 37732,
+  "restarted_at": "2026-12-01T03:16:34.106540+00:00",
+  "reused_run_dir": true,
+  "seeded": {
+    "organization_id": "5bf2d90b-e362-44c3-bdd9-ed4d23ea73e8",
+    "agent_id": "e3749c42-7af8-4482-99ba-0f33915d5ae0",
+    "service_id": "ee50e7a5-2471-4168-9a45-14aca046a919"
+  },
+  "alert_ids": [
+    {
+      "id": "4825af5c7739426f",
+      "status": "new",
+      "severity": "medium",
+      "summary": "Executable in Unusual Directory: p8-08-probe-0.exe"
+    },
+    {
+      "id": "627c32f80b9b91de",
+      "status": "new",
+      "severity": "high",
+      "summary": "Suspicious Temporary Directory Execution: p8-08-probe-0.exe"
+    },
+    {
+      "id": "4c1194781ff95c09",
+      "status": "new",
+      "severity": "medium",
+      "summary": "Executable in Unusual Directory: p8-08-probe-1.exe"
+    },
+    {
+      "id": "88cda3949afb2182",
+      "status": "new",
+      "severity": "high",
+      "summary": "Suspicious Temporary Directory Execution: p8-08-probe-1.exe"
+    },
+    {
+      "id": "30d1ede2e7597827",
+      "status": "new",
+      "severity": "medium",
+      "summary": "Executable in Unusual Directory: p8-08-probe-2.exe"
+    },
+    {
+      "id": "1acdb84b4adad33a",
+      "status": "new",
+      "severity": "high",
+      "summary": "Suspicious Temporary Directory Execution: p8-08-probe-2.exe"
+    },
+    {
+      "id": "5d47a05c-474f-4c99-889f-982b7567ca23",
+      "status": "new",
+      "severity": "critical",
+      "summary": "Suspicious encoded PowerShell on p8-08-endpoint"
+    },
+    {
+      "id": "4408a37a-9917-42f0-b0d3-a4e596715d55",
+      "status": "investigating",
+      "severity": "high",
+      "summary": "Unusual service creation detected"
+    },
+    {
+      "id": "41fdef5d-11a2-43f9-ba51-1e87531d05d3",
+      "status": "resolved",
+      "severity": "medium",
+      "summary": "Probe rule matched during verification"
+    }
+  ],
+  "frontend_url": "http://127.0.0.1:3000",
+  "login": {
+    "username": "soc.p808",
+    "password": "P8-08-Analyst-Password-2026"
+  },
+  "vite_config": "C:\\Users\\lenovo\\Downloads\\CYBER SECURITY PROJECTS\\Project by Unified Mentor 3\\SentinelWatch\\docs\\phase8\\p8-08-frontend-evidence\\runs\\20261130T005106Z-e3cce92\\vite.p8-08.config.mjs"
+}

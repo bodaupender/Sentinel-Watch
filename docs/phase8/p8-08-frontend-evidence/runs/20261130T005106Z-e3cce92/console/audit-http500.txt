@@ -1,0 +1,25 @@
+Scenario: C (API failure - HTTP 500)
+Route: /audit  (AuditPage)
+Captured: 2026-11-30T00:5x UTC, browser tab on http://127.0.0.1:3000/audit
+Harness: isolated backend :8121, fault-injecting proxy :8120 (mode=http500), Vite :3000
+
+DOM observation: document.getElementById('root').children.length === 0 (whole app unmounted, blank page).
+
+Console:
+[error] Failed to load resource: the server responded with a status of 500 (Internal Server Error)   (x2, from /api/v1/audit)
+[exception] TypeError: Cannot read properties of undefined (reading 'data')
+    at AuditPage (http://127.0.0.1:3000/src/pages/AuditPage.tsx:568:67)
+    at renderWithHooks (...)
+    at updateFunctionComponent (...)
+    at beginWork (...)
+[error] The above error occurred in the <AuditPage> component:
+    at AuditPage (http://127.0.0.1:3000/src/pages/AuditPage.tsx:43:31)
+    at Layout
+    at ProtectedRoute (http://127.0.0.1:3000/src/App.tsx:38:27)
+    at Routes
+    at BrowserRouter
+    at QueryClientProvider
+Consider adding an error boundary to your tree to customize error handling behavior.
+
+Analysis: same class as /agents and /alerts (unhandled `.data` on a query result that is undefined
+during the retry/backoff window, no error boundary).

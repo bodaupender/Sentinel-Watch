@@ -9,11 +9,12 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, String, Text, func
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, String, Text, func, JSON
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base
+from .custom_types import UTCDateTime
 
 
 class EnrollmentTokenStatus(str, enum.Enum):
@@ -47,21 +48,32 @@ class EnrollmentToken(Base):
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # Status
+    # ``values_callable`` persists the lowercase value ("active") that the
+    # enrollment-token API writes and filters on. Without it SQLAlchemy stored
+    # the enum *name* for ORM-created rows and then failed to decode the
+    # lowercase value written by the API (`LookupError: 'active' is not among
+    # the defined enum values`), which broke organization enrollment with a 500.
     status: Mapped[str] = mapped_column(
-        Enum(EnrollmentTokenStatus), default=EnrollmentTokenStatus.ACTIVE, nullable=False, index=True
+        Enum(
+            EnrollmentTokenStatus,
+            values_callable=lambda values: [item.value for item in values],
+        ),
+        default=EnrollmentTokenStatus.ACTIVE,
+        nullable=False,
+        index=True,
     )
 
     # Expiration
-    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True, index=True)
 
     # Usage tracking
-    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    used_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     used_by_agent_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     used_count: Mapped[int] = mapped_column(default=0, nullable=False)
     max_uses: Mapped[int] = mapped_column(default=1, nullable=False)
 
     # Revocation
-    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     revoked_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     revoked_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
@@ -70,15 +82,15 @@ class EnrollmentToken(Base):
 
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
-    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True, index=True)
 
     __table_args__ = (
         Index("ix_enrollment_tokens_status_expires", "status", "expires_at"),

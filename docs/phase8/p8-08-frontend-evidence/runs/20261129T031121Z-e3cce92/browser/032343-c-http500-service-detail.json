@@ -1,0 +1,20 @@
+{
+  "scenario": "C-http500-service-detail",
+  "records": [
+    {
+      "routeId": "service-detail",
+      "route": "/service/e421deb5-78f6-4db0-9db4-60d90f0648ec",
+      "scenario": "C-http500",
+      "urlPath": "/service/e421deb5-78f6-4db0-9db4-60d90f0648ec",
+      "heading": "",
+      "roleAlerts": [],
+      "retryLabel": null,
+      "tableRows": 0,
+      "text": "",
+      "requests": [],
+      "consoleErrors": [],
+      "rootChildren": 0,
+      "at": "2026-11-29T03:23:43.465Z"
+    }
+  ]
+}

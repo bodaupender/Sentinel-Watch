@@ -330,12 +330,12 @@ class TestBatching:
         )
         await multi_batcher.add_record("service", record2)
 
-        # Flush all
+        # Flush all (each telemetry type returns a list of bounded chunks)
         batches = await multi_batcher.flush_all()
         assert "process" in batches
         assert "service" in batches
-        assert len(batches["process"].records) == 1
-        assert len(batches["service"].records) == 1
+        assert len(batches["process"][0].records) == 1
+        assert len(batches["service"][0].records) == 1
 
 
 # Import datetime for tests

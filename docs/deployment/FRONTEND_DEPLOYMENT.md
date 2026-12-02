@@ -151,14 +151,22 @@ server {
     # HSTS
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
-    # Security headers
-    add_header X-Content-Type-Options nosniff;
-    add_header X-Frame-Options DENY;
-    add_header X-XSS-Protection "1; mode=block";
-    add_header Referrer-Policy "strict-origin-when-cross-origin";
+    # Security headers (WP-09). Keep in sync with the single implementation in
+    # frontend/src/lib/securityHeaders.ts — the Vite dev/preview servers emit the
+    # same set, so this sample cannot drift into a weaker policy unnoticed.
+    # X-XSS-Protection is intentionally absent: it is obsolete and 'mode=block'
+    # is itself a known source of vulnerabilities.
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()" always;
 
-    # CSP for React app
-    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://api.yourdomain.com wss://api.yourdomain.com;" always;
+    # CSP for the React app — buildSecurityHeaders({mode:'production'}).
+    # Replace https://api.yourdomain.com with the real API origin if the browser
+    # calls it cross-origin (VITE_API_URL); it is unnecessary while the API is
+    # reverse-proxied under /api on this origin. Changing one without the other
+    # breaks every API call.
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://api.yourdomain.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; frame-src 'none'; worker-src 'self'; manifest-src 'self'; upgrade-insecure-requests" always;
 
     root /opt/sentinelwatch/frontend/dist;
     index index.html;
@@ -180,10 +188,10 @@ server {
     location / {
         try_files $uri $uri/ /index.html;
 
-        # Security headers for HTML
-        add_header X-Content-Type-Options nosniff;
-        add_header X-Frame-Options DENY;
-        add_header X-XSS-Protection "1; mode=block";
+        # No add_header here on purpose. nginx does not merge add_header with the
+        # parent level: declaring any header in this block would drop the
+        # server-level Content-Security-Policy for index.html, which is the one
+        # response that needs it. Inheriting gives HTML the full WP-09 set.
     }
 
     # API proxy (optional - if not using separate API domain)

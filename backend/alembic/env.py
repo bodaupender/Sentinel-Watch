@@ -31,9 +31,26 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Load application configuration to get database URL
-app_config = get_config()
-database_url = app_config.database.url
+# Resolve the database URL.
+#
+# Precedence, highest first:
+#   1. ``alembic -x db_url=...``       (one-off / CI runs)
+#   2. ``config.attributes["sqlalchemy_url"]`` (programmatic callers)
+#   3. ``SW_ALEMBIC_DB_URL``           (subprocess callers, e.g. db_init)
+#   4. the application configuration  (normal deployment path)
+#
+# Without these overrides every migration run silently used the URL from
+# config/backend.yaml, so migrations could not be applied to an isolated or
+# temporary database and a tests/dev run could touch the production file.
+x_args = context.get_x_argument(as_dictionary=True)
+database_url = (
+    x_args.get("db_url")
+    or config.attributes.get("sqlalchemy_url")
+    or os.getenv("SW_ALEMBIC_DB_URL")
+)
+if not database_url:
+    app_config = get_config()
+    database_url = app_config.database.url
 
 # Set the database URL in alembic config
 config.set_main_option("sqlalchemy.url", database_url)

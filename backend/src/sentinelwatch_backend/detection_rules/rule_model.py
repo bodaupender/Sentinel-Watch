@@ -9,13 +9,48 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, List, Dict, Any, ClassVar, Set
+from typing import Optional, List, Dict, Any, ClassVar, Set, Tuple
 from enum import Enum
 from pydantic import BaseModel, Field, validator
 
+# Bound at import time: this name is referenced inside ``except`` clauses, and an
+# ``except`` clause whose name is unbound raises NameError while handling the
+# original error, masking it. condition_evaluator does not import this module at
+# runtime, so this import introduces no cycle.
+from .condition_evaluator import ConditionEvaluationError
+
 logger = logging.getLogger(__name__)
+
+# Severity -> ordinal risk ceiling. Risk is severity scaled by confidence; the
+# severity ordering itself is fixed by the rule author, not by telemetry.
+SEVERITY_RISK_BASE: Dict[str, float] = {
+    "critical": 90.0,
+    "high": 70.0,
+    "medium": 50.0,
+    "low": 30.0,
+    "info": 10.0,
+}
+
+# Telemetry values are copied into alert evidence. Command lines can be very
+# long and occasionally carry secrets that the ingestion redactor did not
+# recognise, so evidence values are bounded.
+_MAX_EVIDENCE_VALUE_CHARS = 1024
+
+# Canonical fields whose contract type is text. Values of any other type are
+# normalised to None (UNKNOWN) rather than compared.
+_TEXT_FIELDS = (
+    "process_name", "process_exe", "process_exe_directory", "process_cmdline",
+    "parent_process_name", "parent_process_exe", "process_username",
+    "process_integrity_level", "service_name", "service_display_name",
+    "service_binary_path", "service_binary_directory", "service_account",
+    "service_start_type", "service_status", "startup_source", "startup_name",
+    "startup_entry", "startup_command", "startup_executable_path",
+    "startup_user_context", "task_actions", "task_triggers", "task_conditions",
+    "task_settings", "event_log_source", "event_log_message",
+)
 
 
 class RuleSeverity(str, Enum):
@@ -265,10 +300,18 @@ class DetectionResultBase(BaseModel):
 class DetectionEngine:
     """Core detection engine that evaluates rules against telemetry."""
 
-    def __init__(self, rules: Optional[List["DetectionRule"]] = None):
+    def __init__(
+        self,
+        rules: Optional[List["DetectionRule"]] = None,
+        baseline: Optional["BaselineStore"] = None,
+    ):
         self.rules: Dict[str, "DetectionRule"] = {}
         self._rule_index: Dict[str, List["DetectionRule"]] = {}
         self._enabled_rules: Set[str] = set()
+        # A baseline makes "is this new for this endpoint" answerable. Without
+        # one, baseline rules stay silent instead of falling back to a static
+        # allowlist that pretends to be a baseline.
+        self.baseline = baseline
 
         if rules:
             for rule in rules:
@@ -318,54 +361,205 @@ class DetectionEngine:
     def evaluate(
         self, telemetry: Dict[str, Any], rule_id: Optional[str] = None
     ) -> List["DetectionResult"]:
-        """Evaluate rules against telemetry data."""
+        """Evaluate rules against a single telemetry record.
+
+        Baseline-derived fields are absent in this mode: a single record cannot
+        tell whether an entity is new for the endpoint. Callers that have a
+        snapshot should use :meth:`evaluate_batch`.
+        """
+        return self._evaluate_records([telemetry], agent_id=None, rule_id=rule_id)
+
+    def evaluate_batch(
+        self,
+        records: List[Dict[str, Any]],
+        agent_id: Optional[str] = None,
+        rule_id: Optional[str] = None,
+    ) -> List["DetectionResult"]:
+        """Evaluate a telemetry snapshot, applying the behavioural baseline.
+
+        The whole batch is recorded against the baseline before any rule runs, so
+        "first seen" is decided against the same pre-batch state for every record.
+        Observing records one at a time would mark the second process of a
+        snapshot as already-known solely because it followed the first.
+        """
+        return self._evaluate_records(list(records), agent_id=agent_id, rule_id=rule_id)
+
+    # -- evaluation pipeline ---------------------------------------------
+    def _evaluate_records(
+        self,
+        records: List[Dict[str, Any]],
+        agent_id: Optional[str],
+        rule_id: Optional[str],
+    ) -> List["DetectionResult"]:
         results: List["DetectionResult"] = []
 
-        # Determine which rules to evaluate
         if rule_id:
-            rules_to_eval = [self.rules.get(rule_id)] if rule_id in self.rules else []
+            rules_to_eval = [self.rules[rule_id]] if rule_id in self.rules else []
         else:
-            rules_to_eval = [
-                r for r in self.rules.values() if r.is_active()
-            ]
+            rules_to_eval = [r for r in self.rules.values() if r.is_active()]
+        if not rules_to_eval:
+            return results
 
-        for rule in rules_to_eval:
-            # Disabled / inactive rules never reach evaluation and never
-            # produce DetectionResult objects.
-            if not rule.is_active():
+        prepared: List[Dict[str, Any]] = []
+        for telemetry in records:
+            if not isinstance(telemetry, dict):
                 continue
+            prepared.append(self._prepare_telemetry(telemetry))
+        if not prepared:
+            return results
 
-            try:
-                # Record execution
-                rule.record_execution()
+        prepared = self._apply_baseline(prepared, agent_id)
 
-                # Evaluate condition
-                triggered = self._evaluate_condition(rule, telemetry)
+        # One finding per distinct evidence set within a snapshot. An
+        # inventory-level rule ("the startup inventory grew 3x") evaluates the
+        # same predicate for every record of the batch and reports the same
+        # evidence; emitting one alert per record would be an alert storm for a
+        # single fact. Per-entity rules keep their distinct evidence (process
+        # name, pid, service name) and are therefore unaffected.
+        seen: Set[Tuple[str, str]] = set()
 
-                if triggered:
-                    result = DetectionResult(
-                        rule_id=rule.rule_id,
-                        rule_name=rule.rule_name,
-                        severity=rule.severity,
-                        confidence=self._calculate_confidence(rule, telemetry),
-                        risk_score=self._calculate_risk_score(rule, telemetry),
-                        evidence=self._generate_evidence(rule, telemetry),
-                        mitre_technique=self._get_mitre_technique(rule, telemetry),
-                        affected_entity=self._get_affected_entity(rule, telemetry),
-                        description=self._generate_description(rule, telemetry),
-                    )
-                    rule.record_trigger()
-                    results.append(result)
-
-            except ConditionEvaluationError:
-                # Structural parse/validation errors must propagate so they
-                # are never silently converted into a non-detection.
-                raise
-            except Exception as e:
-                # Non-structural errors are logged and treated as non-triggering.
-                logger.warning("rule_evaluation_error", rule_id=rule.rule_id, error=str(e))
+        for norm in prepared:
+            for rule in rules_to_eval:
+                # Disabled / inactive rules never reach evaluation and never
+                # produce DetectionResult objects.
+                if not rule.is_active():
+                    continue
+                result = self._evaluate_rule(rule, norm)
+                if result is None:
+                    continue
+                signature = (result.rule_id, _evidence_signature(result))
+                if signature in seen:
+                    continue
+                seen.add(signature)
+                rule.record_trigger()
+                results.append(result)
 
         return results
+
+    def _prepare_telemetry(self, telemetry: Dict[str, Any]) -> Dict[str, Any]:
+        source = telemetry.get("source") or ""
+        norm = self._normalize_telemetry(telemetry, source)
+        # The startup branch consumes the raw ``source`` key as the startup
+        # source alias, so the record's own telemetry type must be preserved
+        # separately for baseline grouping and for evidence.
+        norm.setdefault("__source__", source)
+        return norm
+
+    def annotate_baseline(
+        self, records: List[Dict[str, Any]], agent_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Public entry point for batch-wide baseline annotation.
+
+        Ingestion uses this so that every record of a snapshot is observed
+        before any record is evaluated by :meth:`evaluate`.
+        """
+        prepared = [
+            self._prepare_telemetry(record) if isinstance(record, dict) else record
+            for record in records
+        ]
+        return self._apply_baseline(prepared, agent_id)
+
+    def _apply_baseline(
+        self, records: List[Dict[str, Any]], agent_id: Optional[str]
+    ) -> List[Dict[str, Any]]:
+        """Annotate records with baseline-derived fields.
+
+        Annotated fields are only added when a baseline store is configured and
+        the source is baselined. Absent fields evaluate to UNKNOWN, so baseline
+        rules cannot fire without a real baseline.
+
+        Annotation is idempotent: a record already annotated by
+        :meth:`annotate_baseline` is not observed a second time, which would
+        otherwise reclassify its entities as already-known and clear the flags.
+        """
+        if self.baseline is None:
+            return records
+        if records and all(record.get("__baseline_applied__") for record in records):
+            return records
+
+        from .baseline import entity_key_for_source
+
+        grouped: Dict[str, List[int]] = defaultdict(list)
+        for index, record in enumerate(records):
+            source = str(record.get("__source__") or record.get("source") or "")
+            if entity_key_for_source(source, record) is None:
+                continue
+            grouped[source].append(index)
+
+        flag_name = {
+            "process": "is_new_process",
+            "service": "is_new_service",
+            "startup": "is_new_startup_entry",
+        }
+
+        for source, indexes in grouped.items():
+            keys = [entity_key_for_source(source, records[i]) for i in indexes]
+            effective_agent = agent_id
+            if not effective_agent:
+                effective_agent = records[indexes[0]].get("agent_id")
+            try:
+                outcome = self.baseline.observe_batch(effective_agent, source, keys)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning(
+                    "baseline_observation_failed source=%s error=%s", source, exc
+                )
+                continue
+
+            growth = outcome.growth_ratio
+            flag = flag_name.get(source)
+            for position, index in enumerate(indexes):
+                record = records[index]
+                key = keys[position]
+                if flag is not None:
+                    record[flag] = bool(key in outcome.new_keys)
+                record["baseline_seeded"] = not outcome.seeded_now
+                record["baseline_size"] = outcome.baseline_size
+                record["observed_entity_count"] = len(outcome.observed_keys)
+                if growth is not None:
+                    record["inventory_growth_ratio"] = round(growth, 4)
+
+        for record in records:
+            if (record.get("__source__") or record.get("source")) in (
+                "process",
+                "service",
+                "startup",
+            ):
+                record["__baseline_applied__"] = True
+
+        return records
+
+    def _evaluate_rule(
+        self, rule: "DetectionRule", norm: Dict[str, Any]
+    ) -> Optional["DetectionResult"]:
+        try:
+            rule.record_execution()
+            if not self._evaluate_condition(rule, norm):
+                return None
+
+            completeness = self._evidence_completeness(rule, norm)
+            confidence = self._calculate_confidence(rule, norm, completeness)
+            return DetectionResult(
+                rule_id=rule.rule_id,
+                rule_name=rule.rule_name,
+                severity=rule.severity,
+                confidence=confidence,
+                risk_score=self._calculate_risk_score(rule, norm, confidence),
+                evidence=self._generate_evidence(rule, norm),
+                mitre_technique=self._get_mitre_technique(rule, norm),
+                affected_entity=self._get_affected_entity(rule, norm),
+                description=self._generate_description(rule, norm),
+            )
+
+        except ConditionEvaluationError:
+            # Structural parse/validation errors must propagate so they
+            # are never silently converted into a non-detection.
+            raise
+        except Exception as exc:
+            # Non-structural errors are logged and treated as non-triggering.
+            logger.warning(
+                "rule_evaluation_error rule_id=%s error=%s", rule.rule_id, exc
+            )
+            return None
 
     def _normalize_telemetry(self, telemetry: Dict[str, Any], source: str) -> Dict[str, Any]:
         """Normalize telemetry dict so rule condition fields match what they expect.
@@ -386,7 +580,41 @@ class DetectionEngine:
             norm.setdefault("parent_pid", norm.pop("ppid", None))
             norm.setdefault("process_username", norm.pop("username", None))
             norm.setdefault("process_integrity_level", norm.pop("integrity_level", None))
-            norm.setdefault("process_signature", {"is_signed": norm.pop("is_signed", False)})
+
+            # Signature data reaches the backend as a nested ``signature``
+            # object. Only build ``process_signature`` when a signature is
+            # actually present: defaulting it to {"is_signed": False} made
+            # every unsigned-check rule fire for records that never carried
+            # signature data at all.
+            signature = norm.get("signature")
+            if not isinstance(signature, dict):
+                # A caller that already supplies the canonical field (tests,
+                # replay tooling) must get the same derived flags as a caller
+                # that supplies the collector's nested object.
+                existing = norm.get("process_signature")
+                signature = dict(existing) if isinstance(existing, dict) else None
+            if signature is None and "is_signed" in norm:
+                signature = {"is_signed": bool(norm.get("is_signed"))}
+            if signature is not None:
+                normalised_signature = dict(signature)
+                if "is_signed" in normalised_signature:
+                    normalised_signature["is_signed"] = bool(normalised_signature["is_signed"])
+                norm["process_signature"] = normalised_signature
+                # The agent reports is_signed=False together with a
+                # verification_error while signature checking is unimplemented.
+                # "Unsigned" is only a finding when verification actually ran;
+                # otherwise the flag is an absence of evidence, and a rule that
+                # treats it as evidence fires on every privileged process.
+                norm["process_signature_verified"] = not bool(
+                    normalised_signature.get("verification_error")
+                )
+
+            exe_path = norm.get("process_exe")
+            if exe_path:
+                norm.setdefault(
+                    "process_exe_directory",
+                    os.path.dirname(str(exe_path).strip('"')) or None,
+                )
 
         elif source == "service":
             norm.setdefault("service_name", norm.pop("name", None))
@@ -400,6 +628,35 @@ class DetectionEngine:
             if bp and "service_binary_directory" not in norm:
                 norm["service_binary_directory"] = str(Path(bp).parent) if isinstance(bp, Path) else os.path.dirname(str(bp))
 
+            # Quoting analysis is pure string work on the reported image path,
+            # so it is derived here rather than trusted from the agent. This is
+            # what the unquoted-service-path rule consumes.
+            if isinstance(bp, str) and bp.strip():
+                from .windows_path import is_unquoted_path_with_spaces
+
+                norm["service_binary_path_unquoted_with_spaces"] = (
+                    is_unquoted_path_with_spaces(bp)
+                )
+
+            # The agent computes these flags in ``config_audit``. Map them onto
+            # canonical rule fields; when the audit is absent the fields stay
+            # absent and the dependent rules evaluate to UNKNOWN (no match)
+            # instead of guessing.
+            audit = norm.get("config_audit")
+            if isinstance(audit, dict):
+                audit_aliases = {
+                    "service_path_quoted": "is_path_quoted",
+                    "service_binary_writable": "binary_writable_by_user",
+                    "service_directory_writable": "directory_writable_by_user",
+                    "service_path_exists": "path_exists",
+                    "service_suspicious_name": "has_suspicious_name",
+                    "service_suspicious_binary_name": "has_suspicious_binary_name",
+                    "service_in_writable_location": "is_in_writable_location",
+                }
+                for canonical, audit_key in audit_aliases.items():
+                    if audit_key in audit and audit[audit_key] is not None:
+                        norm.setdefault(canonical, bool(audit[audit_key]))
+
         elif source == "startup":
             norm.setdefault("startup_source", norm.pop("source", None))
             name_val = norm.pop("name", None)
@@ -408,6 +665,14 @@ class DetectionEngine:
             norm.setdefault("startup_command", norm.pop("command", None))
             norm.setdefault("startup_executable_path", norm.pop("exe", None))
             norm.setdefault("startup_user_context", norm.pop("user_context", None))
+
+            # The agent reports ``executable_path`` for registry and scheduled
+            # task entries; the backend keeps the startup command but not the
+            # resolved path column, so accept either spelling.
+            if not norm.get("startup_executable_path"):
+                resolved = norm.get("executable_path")
+                if isinstance(resolved, str) and resolved.strip():
+                    norm["startup_executable_path"] = resolved.strip()
 
         elif source == "eventlog":
             norm.setdefault("event_log_event_id", norm.pop("event_id", None))
@@ -418,6 +683,14 @@ class DetectionEngine:
                 norm.setdefault(f"event_{k}", v)
             norm["extracted"] = extracted
 
+        # Contract types: every canonical text field must be a string. A dict,
+        # list or number in a name or path field is a malformed record, and
+        # leaving it in place lets comparisons against it produce verdicts that
+        # no analyst could justify. Setting it to None makes the field UNKNOWN.
+        for field in _TEXT_FIELDS:
+            if field in norm and norm[field] is not None and not isinstance(norm[field], str):
+                norm[field] = None
+
         return norm
 
     def _validate_rule_condition(self, rule: "DetectionRule", telemetry: Dict[str, Any]) -> bool:
@@ -426,12 +699,15 @@ class DetectionEngine:
         if not requirements:
             return True
         norm = self._normalize_telemetry(telemetry, telemetry.get("source", ""))
-        missing = [f for f in requirements if not norm.get(f)]
+        # Presence, not truthiness: an audited service whose
+        # ``service_binary_writable`` is legitimately False still satisfies the
+        # requirement, and an empty command line is still evidence.
+        missing = [f for f in requirements if f not in norm or norm.get(f) is None]
         if missing:
             logger.debug(
-                "rule_evidence_incomplete",
-                rule_id=rule.rule_id,
-                missing_fields=missing,
+                "rule_evidence_incomplete rule_id=%s missing_fields=%s",
+                rule.rule_id,
+                missing,
             )
             return False
         return True
@@ -441,11 +717,13 @@ class DetectionEngine:
 
         Returns False for ordinary telemetry when no rule matches; never silently
         swallows evaluation errors.
-        """
-        # Test shortcut — kept for integration tests only
-        if telemetry.get("evaluate_all", False):
-            return True
 
+        There is deliberately no telemetry-driven override here. A key such as
+        ``evaluate_all`` that made every rule match was both a correctness
+        hazard (whoever controls the record controls the verdict) and the reason
+        the rule-test endpoint always reported success. Rule testing now
+        evaluates the condition against the supplied sample.
+        """
         # Skip unsupported/correlation rules that don't carry evaluable condition strings
         if rule.rule_type not in ("condition", ""):
             return False
@@ -465,44 +743,159 @@ class DetectionEngine:
             raise
         except Exception as exc:
             # Non-structural errors are logged and treated as non-triggering
-            logger.warning("rule_evaluation_error", rule_id=rule.rule_id, error=str(exc))
+            logger.warning(
+                "rule_evaluation_error rule_id=%s error=%s", rule.rule_id, exc
+            )
             return False
 
-    def _calculate_confidence(self, rule: "DetectionRule", telemetry: Dict[str, Any]) -> float:
-        """Calculate confidence score for the rule trigger."""
-        base = rule.confidence
-        evidence_strength = telemetry.get("evidence_strength", 0.5)
-        return min(100.0, base * evidence_strength)
+    def _evidence_completeness(
+        self, rule: "DetectionRule", telemetry: Dict[str, Any]
+    ) -> float:
+        """Fraction of the rule's declared evidence fields that are present.
 
-    def _calculate_risk_score(self, rule: "DetectionRule", telemetry: Dict[str, Any]) -> float:
-        """Calculate risk score (0-100)."""
-        # Map severity to base score
-        severity_scores = {
-            "critical": 90,
-            "high": 70,
-            "medium": 50,
-            "low": 30,
-            "info": 10
+        A rule with no declared requirements is fully supported by whatever
+        triggered it, so it scores 1.0. This is measured from telemetry, not
+        read from a caller-supplied number.
+        """
+        requirements = rule.evidence_requirements or []
+        if not requirements:
+            return 1.0
+        present = sum(
+            1 for field in requirements
+            if field in telemetry and telemetry.get(field) is not None
+        )
+        return present / float(len(requirements))
+
+    def _calculate_confidence(
+        self,
+        rule: "DetectionRule",
+        telemetry: Dict[str, Any],
+        completeness: Optional[float] = None,
+    ) -> float:
+        """Confidence is the rule's authored confidence, scaled by evidence.
+
+        The previous formula multiplied by ``telemetry.get("evidence_strength",
+        0.5)``. No producer ever set that field, so every alert was silently
+        reported at half its authored confidence (a 70% rule became 35%) for a
+        reason nobody could observe. Confidence is now derived only from the
+        rule definition and the measured completeness of its evidence.
+        """
+        if completeness is None:
+            completeness = self._evidence_completeness(rule, telemetry)
+        return round(min(100.0, max(0.0, float(rule.confidence) * completeness)), 2)
+
+    def _calculate_risk_score(
+        self,
+        rule: "DetectionRule",
+        telemetry: Dict[str, Any],
+        confidence: Optional[float] = None,
+    ) -> float:
+        """Risk = severity ceiling scaled by confidence.
+
+        * severity fixes the ceiling (critical 90 ... info 10);
+        * confidence scales within it, so a weak match cannot reach the ceiling;
+        * the result never exceeds the severity ceiling, so risk is not inflated
+          above the analyst-facing severity by an internal calculation.
+        """
+        base = SEVERITY_RISK_BASE.get(str(rule.severity).lower(), 50.0)
+        if confidence is None:
+            confidence = self._calculate_confidence(rule, telemetry)
+        return round(min(100.0, base * (float(confidence) / 100.0)), 2)
+
+    def _generate_evidence(
+        self, rule: "DetectionRule", telemetry: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Build alert evidence from the telemetry that actually matched.
+
+        Every value comes from the evaluated record. Fields are selected as the
+        union of the rule's declared evidence requirements and the fields its
+        condition reads, so the evidence explains *why* the rule fired without
+        copying the entire record.
+        """
+        from .condition_evaluator import extract_field_names
+
+        selected: List[str] = []
+        for field in list(rule.evidence_requirements or []) + extract_field_names(
+            rule.condition or ""
+        ):
+            if field in telemetry and field not in selected:
+                selected.append(field)
+
+        fields: Dict[str, Any] = {}
+        for field in selected:
+            value = telemetry.get(field)
+            if isinstance(value, str) and len(value) > _MAX_EVIDENCE_VALUE_CHARS:
+                value = value[:_MAX_EVIDENCE_VALUE_CHARS] + "...[truncated]"
+            fields[field] = value
+
+        missing = [
+            field for field in (rule.evidence_requirements or [])
+            if field not in telemetry or telemetry.get(field) is None
+        ]
+
+        evidence: Dict[str, Any] = {
+            "rule_id": rule.rule_id,
+            "rule_name": rule.rule_name,
+            "telemetry_source": telemetry.get("source"),
+            "condition": rule.condition,
+            "fields": fields,
         }
-        base = severity_scores.get(rule.severity, 50)
-        evidence_strength = telemetry.get("evidence_strength", 0.5)
-        return min(100.0, base * evidence_strength)
-
-    def _generate_evidence(self, rule: "DetectionRule", telemetry: Dict[str, Any]) -> Dict[str, Any]:
-        """Generate evidence dictionary from telemetry."""
-        return telemetry.get("evidence", {})
+        for identifier in ("agent_id", "sequence", "collected_at"):
+            if telemetry.get(identifier) is not None:
+                evidence[identifier] = telemetry.get(identifier)
+        if missing:
+            evidence["missing_fields"] = missing
+        return evidence
 
     def _get_mitre_technique(self, rule: "DetectionRule", telemetry: Dict[str, Any]) -> Optional[str]:
         """Get MITRE technique from rule mapping."""
         return rule.mitre_techniques[0] if rule.mitre_techniques else None
 
     def _get_affected_entity(self, rule: "DetectionRule", telemetry: Dict[str, Any]) -> Optional[str]:
-        """Get affected entity name from telemetry."""
-        return telemetry.get("affected_entity")
+        """Identify the process/service/startup entry the alert is about.
+
+        Previously this read ``telemetry["affected_entity"]``, a key no producer
+        sets, so every alert was stored with an empty entity and could not be
+        linked back to the thing it described.
+        """
+        for field in (
+            "process_name",
+            "service_name",
+            "startup_name",
+            "event_log_source",
+        ):
+            value = telemetry.get(field)
+            if value:
+                return str(value)
+        return None
 
     def _generate_description(self, rule: "DetectionRule", telemetry: Dict[str, Any]) -> str:
-        """Generate human-readable description."""
+        """Generate human-readable description naming the affected entity."""
+        entity = self._get_affected_entity(rule, telemetry)
+        if entity:
+            return f"{rule.rule_name}: {entity}"
         return rule.rule_name
+
+
+def _evidence_signature(result: "DetectionResult") -> str:
+    """Stable digest of the evidence a result carries.
+
+    Two records that produced the same verdict from the same values are one
+    finding; two records producing different values are two findings.
+    """
+
+    import json
+
+    evidence = result.evidence or {}
+    fields = evidence.get("fields") if isinstance(evidence, dict) else None
+    payload = {
+        "fields": fields if fields is not None else evidence,
+        "mitre": result.mitre_technique,
+    }
+    try:
+        return json.dumps(payload, sort_keys=True, default=str)
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return repr(payload)
 
 
 class DetectionFramework:
@@ -528,7 +921,11 @@ class DetectionFramework:
                 "alert_id": alert_id,
                 "rule_id": result.rule_id,
                 "hostname": telemetry.get("hostname", "unknown"),
-                "detection_category": result.rule_category if hasattr(result, 'rule_category') else "process",
+                "detection_category": (
+                    self.engine.rules[result.rule_id].category
+                    if result.rule_id in self.engine.rules
+                    else "process"
+                ),
                 "severity": result.severity,
                 "confidence": result.confidence,
                 "risk_score": result.risk_score,
@@ -539,28 +936,35 @@ class DetectionFramework:
                 "status": "new",
             }
 
-            # Add evidence items
-            if result.evidence:
-                for key, value in result.evidence.items():
-                    if isinstance(value, (str, int, float, bool)):
-                        self.evidence_store[alert_id].append(
-                            {
-                                "field_name": key,
-                                "field_value": value,
-                                "source": telemetry.get("source", "unknown"),
-                                "timestamp": datetime.now(timezone.utc).isoformat(),
-                            }
-                        )
-
-                # Check for suppression
-                if self._is_suppressed(alert_id):
+            # Record every scalar evidence field. Evidence used to be flattened
+            # from the top level only, so a nested ``fields`` mapping (the shape
+            # the engine now produces) yielded nothing.
+            evidence_fields = result.evidence or {}
+            nested = evidence_fields.get("fields")
+            if isinstance(nested, dict):
+                evidence_fields = {**evidence_fields, **nested}
+            for key, value in evidence_fields.items():
+                if key == "fields":
                     continue
+                if isinstance(value, (str, int, float, bool)):
+                    self.evidence_store[alert_id].append(
+                        {
+                            "field_name": key,
+                            "field_value": value,
+                            "source": telemetry.get("source", "unknown"),
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
 
-                # Correlate with existing events
-                self._correlate_alert(alert, telemetry)
+            # Suppression and correlation apply to the alert itself, not to the
+            # presence of evidence; gating them on evidence meant an alert with
+            # no scalar evidence could never be suppressed.
+            if self._is_suppressed(alert_id):
+                continue
 
-                # Add to alert history
-                pass  # In production, would add to alert_history list
+            self._correlate_alert(alert, telemetry)
+            self.alert_history.append(alert)
+            alerts.append(alert)
 
         return results, alerts
 

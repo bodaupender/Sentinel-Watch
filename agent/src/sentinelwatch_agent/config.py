@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ruamel.yaml import YAML
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,11 +26,40 @@ class BackendConfig(BaseModel):
     """Backend API configuration."""
 
     url: str = "https://api.sentinelwatch.local"
-    api_prefix: str = "/api/v1"
+    # Root path of the agent-facing API on the backend. The backend mounts its
+    # agent router at /agent/v1 (not under /api/v1), so this value must not
+    # include the dashboard's /api/v1 prefix.
+    api_prefix: str = "/agent/v1"
     timeout: int = 30
     max_retries: int = 3
-    retry_base_delay: float = 1.0
-    retry_max_delay: float = 60.0
+    retry_base_delay: float = Field(default=1.0, ge=0.05, le=60.0)
+    retry_max_delay: float = Field(default=60.0, ge=0.1, le=600.0)
+    # How long an open circuit waits before the next probe. The flush loop wakes
+    # just after this deadline (bounded jitter), so recovery latency after a
+    # backend restart is bounded by this value plus one flush cycle instead of
+    # by a stale exponential backoff.
+    circuit_reset_seconds: float = Field(default=15.0, ge=5.0, le=300.0)
+    # Idle cadence of the flush loop and the bounded backoff used while sends
+    # fail but the circuit has not opened yet. Both are capped, so a long
+    # outage can never push the next attempt past ``flush_backoff_max_seconds``.
+    flush_interval_seconds: float = Field(default=5.0, ge=0.5, le=300.0)
+    flush_backoff_base_seconds: float = Field(default=5.0, ge=0.5, le=60.0)
+    flush_backoff_max_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+
+    @model_validator(mode="after")
+    def _validate_transport_delays(self) -> "BackendConfig":
+        """Reject delay combinations that would invert or unbind a backoff."""
+        if self.retry_max_delay < self.retry_base_delay:
+            raise ValueError("retry_max_delay must be >= retry_base_delay")
+        if self.flush_backoff_max_seconds < self.flush_backoff_base_seconds:
+            raise ValueError(
+                "flush_backoff_max_seconds must be >= flush_backoff_base_seconds"
+            )
+        if self.flush_backoff_max_seconds > self.circuit_reset_seconds * 4:
+            raise ValueError(
+                "flush_backoff_max_seconds must not exceed four circuit_reset_seconds"
+            )
+        return self
 
 
 class TLSConfig(BaseModel):
@@ -76,13 +105,29 @@ def merge_collection_config(current: CollectionConfig, overrides: Any) -> Collec
 
 
 class BatchingConfig(BaseModel):
-    """Telemetry batching configuration."""
+    """Telemetry batching and bounded-buffer configuration.
 
-    max_size: int = 100
-    max_interval: float = 5.0
+    Both limits are enforced on every enqueue. ``max_pending_bytes`` exists
+    because process and event-log records differ enormously in size; a
+    record-count-only bound cannot cap memory. Defaults allow roughly 128 MiB
+    of buffered telemetry across the four collectors, which keeps the agent's
+    RSS bounded during a long backend outage while retaining thousands of
+    security events.
+    """
+
+    max_size: int = Field(default=100, ge=1, le=5000)
+    max_interval: float = Field(default=5.0, ge=0.5, le=300.0)
     max_pending_records: int = Field(default=10000, ge=100, le=1000000)
-    compress: bool = True
-    compression_level: int = 3
+    max_pending_bytes: int = Field(default=32 * 1024 * 1024, ge=1024 * 1024)
+    backpressure_threshold: float = Field(default=0.8, ge=0.1, le=1.0)
+    # WP-08 (SW-008): wire compression is not implemented. The HTTP transport
+    # sends uncompressed JSON with no Content-Encoding, and the backend has no
+    # request decompression path, so the old `compress: true` default advertised
+    # a capability that did not exist. The keys stay in the schema so older
+    # configuration files still parse, but `compress: true` is now rejected at
+    # load time instead of being silently ignored.
+    compress: bool = Field(default=False)
+    compression_level: int = Field(default=3)  # reserved; unused until compression exists
 
     @field_validator("compression_level")
     @classmethod
@@ -90,6 +135,18 @@ class BatchingConfig(BaseModel):
         if not 1 <= v <= 22:
             raise ValueError("compression_level must be between 1 and 22")
         return v
+
+    @model_validator(mode="after")
+    def validate_transport_compression(self):
+        if self.compress:
+            raise ValueError(
+                "batching.compress=true is not supported: the SentinelWatch HTTP "
+                "transport sends uncompressed JSON with no Content-Encoding, and the "
+                "backend has no request decompression. Set batching.compress to false "
+                "or remove the key. See "
+                "docs/phase8/wp-08-compression/COMPRESSION_DESIGN.md."
+            )
+        return self
 
 
 class EventLogConfig(BaseModel):

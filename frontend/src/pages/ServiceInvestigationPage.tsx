@@ -9,6 +9,8 @@ import { Button } from '@components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@components/ui/dropdown-menu'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@components/ui/tabs'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
+import { isQueryPaused } from '@lib/queryState'
 
 interface ServiceDetail {
   id: string
@@ -51,10 +53,10 @@ export function ServiceInvestigationPage() {
   const { id } = useParams<{ id: string }>()
   const [activeTab, setActiveTab] = useState<string>('overview')
 
-  const { data: service, isLoading } = useQuery<ServiceDetail>({
+  const { data: service, isLoading, error, fetchStatus, refetch } = useQuery<ServiceDetail>({
     queryKey: ['service', 'detail', id],
     queryFn: async () => {
-      const response = await api.get(`/api/v1/services/${id}`)
+      const response = await api.get(`/api/v1/telemetry/services/${id}`)
       return response.data
     },
     enabled: !!id,
@@ -68,15 +70,27 @@ export function ServiceInvestigationPage() {
     )
   }
 
+  // WP-07 (SW-007): a paused query has no data *and* no error. The error card below
+  // would misreport that as a failure; show the paused state instead.
+  if (isQueryPaused({ data: service, fetchStatus })) {
+    return (
+      <div className="flex h-screen items-center justify-center">
+        <Card className="w-full max-w-md mx-auto">
+          <CardContent className="py-6">
+            <ApiPendingState resource="this service" onRetry={() => refetch()} />
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
   if (!service) {
     return (
       <div className="flex h-screen items-center justify-center">
         <Card className="w-full max-w-md mx-auto">
-          <CardContent className="text-center py-8">
-            <ServerCog className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Service Not Found</h2>
-            <p className="mt-2 text-muted-foreground">The service you're looking for doesn't exist or has been removed.</p>
-            <Button className="mt-4" onClick={() => window.history.back()}>Go Back</Button>
+          <CardContent className="space-y-4 py-6">
+            <ApiErrorState error={error} resource="this service" onRetry={() => refetch()} />
+            <Button variant="outline" className="w-full" onClick={() => window.history.back()}>Go Back</Button>
           </CardContent>
         </Card>
       </div>

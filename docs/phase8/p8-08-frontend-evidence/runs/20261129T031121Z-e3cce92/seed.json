@@ -1,0 +1,295 @@
+{
+  "registration_http": 201,
+  "seed_http": {
+    "organization_id": "ee26f221-712b-46c6-8a49-4c8e1cbf0154",
+    "agent_id": "7916828f-31cb-47c0-a7a9-b8fae92fcdb9",
+    "ingest": {
+      "process_1-4200": {
+        "http": 200,
+        "body": {
+          "accepted": 1,
+          "rejected": 0,
+          "alerts_created": 2,
+          "next_sequence": 2,
+          "received": 1,
+          "duplicates": 0,
+          "rejected_details": []
+        }
+      },
+      "service_1-P808Service0": {
+        "http": 200,
+        "body": {
+          "accepted": 1,
+          "rejected": 0,
+          "alerts_created": 0,
+          "next_sequence": 2,
+          "received": 1,
+          "duplicates": 0,
+          "rejected_details": []
+        }
+      },
+      "eventlog_1-908000": {
+        "http": 200,
+        "body": {
+          "accepted": 1,
+          "rejected": 0,
+          "alerts_created": 0,
+          "next_sequence": 2,
+          "received": 1,
+          "duplicates": 0,
+          "rejected_details": []
+        }
+      },
+      "process_2-4201": {
+        "http": 200,
+        "body": {
+          "accepted": 1,
+          "rejected": 0,
+          "alerts_created": 2,
+          "next_sequence": 3,
+          "received": 1,
+          "duplicates": 0,
+          "rejected_details": []
+        }
+      },
+      "service_2-P808Service1": {
+        "http": 200,
+        "body": {
+          "accepted": 1,
+          "rejected": 0,
+          "alerts_created": 0,
+          "next_sequence": 3,
+          "received": 1,
+          "duplicates": 0,
+          "rejected_details": []
+        }
+      },
+      "eventlog_1-908001": {
+        "http": 200,
+        "body": {
+          "accepted": 1,
+          "rejected": 0,
+          "alerts_created": 0,
+          "next_sequence": 3,
+          "received": 1,
+          "duplicates": 0,
+          "rejected_details": []
+        }
+      },
+      "process_3-4202": {
+        "http": 200,
+        "body": {
+          "accepted": 1,
+          "rejected": 0,
+          "alerts_created": 2,
+          "next_sequence": 4,
+          "received": 1,
+          "duplicates": 0,
+          "rejected_details": []
+        }
+      },
+      "service_3-P808Service2": {
+        "http": 200,
+        "body": {
+          "accepted": 1,
+          "rejected": 0,
+          "alerts_created": 0,
+          "next_sequence": 4,
+          "received": 1,
+          "duplicates": 0,
+          "rejected_details": []
+        }
+      },
+      "eventlog_1-908002": {
+        "http": 200,
+        "body": {
+          "accepted": 1,
+          "rejected": 0,
+          "alerts_created": 0,
+          "next_sequence": 4,
+          "received": 1,
+          "duplicates": 0,
+          "rejected_details": []
+        }
+      }
+    },
+    "service_id": "e421deb5-78f6-4db0-9db4-60d90f0648ec",
+    "event_total": 3
+  },
+  "seed_database": {
+    "alerts": [
+      {
+        "id": "295bf9159ce930ab",
+        "status": "new",
+        "severity": "medium",
+        "summary": "Executable in Unusual Directory: p8-08-probe-0.exe"
+      },
+      {
+        "id": "4e80bb0711f05829",
+        "status": "new",
+        "severity": "high",
+        "summary": "Suspicious Temporary Directory Execution: p8-08-probe-0.exe"
+      },
+      {
+        "id": "324cbd3829c3991d",
+        "status": "new",
+        "severity": "medium",
+        "summary": "Executable in Unusual Directory: p8-08-probe-1.exe"
+      },
+      {
+        "id": "c353ffbe1d9b699b",
+        "status": "new",
+        "severity": "high",
+        "summary": "Suspicious Temporary Directory Execution: p8-08-probe-1.exe"
+      },
+      {
+        "id": "15da81831ff93ad7",
+        "status": "new",
+        "severity": "medium",
+        "summary": "Executable in Unusual Directory: p8-08-probe-2.exe"
+      },
+      {
+        "id": "1d310e632b5fc0af",
+        "status": "new",
+        "severity": "high",
+        "summary": "Suspicious Temporary Directory Execution: p8-08-probe-2.exe"
+      },
+      {
+        "id": "76f6488f-4b51-4bca-a4a2-fdab490d6191",
+        "status": "new",
+        "severity": "critical",
+        "summary": "Suspicious encoded PowerShell on p8-08-endpoint"
+      },
+      {
+        "id": "fbe209e8-3b30-4cad-af47-2b53032f74d6",
+        "status": "investigating",
+        "severity": "high",
+        "summary": "Unusual service creation detected"
+      },
+      {
+        "id": "a8f79f74-59c1-4c7d-a883-d621935e02c7",
+        "status": "resolved",
+        "severity": "medium",
+        "summary": "Probe rule matched during verification"
+      }
+    ],
+    "evidence_ids": [
+      "dd0e5230-eaca-499d-a320-ce9df360beb0",
+      "4950670b-c55d-428d-a6a3-f905a06f4fa4"
+    ],
+    "rules": [
+      "p8-08-probe-rule"
+    ],
+    "audit": 3
+  },
+  "seed_endpoint_checks": {
+    "agents": {
+      "path": "/api/v1/agents?limit=100",
+      "http": 200,
+      "count": 1,
+      "expectation": "rows"
+    },
+    "processes": {
+      "path": "/api/v1/telemetry/processes?limit=25",
+      "http": 200,
+      "count": 2,
+      "expectation": "rows"
+    },
+    "services": {
+      "path": "/api/v1/telemetry/services?limit=25",
+      "http": 200,
+      "count": 2,
+      "expectation": "rows"
+    },
+    "events": {
+      "path": "/api/v1/telemetry/events?limit=25",
+      "http": 200,
+      "count": 3,
+      "expectation": "rows"
+    },
+    "alerts": {
+      "path": "/api/v1/alerts?limit=50",
+      "http": 200,
+      "count": 9,
+      "expectation": "rows"
+    },
+    "rules": {
+      "path": "/api/v1/rules?limit=50",
+      "http": 200,
+      "count": 1,
+      "expectation": "rows"
+    },
+    "builtin_rules": {
+      "path": "/api/v1/rules/builtin",
+      "http": 200,
+      "count": 23,
+      "expectation": "rows"
+    },
+    "audit": {
+      "path": "/api/v1/audit?limit=50",
+      "http": 200,
+      "count": 3,
+      "expectation": "rows"
+    },
+    "enrollment_tokens": {
+      "path": "/api/v1/enrollment-tokens",
+      "http": 200,
+      "count": 1,
+      "expectation": "rows"
+    },
+    "report_endpoints": {
+      "path": "/api/v1/reports/endpoints",
+      "http": 200,
+      "count": null,
+      "expectation": "rows"
+    },
+    "report_alerts": {
+      "path": "/api/v1/reports/alerts",
+      "http": 200,
+      "count": null,
+      "expectation": "rows"
+    },
+    "alert_stats": {
+      "path": "/api/v1/alerts/stats/summary",
+      "http": 200,
+      "count": 9,
+      "expectation": "rows"
+    },
+    "ai_status": {
+      "path": "/api/v1/ai/status",
+      "http": 200,
+      "count": null,
+      "expectation": "rows"
+    },
+    "service_detail": {
+      "path": "/api/v1/telemetry/services/e421deb5-78f6-4db0-9db4-60d90f0648ec",
+      "http": 200,
+      "count": null,
+      "expectation": "rows"
+    },
+    "alert_detail": {
+      "path": "/api/v1/alerts/295bf9159ce930ab",
+      "http": 200,
+      "count": null,
+      "expectation": "rows"
+    },
+    "alert_evidence": {
+      "path": "/api/v1/alerts/295bf9159ce930ab/evidence",
+      "http": 200,
+      "count": null,
+      "expectation": "rows"
+    },
+    "alert_history": {
+      "path": "/api/v1/alerts/295bf9159ce930ab/history",
+      "http": 200,
+      "count": null,
+      "expectation": "rows"
+    },
+    "alert_notes": {
+      "path": "/api/v1/alerts/295bf9159ce930ab/notes",
+      "http": 200,
+      "count": null,
+      "expectation": "rows"
+    }
+  }
+}

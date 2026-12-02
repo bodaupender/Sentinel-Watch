@@ -1,0 +1,937 @@
+{
+  "all_checks_passed": true,
+  "failures": [],
+  "finished_at": "2026-11-29T02:33:57.183733+00:00",
+  "outage_plateau": {
+    "bounded": true,
+    "longest_over_shortest": 1.124,
+    "peak_rss_mb_by_scenario": {
+      "scenario-a-outage-15s": 83.531,
+      "scenario-a-outage-30s": 93.906,
+      "scenario-a-outage-60s": 93.27
+    }
+  },
+  "run_dir": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92",
+  "scenarios": {
+    "scenario-a-outage-15s": {
+      "accounting": {
+        "buffered_records_at_end": 10000,
+        "delivered_records_acknowledged": 0,
+        "dropped_records": 9000,
+        "produced_records": 19000,
+        "unaccounted_records": 0
+      },
+      "checks": [
+        {
+          "expected": "peak buffered records <= max_pending_records (10000)",
+          "name": "record_bound_enforced",
+          "observed": 10000,
+          "passed": true
+        },
+        {
+          "expected": "peak buffered bytes <= max_pending_bytes (33554432)",
+          "name": "byte_bound_enforced",
+          "observed": 11749001,
+          "passed": true
+        },
+        {
+          "expected": "produced == dropped + buffered while no delivery is possible",
+          "name": "no_silent_loss",
+          "observed": 0,
+          "passed": true
+        },
+        {
+          "expected": "peak process memory stays within 200 MB of baseline",
+          "name": "memory_bounded",
+          "observed": {
+            "baseline_mb": 64.469,
+            "max_private_mb": 73.766,
+            "max_rss_sample_mb": 83.531,
+            "peak_working_set_mb": 84.0
+          },
+          "passed": true
+        },
+        {
+          "expected": "last-quarter peak private bytes <= 1.25 * first-quarter peak",
+          "name": "memory_plateau",
+          "observed": {
+            "first_quarter_peak_mb": 69.832,
+            "last_quarter_peak_mb": 73.766
+          },
+          "passed": true
+        }
+      ],
+      "evidence": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\scenario-a-outage-15s.json",
+      "metrics": {
+        "cpu": {
+          "cpu_average_percent_of_one_core": 4.84,
+          "cpu_average_sample_percent": 4.8,
+          "cpu_peak_sample_percent": 34.4,
+          "wall_seconds": 16.125
+        },
+        "queue": {
+          "per_type": {
+            "eventlog": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "process": {
+              "bytes": 11749001,
+              "dropped": 9000,
+              "records": 10000,
+              "saturation": 1.0
+            },
+            "service": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "startup": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            }
+          },
+          "saturation": 1.0,
+          "total_bytes": 11749001,
+          "total_dropped": 9000,
+          "total_records": 10000
+        },
+        "rss": {
+          "average_mb": 19.842,
+          "baseline_mb": 64.469,
+          "bucket_median_slope_mb_per_minute": 24.2052,
+          "bucket_median_slope_mb_per_second": 0.40342,
+          "first_quarter_peak_mb": 83.531,
+          "growth_from_baseline_mb": 19.062,
+          "last_quarter_peak_mb": 20.172,
+          "max_mb": 83.531,
+          "median_mb": 15.223,
+          "metric_note": "rss = Windows working set (the OS may trim it while idle); private = private committed bytes; peak_wset = OS high-water mark",
+          "min_mb": 1.828,
+          "peak_working_set_mb": 84.0,
+          "private_average_mb": 70.942,
+          "private_baseline_mb": 45.574,
+          "private_bucket_median_slope_mb_per_minute": 22.4856,
+          "private_bucket_median_slope_mb_per_second": 0.37476,
+          "private_first_quarter_peak_mb": 69.832,
+          "private_growth_from_baseline_mb": 28.192,
+          "private_last_quarter_peak_mb": 73.766,
+          "private_max_mb": 73.766,
+          "private_median_mb": 73.504,
+          "private_min_mb": 45.574,
+          "samples": 32
+        }
+      },
+      "raw_log": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\raw\\scenario-a-outage-15s.log",
+      "returncode": 0,
+      "status": "EXECUTED",
+      "wall_seconds": 41.125
+    },
+    "scenario-a-outage-30s": {
+      "accounting": {
+        "buffered_records_at_end": 10000,
+        "delivered_records_acknowledged": 0,
+        "dropped_records": 20000,
+        "produced_records": 30000,
+        "unaccounted_records": 0
+      },
+      "checks": [
+        {
+          "expected": "peak buffered records <= max_pending_records (10000)",
+          "name": "record_bound_enforced",
+          "observed": 10000,
+          "passed": true
+        },
+        {
+          "expected": "peak buffered bytes <= max_pending_bytes (33554432)",
+          "name": "byte_bound_enforced",
+          "observed": 11750000,
+          "passed": true
+        },
+        {
+          "expected": "produced == dropped + buffered while no delivery is possible",
+          "name": "no_silent_loss",
+          "observed": 0,
+          "passed": true
+        },
+        {
+          "expected": "peak process memory stays within 200 MB of baseline",
+          "name": "memory_bounded",
+          "observed": {
+            "baseline_mb": 64.488,
+            "max_private_mb": 74.273,
+            "max_rss_sample_mb": 93.906,
+            "peak_working_set_mb": 93.91
+          },
+          "passed": true
+        },
+        {
+          "expected": "last-quarter peak private bytes <= 1.25 * first-quarter peak",
+          "name": "memory_plateau",
+          "observed": {
+            "first_quarter_peak_mb": 73.594,
+            "last_quarter_peak_mb": 74.273
+          },
+          "passed": true
+        }
+      ],
+      "evidence": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\scenario-a-outage-30s.json",
+      "metrics": {
+        "cpu": {
+          "cpu_average_percent_of_one_core": 4.6,
+          "cpu_average_sample_percent": 4.56,
+          "cpu_peak_sample_percent": 39.4,
+          "wall_seconds": 30.922
+        },
+        "queue": {
+          "per_type": {
+            "eventlog": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "process": {
+              "bytes": 11750000,
+              "dropped": 20000,
+              "records": 10000,
+              "saturation": 1.0
+            },
+            "service": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "startup": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            }
+          },
+          "saturation": 1.0,
+          "total_bytes": 11750000,
+          "total_dropped": 20000,
+          "total_records": 10000
+        },
+        "rss": {
+          "average_mb": 84.039,
+          "baseline_mb": 64.488,
+          "bucket_median_slope_mb_per_minute": -88.3924,
+          "bucket_median_slope_mb_per_second": -1.473207,
+          "first_quarter_peak_mb": 93.219,
+          "growth_from_baseline_mb": 29.418,
+          "last_quarter_peak_mb": 93.906,
+          "max_mb": 93.906,
+          "median_mb": 93.223,
+          "metric_note": "rss = Windows working set (the OS may trim it while idle); private = private committed bytes; peak_wset = OS high-water mark",
+          "min_mb": 1.859,
+          "peak_working_set_mb": 93.91,
+          "private_average_mb": 72.485,
+          "private_baseline_mb": 45.625,
+          "private_bucket_median_slope_mb_per_minute": 9.441,
+          "private_bucket_median_slope_mb_per_second": 0.15735,
+          "private_first_quarter_peak_mb": 73.594,
+          "private_growth_from_baseline_mb": 28.648,
+          "private_last_quarter_peak_mb": 74.273,
+          "private_max_mb": 74.273,
+          "private_median_mb": 73.594,
+          "private_min_mb": 45.625,
+          "samples": 61
+        }
+      },
+      "raw_log": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\raw\\scenario-a-outage-30s.log",
+      "returncode": 0,
+      "status": "EXECUTED",
+      "wall_seconds": 35.579
+    },
+    "scenario-a-outage-60s": {
+      "accounting": {
+        "buffered_records_at_end": 10000,
+        "delivered_records_acknowledged": 0,
+        "dropped_records": 43000,
+        "produced_records": 53000,
+        "unaccounted_records": 0
+      },
+      "checks": [
+        {
+          "expected": "peak buffered records <= max_pending_records (10000)",
+          "name": "record_bound_enforced",
+          "observed": 10000,
+          "passed": true
+        },
+        {
+          "expected": "peak buffered bytes <= max_pending_bytes (33554432)",
+          "name": "byte_bound_enforced",
+          "observed": 11750000,
+          "passed": true
+        },
+        {
+          "expected": "produced == dropped + buffered while no delivery is possible",
+          "name": "no_silent_loss",
+          "observed": 0,
+          "passed": true
+        },
+        {
+          "expected": "peak process memory stays within 200 MB of baseline",
+          "name": "memory_bounded",
+          "observed": {
+            "baseline_mb": 64.711,
+            "max_private_mb": 74.637,
+            "max_rss_sample_mb": 93.27,
+            "peak_working_set_mb": 93.27
+          },
+          "passed": true
+        },
+        {
+          "expected": "last-quarter peak private bytes <= 1.25 * first-quarter peak",
+          "name": "memory_plateau",
+          "observed": {
+            "first_quarter_peak_mb": 73.547,
+            "last_quarter_peak_mb": 74.637
+          },
+          "passed": true
+        }
+      ],
+      "evidence": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\scenario-a-outage-60s.json",
+      "metrics": {
+        "cpu": {
+          "cpu_average_percent_of_one_core": 3.71,
+          "cpu_average_sample_percent": 3.69,
+          "cpu_peak_sample_percent": 15.6,
+          "wall_seconds": 61.078
+        },
+        "queue": {
+          "per_type": {
+            "eventlog": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "process": {
+              "bytes": 11750000,
+              "dropped": 43000,
+              "records": 10000,
+              "saturation": 1.0
+            },
+            "service": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "startup": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            }
+          },
+          "saturation": 1.0,
+          "total_bytes": 11750000,
+          "total_dropped": 43000,
+          "total_records": 10000
+        },
+        "rss": {
+          "average_mb": 57.405,
+          "baseline_mb": 64.711,
+          "bucket_median_slope_mb_per_minute": -40.0266,
+          "bucket_median_slope_mb_per_second": -0.66711,
+          "first_quarter_peak_mb": 93.27,
+          "growth_from_baseline_mb": 28.559,
+          "last_quarter_peak_mb": 65.855,
+          "max_mb": 93.27,
+          "median_mb": 65.449,
+          "metric_note": "rss = Windows working set (the OS may trim it while idle); private = private committed bytes; peak_wset = OS high-water mark",
+          "min_mb": 1.879,
+          "peak_working_set_mb": 93.27,
+          "private_average_mb": 73.628,
+          "private_baseline_mb": 45.949,
+          "private_bucket_median_slope_mb_per_minute": 3.5185,
+          "private_bucket_median_slope_mb_per_second": 0.058642,
+          "private_first_quarter_peak_mb": 73.547,
+          "private_growth_from_baseline_mb": 28.688,
+          "private_last_quarter_peak_mb": 74.637,
+          "private_max_mb": 74.637,
+          "private_median_mb": 74.637,
+          "private_min_mb": 45.949,
+          "samples": 120
+        }
+      },
+      "raw_log": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\raw\\scenario-a-outage-60s.log",
+      "returncode": 0,
+      "status": "EXECUTED",
+      "wall_seconds": 75.093
+    },
+    "scenario-b-byte-limit": {
+      "accounting": {
+        "buffered_records_at_end": 1027,
+        "delivered_records_acknowledged": 0,
+        "dropped_records": 1973,
+        "produced_records": 3000,
+        "unaccounted_records": 0
+      },
+      "checks": [
+        {
+          "expected": "buffered bytes <= 33554432",
+          "name": "byte_bound_enforced",
+          "observed": 33542847,
+          "passed": true
+        },
+        {
+          "expected": "byte limit reached while record count is below its own limit",
+          "name": "byte_bound_binds_before_record_bound",
+          "observed": {
+            "buffered_records": 1027,
+            "record_limit": 10000
+          },
+          "passed": true
+        },
+        {
+          "expected": "batcher records_dropped == health records_dropped",
+          "name": "drop_oldest_reported",
+          "observed": {
+            "batcher": 1973,
+            "health": 1973
+          },
+          "passed": true
+        },
+        {
+          "expected": "produced == buffered + dropped",
+          "name": "no_silent_loss",
+          "observed": 0,
+          "passed": true
+        }
+      ],
+      "evidence": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\scenario-b-byte-limit.json",
+      "metrics": {
+        "cpu": {
+          "cpu_average_percent_of_one_core": 3.22,
+          "cpu_average_sample_percent": 3.08,
+          "cpu_peak_sample_percent": 52.9,
+          "wall_seconds": 18.937
+        },
+        "production": {
+          "backpressure_events": 14,
+          "produced_records": 3000,
+          "production_rate_records_per_second": 158.42,
+          "production_seconds": 18.937
+        },
+        "queue": {
+          "per_type": {
+            "eventlog": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "process": {
+              "bytes": 33542847,
+              "dropped": 1973,
+              "records": 1027,
+              "saturation": 0.9997
+            },
+            "service": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "startup": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            }
+          },
+          "saturation": 0.9997,
+          "total_bytes": 33542847,
+          "total_dropped": 1973,
+          "total_records": 1027
+        },
+        "rss": {
+          "average_mb": 57.118,
+          "baseline_mb": 69.48,
+          "bucket_median_slope_mb_per_minute": -297.3648,
+          "bucket_median_slope_mb_per_second": -4.95608,
+          "first_quarter_peak_mb": 100.32,
+          "growth_from_baseline_mb": 31.461,
+          "last_quarter_peak_mb": 43.227,
+          "max_mb": 100.941,
+          "median_mb": 41.641,
+          "metric_note": "rss = Windows working set (the OS may trim it while idle); private = private committed bytes; peak_wset = OS high-water mark",
+          "min_mb": 1.812,
+          "peak_working_set_mb": 102.93,
+          "private_average_mb": 80.357,
+          "private_baseline_mb": 50.328,
+          "private_bucket_median_slope_mb_per_minute": 8.559,
+          "private_bucket_median_slope_mb_per_second": 0.14265,
+          "private_first_quarter_peak_mb": 81.352,
+          "private_growth_from_baseline_mb": 31.836,
+          "private_last_quarter_peak_mb": 82.141,
+          "private_max_mb": 82.164,
+          "private_median_mb": 81.352,
+          "private_min_mb": 50.328,
+          "samples": 73
+        }
+      },
+      "raw_log": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\raw\\scenario-b-byte-limit.log",
+      "returncode": 0,
+      "status": "EXECUTED",
+      "wall_seconds": 20.781
+    },
+    "scenario-b-record-limit": {
+      "accounting": {
+        "buffered_records_at_end": 10000,
+        "delivered_records_acknowledged": 0,
+        "dropped_records": 2000,
+        "produced_records": 12000,
+        "unaccounted_records": 0
+      },
+      "checks": [
+        {
+          "expected": "buffered records <= 10000",
+          "name": "record_bound_enforced",
+          "observed": 10000,
+          "passed": true
+        },
+        {
+          "expected": "buffer reaches the configured record limit",
+          "name": "record_bound_saturated",
+          "observed": 10000,
+          "passed": true
+        },
+        {
+          "expected": "batcher records_dropped == health records_dropped",
+          "name": "drop_oldest_reported",
+          "observed": {
+            "batcher": 2000,
+            "health": 2000
+          },
+          "passed": true
+        },
+        {
+          "expected": "produced == buffered + dropped",
+          "name": "no_silent_loss",
+          "observed": 0,
+          "passed": true
+        }
+      ],
+      "evidence": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\scenario-b-record-limit.json",
+      "metrics": {
+        "cpu": {
+          "cpu_average_percent_of_one_core": 4.06,
+          "cpu_average_sample_percent": 3.83,
+          "cpu_peak_sample_percent": 43.8,
+          "wall_seconds": 6.156
+        },
+        "production": {
+          "backpressure_events": 4,
+          "produced_records": 12000,
+          "production_rate_records_per_second": 1949.32,
+          "production_seconds": 6.156
+        },
+        "queue": {
+          "per_type": {
+            "eventlog": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "process": {
+              "bytes": 11735001,
+              "dropped": 2000,
+              "records": 10000,
+              "saturation": 1.0
+            },
+            "service": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "startup": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            }
+          },
+          "saturation": 1.0,
+          "total_bytes": 11735001,
+          "total_dropped": 2000,
+          "total_records": 10000
+        },
+        "rss": {
+          "average_mb": 87.958,
+          "baseline_mb": 66.984,
+          "bucket_median_slope_mb_per_minute": 0.0,
+          "bucket_median_slope_mb_per_second": 0.0,
+          "first_quarter_peak_mb": 86.539,
+          "growth_from_baseline_mb": 25.317,
+          "last_quarter_peak_mb": 92.301,
+          "max_mb": 92.301,
+          "median_mb": 88.793,
+          "metric_note": "rss = Windows working set (the OS may trim it while idle); private = private committed bytes; peak_wset = OS high-water mark",
+          "min_mb": 66.984,
+          "peak_working_set_mb": 92.301,
+          "private_average_mb": 69.134,
+          "private_baseline_mb": 48.27,
+          "private_bucket_median_slope_mb_per_minute": 0.0,
+          "private_bucket_median_slope_mb_per_second": 0.0,
+          "private_first_quarter_peak_mb": 67.781,
+          "private_growth_from_baseline_mb": 24.71,
+          "private_last_quarter_peak_mb": 72.98,
+          "private_max_mb": 72.98,
+          "private_median_mb": 70.09,
+          "private_min_mb": 48.27,
+          "samples": 24
+        }
+      },
+      "raw_log": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\raw\\scenario-b-record-limit.log",
+      "returncode": 0,
+      "status": "EXECUTED",
+      "wall_seconds": 7.437
+    },
+    "scenario-c-recovery": {
+      "accounting": {
+        "buffered_records_at_end": 0,
+        "delivered_records_acknowledged": 2000,
+        "dropped_records": 0,
+        "produced_records": 2000,
+        "unaccounted_records": 0
+      },
+      "checks": [
+        {
+          "expected": "telemetry circuit opens while the backend is unreachable",
+          "name": "circuit_opened_during_outage",
+          "observed": {
+            "seconds_to_circuit_open": 112.609
+          },
+          "passed": true
+        },
+        {
+          "expected": "first acknowledged batch within 25 s of the backend returning",
+          "name": "recovery_within_probe_budget",
+          "observed": 16.187,
+          "passed": true
+        },
+        {
+          "expected": "queued telemetry fully delivered after recovery",
+          "name": "queue_drained",
+          "observed": {
+            "buffered": 0,
+            "drained": true
+          },
+          "passed": true
+        },
+        {
+          "expected": "stub backend observed zero duplicate records",
+          "name": "no_duplicate_ingestion",
+          "observed": 0,
+          "passed": true
+        },
+        {
+          "expected": "no request larger than max_size (100) records",
+          "name": "chunked_requests",
+          "observed": 100,
+          "passed": true
+        },
+        {
+          "expected": "produced == delivered + dropped + buffered",
+          "name": "no_silent_loss",
+          "observed": 0,
+          "passed": true
+        }
+      ],
+      "evidence": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\scenario-c-recovery.json",
+      "metrics": {
+        "cpu": {
+          "cpu_average_percent_of_one_core": 0.56,
+          "cpu_average_sample_percent": 0.52,
+          "cpu_peak_sample_percent": 12.1,
+          "wall_seconds": 140.656
+        },
+        "recovery": {
+          "drained": true,
+          "seconds_backend_unreachable": 0.016,
+          "seconds_to_first_acknowledged_batch": 16.187,
+          "seconds_to_queue_drained": 25.547
+        },
+        "rss": {
+          "average_mb": 26.518,
+          "baseline_mb": 66.582,
+          "bucket_median_slope_mb_per_minute": -22.5652,
+          "bucket_median_slope_mb_per_second": -0.376087,
+          "first_quarter_peak_mb": 70.406,
+          "growth_from_baseline_mb": 3.824,
+          "last_quarter_peak_mb": 24.566,
+          "max_mb": 70.406,
+          "median_mb": 12.461,
+          "metric_note": "rss = Windows working set (the OS may trim it while idle); private = private committed bytes; peak_wset = OS high-water mark",
+          "min_mb": 2.223,
+          "peak_working_set_mb": 70.406,
+          "private_average_mb": 51.521,
+          "private_baseline_mb": 47.734,
+          "private_bucket_median_slope_mb_per_minute": 0.2707,
+          "private_bucket_median_slope_mb_per_second": 0.004511,
+          "private_first_quarter_peak_mb": 51.457,
+          "private_growth_from_baseline_mb": 4.598,
+          "private_last_quarter_peak_mb": 52.332,
+          "private_max_mb": 52.332,
+          "private_median_mb": 51.594,
+          "private_min_mb": 47.734,
+          "samples": 277
+        },
+        "stub_backend": {
+          "duplicate_records": 0,
+          "max_request_bytes": 117505,
+          "max_request_records": 100,
+          "requests": 20,
+          "unique_records_accepted": 2000
+        }
+      },
+      "raw_log": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\raw\\scenario-c-recovery.log",
+      "returncode": 0,
+      "status": "EXECUTED",
+      "wall_seconds": 142.406
+    },
+    "scenario-d-restart": {
+      "accounting": null,
+      "checks": [
+        {
+          "expected": "state file holds at least one attempted batch",
+          "name": "counters_persisted_before_hard_exit",
+          "observed": {
+            "attempted_in_memory": 2,
+            "attempted_on_disk": 1
+          },
+          "passed": true
+        },
+        {
+          "expected": "counter values identical after two further process starts",
+          "name": "lifetime_counters_survive_restart",
+          "observed": {
+            "after_restart_1": {
+              "batches_attempted": 1,
+              "batches_created": 0,
+              "batches_failed": 1,
+              "batches_retried": 1,
+              "batches_sent": 0,
+              "events_rejected": 100,
+              "events_sent": 0,
+              "records_acknowledged": 0,
+              "records_dropped": 0
+            },
+            "after_restart_2": {
+              "batches_attempted": 1,
+              "batches_created": 0,
+              "batches_failed": 1,
+              "batches_retried": 1,
+              "batches_sent": 0,
+              "events_rejected": 100,
+              "events_sent": 0,
+              "records_acknowledged": 0,
+              "records_dropped": 0
+            }
+          },
+          "passed": true
+        },
+        {
+          "expected": "restart_count increments 1 -> 2 -> 3",
+          "name": "restart_count_monotonic",
+          "observed": [
+            1,
+            2,
+            3
+          ],
+          "passed": true
+        },
+        {
+          "expected": "pending records before exit > 0 and 0 buffered after restart",
+          "name": "queue_not_persisted",
+          "observed": {
+            "after_restart": 0,
+            "before_exit": 2900
+          },
+          "passed": true
+        },
+        {
+          "expected": "no queue/buffer persistence artifact in the data directory",
+          "name": "no_queue_state_file",
+          "observed": [],
+          "passed": true
+        },
+        {
+          "expected": "version 1 document loaded without error",
+          "name": "state_file_parseable",
+          "observed": {
+            "load_error": null,
+            "version": 1
+          },
+          "passed": true
+        },
+        {
+          "expected": "lifetime state file <= 4096 bytes",
+          "name": "state_file_bounded",
+          "observed": 380,
+          "passed": true
+        }
+      ],
+      "evidence": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\scenario-d-restart.json",
+      "metrics": {
+        "queue_persisted_records_after_restart": 0,
+        "restart_counts": [
+          1,
+          2,
+          3
+        ]
+      },
+      "raw_log": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\raw\\scenario-d-restart.log",
+      "returncode": 0,
+      "status": "EXECUTED",
+      "wall_seconds": 26.719
+    },
+    "scenario-e-stability": {
+      "accounting": {
+        "buffered_records_at_end": 0,
+        "delivered_records_acknowledged": 16520,
+        "dropped_records": 0,
+        "produced_records": 16520,
+        "unaccounted_records": 0
+      },
+      "checks": [
+        {
+          "expected": "no buffer eviction at the documented steady rate",
+          "name": "no_dropped_records",
+          "observed": 0,
+          "passed": true
+        },
+        {
+          "expected": "peak sampled queue depth < 2000 records",
+          "name": "queue_stable",
+          "observed": 450,
+          "passed": true
+        },
+        {
+          "expected": "last-quarter peak private bytes <= 1.25 * first-quarter peak",
+          "name": "memory_stable",
+          "observed": {
+            "first_quarter_peak_mb": 49.363,
+            "last_quarter_peak_mb": 50.652,
+            "peak_working_set_mb": 68.352
+          },
+          "passed": true
+        },
+        {
+          "expected": "stub backend observed zero duplicate records",
+          "name": "no_duplicate_ingestion",
+          "observed": 0,
+          "passed": true
+        },
+        {
+          "expected": "produced == delivered + dropped + buffered",
+          "name": "no_silent_loss",
+          "observed": 0,
+          "passed": true
+        },
+        {
+          "expected": "delivered == produced",
+          "name": "all_records_delivered",
+          "observed": {
+            "delivered": 16520,
+            "produced": 16520
+          },
+          "passed": true
+        }
+      ],
+      "evidence": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\scenario-e-stability.json",
+      "metrics": {
+        "cpu": {
+          "cpu_average_percent_of_one_core": 1.49,
+          "cpu_average_sample_percent": 1.48,
+          "cpu_peak_sample_percent": 9.2,
+          "wall_seconds": 183.5
+        },
+        "duration_seconds": 180.015,
+        "queue_at_end": {
+          "per_type": {
+            "eventlog": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "process": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "service": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            },
+            "startup": {
+              "bytes": 0,
+              "dropped": 0,
+              "records": 0,
+              "saturation": 0.0
+            }
+          },
+          "saturation": 0.0,
+          "total_bytes": 0,
+          "total_dropped": 0,
+          "total_records": 0
+        },
+        "rss": {
+          "average_mb": 20.115,
+          "baseline_mb": 65.312,
+          "bucket_median_slope_mb_per_minute": -10.4151,
+          "bucket_median_slope_mb_per_second": -0.173586,
+          "first_quarter_peak_mb": 68.352,
+          "growth_from_baseline_mb": 3.04,
+          "last_quarter_peak_mb": 16.359,
+          "max_mb": 68.352,
+          "median_mb": 15.078,
+          "metric_note": "rss = Windows working set (the OS may trim it while idle); private = private committed bytes; peak_wset = OS high-water mark",
+          "min_mb": 1.941,
+          "peak_working_set_mb": 68.352,
+          "private_average_mb": 49.642,
+          "private_baseline_mb": 45.922,
+          "private_bucket_median_slope_mb_per_minute": 0.9102,
+          "private_bucket_median_slope_mb_per_second": 0.015171,
+          "private_first_quarter_peak_mb": 49.363,
+          "private_growth_from_baseline_mb": 4.801,
+          "private_last_quarter_peak_mb": 50.652,
+          "private_max_mb": 50.723,
+          "private_median_mb": 49.758,
+          "private_min_mb": 45.922,
+          "samples": 182
+        },
+        "stub_backend": {
+          "duplicate_records": 0,
+          "max_request_bytes": 117706,
+          "max_request_records": 100,
+          "requests": 177,
+          "unique_records_accepted": 16520
+        }
+      },
+      "raw_log": "docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\raw\\scenario-e-stability.log",
+      "returncode": 0,
+      "status": "EXECUTED",
+      "wall_seconds": 185.234
+    }
+  },
+  "started_at": "2026-11-29T02:25:02.608921+00:00"
+}

@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { Server, AlertTriangle, TrendingUp, Cpu, ServerCog } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -8,7 +9,12 @@ import {
   CardTitle,
 } from '@components/ui/card'
 import { Skeleton } from '@components/ui/skeleton'
+import { Badge } from '@components/ui/badge'
+import { ApiEmptyState, ApiErrorBanner, ApiErrorState, ApiLoadingState, ApiPendingState } from '@components/ApiState'
+import { isQueryPaused } from '@lib/queryState'
 import api from '@lib/api'
+import { cn, formatRelativeTime, getSeverityClass, getStatusClass } from '@lib/utils'
+import { parseAlertListResponse, type AlertSummary } from '@lib/alerts'
 import {
   BarChart,
   Bar,
@@ -66,7 +72,7 @@ const STATUS_COLORS = {
 export function DashboardPage() {
   const [timeRange, setTimeRange] = useState<'24h' | '7d' | '30d'>('24h')
 
-  const { data: alertStats, isLoading: alertStatsLoading } = useQuery<AlertStatsResponse>({
+  const { data: alertStats, isLoading: alertStatsLoading, error: alertStatsError, fetchStatus: alertStatsFetchStatus, refetch: refetchAlertStats } = useQuery<AlertStatsResponse>({
     queryKey: ['alerts', 'stats', 'summary', timeRange],
     queryFn: async () => {
       const params = new URLSearchParams()
@@ -92,19 +98,19 @@ export function DashboardPage() {
     refetchInterval: 60_000,
   })
 
-  const { data: processInventory, isLoading: processesLoading } = useQuery<CurrentInventoryResponse>({
+  const { data: processInventory, isLoading: processesLoading, error: processesError, fetchStatus: processInventoryFetchStatus, refetch: refetchProcesses } = useQuery<CurrentInventoryResponse>({
     queryKey: ['telemetry', 'processes', 'current'],
     queryFn: async () => (await api.get('/api/v1/telemetry/processes?limit=1')).data,
     refetchInterval: 15_000,
   })
 
-  const { data: serviceInventory, isLoading: servicesLoading } = useQuery<CurrentInventoryResponse>({
+  const { data: serviceInventory, isLoading: servicesLoading, error: servicesError, fetchStatus: serviceInventoryFetchStatus, refetch: refetchServices } = useQuery<CurrentInventoryResponse>({
     queryKey: ['telemetry', 'services', 'current'],
     queryFn: async () => (await api.get('/api/v1/telemetry/services?status=running&limit=1')).data,
     refetchInterval: 15_000,
   })
 
-  const { data: endpointReport, isLoading: endpointReportLoading } = useQuery<EndpointReportResponse>({
+  const { data: endpointReport, isLoading: endpointReportLoading, error: endpointReportError, fetchStatus: endpointReportFetchStatus, refetch: refetchEndpointReport } = useQuery<EndpointReportResponse>({
     queryKey: ['reports', 'endpoints'],
     queryFn: async () => {
       const response = await api.get('/api/v1/reports/endpoints')
@@ -113,7 +119,7 @@ export function DashboardPage() {
     refetchInterval: 60_000,
   })
 
-  const { data: alertReport, isLoading: alertReportLoading } = useQuery({
+  const { data: alertReport, isLoading: alertReportLoading, error: alertReportError, fetchStatus: alertReportFetchStatus, refetch: refetchAlertReport } = useQuery({
     queryKey: ['reports', 'alerts', timeRange],
     queryFn: async () => {
       const params = new URLSearchParams()
@@ -139,63 +145,128 @@ export function DashboardPage() {
     refetchInterval: 60_000,
   })
 
-  const { data: rulesData, isLoading: rulesLoading } = useQuery<{ total: number; active: number }>({
+  const { data: rulesData, isLoading: rulesLoading, error: rulesError, fetchStatus: rulesFetchStatus, refetch: refetchRules } = useQuery<{ total: number; active: number }>({
     queryKey: ['rules', 'count'],
     queryFn: async () => {
       const [customRules, builtinRules] = await Promise.all([
-        api.get<Array<{ status: string }>>('/api/v1/rules', { params: { status_filter: 'active', limit: 1000 } }),
+        api.get<{ data: Array<{ status: string }>; total: number }>('/api/v1/rules', { params: { status_filter: 'active', limit: 1000 } }),
         api.get<Array<{ enabled: boolean }>>('/api/v1/rules/builtin'),
       ])
-      const total = customRules.data.length + builtinRules.data.filter((rule) => rule.enabled).length
+      const total = customRules.data.total + builtinRules.data.filter((rule) => rule.enabled).length
       return { total, active: total }
     },
     refetchInterval: 60_000,
   })
 
+  const {
+    data: recentAlerts,
+    isLoading: recentAlertsLoading,
+    error: recentAlertsError,
+    refetch: refetchRecentAlerts,
+    fetchStatus: recentAlertsFetchStatus,
+  } = useQuery<AlertSummary[]>({
+    queryKey: ['alerts', 'recent', 5],
+    queryFn: async () => {
+      const response = await api.get('/api/v1/alerts', {
+        params: { page: 1, limit: 5, sort: 'created_at', order: 'desc' },
+      })
+      return parseAlertListResponse(response.data).data.slice(0, 5)
+    },
+    refetchInterval: 30_000,
+  })
+
+  const failures: Array<{ source: string; error: unknown }> = []
+  if (alertStatsError) failures.push({ source: 'Alert statistics', error: alertStatsError })
+  if (processesError) failures.push({ source: 'Process inventory', error: processesError })
+  if (servicesError) failures.push({ source: 'Service inventory', error: servicesError })
+  if (endpointReportError) failures.push({ source: 'Endpoint report', error: endpointReportError })
+  if (alertReportError) failures.push({ source: 'Alert report', error: alertReportError })
+  if (rulesError) failures.push({ source: 'Detection rules', error: rulesError })
+  if (recentAlertsError) failures.push({ source: 'Recent alerts', error: recentAlertsError })
+
+  const retryAll = () => {
+    void refetchAlertStats()
+    void refetchProcesses()
+    void refetchServices()
+    void refetchEndpointReport()
+    void refetchAlertReport()
+    void refetchRules()
+    void refetchRecentAlerts()
+  }
+
+  // WP-07 (SW-007): TanStack pauses fetches in an unfocused tab or offline, so
+  // `isLoading` is false, `error` is null and no data arrives. Without these flags
+  // every card below renders as a successful zero.
+  const alertStatsPaused = isQueryPaused({ data: alertStats, fetchStatus: alertStatsFetchStatus })
+  const processesPaused = isQueryPaused({ data: processInventory, fetchStatus: processInventoryFetchStatus })
+  const servicesPaused = isQueryPaused({ data: serviceInventory, fetchStatus: serviceInventoryFetchStatus })
+  const endpointReportPaused = isQueryPaused({ data: endpointReport, fetchStatus: endpointReportFetchStatus })
+  const alertReportPaused = isQueryPaused({ data: alertReport, fetchStatus: alertReportFetchStatus })
+  const rulesPaused = isQueryPaused({ data: rulesData, fetchStatus: rulesFetchStatus })
+  const recentAlertsPaused = isQueryPaused({ data: recentAlerts, fetchStatus: recentAlertsFetchStatus })
+
+  const pausedSources = [
+    alertStatsPaused ? 'alert statistics' : null,
+    processesPaused ? 'process inventory' : null,
+    servicesPaused ? 'service inventory' : null,
+    endpointReportPaused ? 'endpoint report' : null,
+    alertReportPaused ? 'alert report' : null,
+    rulesPaused ? 'detection rules' : null,
+    recentAlertsPaused ? 'recent alerts' : null,
+  ].filter((source): source is string => source !== null)
+
   const stats = [
     {
       name: 'Enrolled Endpoints',
-      value: endpointReport?.enrolled_endpoints ?? endpointReport?.total_endpoints ?? 0,
-      change: '',
+      value: endpointReportError || endpointReportPaused ? '—' : endpointReport?.enrolled_endpoints ?? endpointReport?.total_endpoints ?? 0,
+      change: endpointReportError ? 'Unavailable' : endpointReportPaused ? 'Waiting for retry' : '',
       icon: Server,
       color: 'text-blue-500',
     },
     {
       name: 'Online Endpoints',
-      value: endpointReport?.by_status?.online ?? 0,
-      change: '',
+      value: endpointReportError || endpointReportPaused ? '—' : endpointReport?.by_status?.online ?? 0,
+      change: endpointReportError ? 'Unavailable' : endpointReportPaused ? 'Waiting for retry' : '',
       icon: ServerCog,
       color: 'text-green-500',
     },
     {
       name: 'Running Processes',
-      value: processInventory?.is_stale || !processInventory?.snapshot_at ? '—' : processInventory.total,
-      change: processInventory?.is_stale || !processInventory?.snapshot_at
-        ? `No fresh snapshot${processInventory?.stale_agents ? ` · ${processInventory.stale_agents} stale` : ''}`
-        : `${processInventory.reporting_agents ?? 0} reporting · ${new Date(processInventory.snapshot_at).toLocaleTimeString()}`,
+      value: processesError || processesPaused || processInventory?.is_stale || !processInventory?.snapshot_at ? '—' : processInventory.total,
+      change: processesError
+        ? 'Unavailable'
+        : processesPaused
+          ? 'Waiting for retry'
+          : processInventory?.is_stale || !processInventory?.snapshot_at
+          ? `No fresh snapshot${processInventory?.stale_agents ? ` · ${processInventory.stale_agents} stale` : ''}`
+          : `${processInventory.reporting_agents ?? 0} reporting · ${formatRelativeTime(processInventory.snapshot_at)}`,
       icon: Cpu,
       color: 'text-blue-500',
     },
     {
       name: 'Running Services',
-      value: serviceInventory?.is_stale || !serviceInventory?.snapshot_at ? '—' : serviceInventory.total,
-      change: serviceInventory?.is_stale || !serviceInventory?.snapshot_at
-        ? `No fresh snapshot${serviceInventory?.stale_agents ? ` · ${serviceInventory.stale_agents} stale` : ''}`
-        : `${serviceInventory.reporting_agents ?? 0} reporting · ${new Date(serviceInventory.snapshot_at).toLocaleTimeString()}`,
+      value: servicesError || servicesPaused || serviceInventory?.is_stale || !serviceInventory?.snapshot_at ? '—' : serviceInventory.total,
+      change: servicesError
+        ? 'Unavailable'
+        : servicesPaused
+          ? 'Waiting for retry'
+          : serviceInventory?.is_stale || !serviceInventory?.snapshot_at
+          ? `No fresh snapshot${serviceInventory?.stale_agents ? ` · ${serviceInventory.stale_agents} stale` : ''}`
+          : `${serviceInventory.reporting_agents ?? 0} reporting · ${formatRelativeTime(serviceInventory.snapshot_at)}`,
       icon: ServerCog,
       color: 'text-cyan-500',
     },
     {
       name: 'Active Alerts',
-      value: (alertStats?.by_status?.investigating ?? 0) + (alertStats?.by_status?.new ?? 0),
-      change: '',
+      value: alertStatsError || alertStatsPaused ? '—' : (alertStats?.by_status?.investigating ?? 0) + (alertStats?.by_status?.new ?? 0),
+      change: alertStatsError ? 'Unavailable' : alertStatsPaused ? 'Waiting for retry' : '',
       icon: AlertTriangle,
       color: 'text-red-500',
     },
     {
       name: 'Rules Active',
-      value: rulesData?.active ?? 0,
-      change: rulesData ? 'active detection rules' : 'No rules loaded',
+      value: rulesError || rulesPaused ? '—' : rulesData?.active ?? 0,
+      change: rulesError ? 'Unavailable' : rulesPaused ? 'Waiting for retry' : rulesData ? 'active detection rules' : 'No rules loaded',
       icon: TrendingUp,
       color: 'text-purple-500',
     },
@@ -290,6 +361,15 @@ export function DashboardPage() {
         </div>
       </div>
 
+      <ApiErrorBanner failures={failures} onRetry={retryAll} />
+
+      {pausedSources.length > 0 && (
+        <ApiPendingState
+          resource={pausedSources.join(' and ')}
+          onRetry={retryAll}
+        />
+      )}
+
       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         {stats.map((stat) => (
           <Card key={stat.name}>
@@ -298,7 +378,7 @@ export function DashboardPage() {
               <stat.icon className={`h-4 w-4 ${stat.color}`} />
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold">{stat.value.toLocaleString()}</div>
+              <div className="text-2xl font-bold">{typeof stat.value === 'number' ? stat.value.toLocaleString() : stat.value}</div>
               {stat.change && <p className="text-xs text-muted-foreground">{stat.change}</p>}
             </CardContent>
           </Card>
@@ -313,6 +393,9 @@ export function DashboardPage() {
             </div>
           </CardHeader>
           <CardContent>
+            {alertReportError || alertReportPaused ? (
+              alertReportPaused ? <ApiPendingState resource="the alert timeline" onRetry={() => refetchAlertReport()} /> : <ApiErrorState error={alertReportError} resource="alert timeline" onRetry={() => refetchAlertReport()} />
+            ) : (
             <ResponsiveContainer width="100%" height={300}>
               <LineChart data={timelineData}>
                 <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
@@ -335,6 +418,7 @@ export function DashboardPage() {
                 />
               </LineChart>
             </ResponsiveContainer>
+            )}
           </CardContent>
         </Card>
 
@@ -343,7 +427,9 @@ export function DashboardPage() {
             <CardTitle>Alerts by Severity</CardTitle>
           </CardHeader>
           <CardContent>
-            {severityData.length > 0 ? (
+            {alertStatsError || alertStatsPaused ? (
+              alertStatsPaused ? <ApiPendingState resource="alert severity" onRetry={() => refetchAlertStats()} /> : <ApiErrorState error={alertStatsError} resource="alert severity" onRetry={() => refetchAlertStats()} />
+            ) : severityData.length > 0 ? (
               <ResponsiveContainer width="100%" height={300}>
                 <PieChart>
                   <Pie
@@ -382,7 +468,9 @@ export function DashboardPage() {
             <CardTitle>Endpoint Health</CardTitle>
           </CardHeader>
           <CardContent>
-            {statusData.length > 0 ? (
+            {endpointReportError || endpointReportPaused ? (
+              endpointReportPaused ? <ApiPendingState resource="endpoint health" onRetry={() => refetchEndpointReport()} /> : <ApiErrorState error={endpointReportError} resource="endpoint health" onRetry={() => refetchEndpointReport()} />
+            ) : statusData.length > 0 ? (
               <ResponsiveContainer width="100%" height={300}>
                 <PieChart>
                   <Pie
@@ -421,7 +509,9 @@ export function DashboardPage() {
             <CardTitle>Endpoints by OS</CardTitle>
           </CardHeader>
           <CardContent>
-            {osData.length > 0 ? (
+            {endpointReportError || endpointReportPaused ? (
+              endpointReportPaused ? <ApiPendingState resource="endpoint operating systems" onRetry={() => refetchEndpointReport()} /> : <ApiErrorState error={endpointReportError} resource="endpoint operating systems" onRetry={() => refetchEndpointReport()} />
+            ) : osData.length > 0 ? (
               <ResponsiveContainer width="100%" height={250}>
                 <BarChart data={osData} layout="vertical">
                   <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
@@ -444,11 +534,48 @@ export function DashboardPage() {
         </Card>
 
         <Card className="col-span-3 lg:col-span-2">
-          <CardHeader>
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
             <CardTitle>Recent Alerts</CardTitle>
+            <Link to="/alerts" className="text-xs text-primary hover:underline">View all</Link>
           </CardHeader>
           <CardContent>
-            <p className="text-muted-foreground text-center py-8">Recent alerts feed - connect to real-time WebSocket for live updates</p>
+            {recentAlertsLoading ? (
+              <ApiLoadingState label="Loading recent alerts…" />
+            ) : recentAlertsError ? (
+              <ApiErrorState
+                compact
+                error={recentAlertsError}
+                resource="recent alerts"
+                onRetry={() => refetchRecentAlerts()}
+              />
+            ) : recentAlertsPaused ? (
+              <ApiPendingState resource="recent alerts" onRetry={() => refetchRecentAlerts()} />
+            ) : !recentAlerts || recentAlerts.length === 0 ? (
+              <ApiEmptyState
+                title="No alerts yet"
+                description="Alerts generated by detection rules will appear here."
+              />
+            ) : (
+              <ul className="divide-y">
+                {recentAlerts.map((alert) => (
+                  <li key={alert.id} className="py-2 first:pt-0 last:pb-0">
+                    <Link to={`/alert/${alert.id}`} className="block rounded-md p-2 hover:bg-muted/60">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="line-clamp-2 text-sm font-medium">{alert.summary}</span>
+                        <Badge className={cn('badge shrink-0', getSeverityClass(alert.severity))}>
+                          {alert.severity}
+                        </Badge>
+                      </div>
+                      <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
+                        <Badge className={cn('badge', getStatusClass(alert.status))}>{alert.status.replace('_', ' ')}</Badge>
+                        <span className="truncate">{alert.agent_hostname || 'Unknown endpoint'}</span>
+                        <span title={alert.created_at}>{formatRelativeTime(alert.created_at)}</span>
+                      </div>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
           </CardContent>
         </Card>
       </div>

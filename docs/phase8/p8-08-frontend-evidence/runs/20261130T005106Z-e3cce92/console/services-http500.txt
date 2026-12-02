@@ -1,0 +1,27 @@
+Scenario: C (API failure - HTTP 500)
+Route: /services  (ServicesPage)
+Captured: 2026-11-30T00:5x UTC, browser tab on http://127.0.0.1:3000/services
+Harness: isolated backend :8121, fault-injecting proxy :8120 (mode=http500), Vite :3000
+
+DOM observation: document.getElementById('root').children.length === 0 (whole app unmounted, blank page).
+(Identical crash was already captured in scenario A success and B empty runs: loading -> settled render
+changes the number of hooks because useQuery('agents') is called after the early return block.)
+
+Console:
+[error] Warning: React has detected a change in the order of Hooks called by ServicesPage.
+   Previous render            Next render
+   ...
+   13. useSyncExternalStore      useSyncExternalStore
+   14. undefined                 useContext
+    at ServicesPage (http://127.0.0.1:3000/src/pages/ServicesPage.tsx:34:31)
+[exception] Error: Rendered more hooks than during the previous render.
+    at updateWorkInProgressHook (...)
+    at useQuery (...)
+    at ServicesPage (http://127.0.0.1:3000/src/pages/ServicesPage.tsx:329:35)
+[error] The above error occurred in the <ServicesPage> component:
+    at ServicesPage (http://127.0.0.1:3000/src/pages/ServicesPage.tsx:34:31)
+    at Layout / ProtectedRoute (App.tsx:38)
+Consider adding an error boundary to your tree to customize error handling behavior.
+
+Analysis: P8-08-DEF-01. The conditional useQuery call after early `isLoading`/`error` returns violates the
+Rules of Hooks; every state transition that changes the early-return branch crashes the whole app.

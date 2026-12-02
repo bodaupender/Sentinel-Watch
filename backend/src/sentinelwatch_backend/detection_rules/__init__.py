@@ -21,6 +21,18 @@ from .framework import (
     DetectionFramework,
 )
 
+from .baseline import (
+    BaselineStore,
+    get_baseline_store,
+    reset_baseline_store,
+)
+
+from .windows_path import (
+    normalize_windows_path,
+    is_windows_path_within,
+    is_unquoted_path_with_spaces,
+)
+
 from .process_detections import (
     UNQUOTED_SERVICE_PATH,
     WRITABLE_SERVICE_BINARY,
@@ -68,6 +80,14 @@ __all__ = [
     "AlertBase",
     "CorrelationInfo",
     "DetectionFramework",
+    # Baseline
+    "BaselineStore",
+    "get_baseline_store",
+    "reset_baseline_store",
+    # Path semantics
+    "normalize_windows_path",
+    "is_windows_path_within",
+    "is_unquoted_path_with_spaces",
     # Detections
     "UNQUOTED_SERVICE_PATH",
     "WRITABLE_SERVICE_BINARY",

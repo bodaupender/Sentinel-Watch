@@ -1,0 +1,217 @@
+{
+  "accounting": {
+    "buffered_records_at_end": 1027,
+    "delivered_records_acknowledged": 0,
+    "dropped_records": 1973,
+    "produced_records": 3000,
+    "unaccounted_records": 0
+  },
+  "checks": [
+    {
+      "expected": "buffered bytes <= 33554432",
+      "name": "byte_bound_enforced",
+      "observed": 33542847,
+      "passed": true
+    },
+    {
+      "expected": "byte limit reached while record count is below its own limit",
+      "name": "byte_bound_binds_before_record_bound",
+      "observed": {
+        "buffered_records": 1027,
+        "record_limit": 10000
+      },
+      "passed": true
+    },
+    {
+      "expected": "batcher records_dropped == health records_dropped",
+      "name": "drop_oldest_reported",
+      "observed": {
+        "batcher": 1973,
+        "health": 1973
+      },
+      "passed": true
+    },
+    {
+      "expected": "produced == buffered + dropped",
+      "name": "no_silent_loss",
+      "observed": 0,
+      "passed": true
+    }
+  ],
+  "config": {
+    "agent_id": "p8-07-stress-agent",
+    "backend": {
+      "api_prefix": "/agent/v1",
+      "circuit_reset_seconds": 15.0,
+      "flush_backoff_base_seconds": 5.0,
+      "flush_backoff_max_seconds": 15.0,
+      "flush_interval_seconds": 5.0,
+      "max_retries": 3,
+      "retry_base_delay": 1.0,
+      "retry_max_delay": 60.0,
+      "timeout": 30,
+      "url": "http://127.0.0.1:9"
+    },
+    "batching": {
+      "backpressure_threshold": 0.8,
+      "compress": true,
+      "compression_level": 3,
+      "max_interval": 5.0,
+      "max_pending_bytes": 33554432,
+      "max_pending_records": 10000,
+      "max_size": 100
+    },
+    "collection": {
+      "config": 300,
+      "eventlog": 10,
+      "health": 60,
+      "heartbeat": 30,
+      "process": 30,
+      "service": 60,
+      "startup": 3600
+    },
+    "data_dir": "C:\\Users\\lenovo\\Downloads\\CYBER SECURITY PROJECTS\\Project by Unified Mentor 3\\SentinelWatch\\docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T022502Z-e3cce92\\agent-data\\scenario-b-byte-limit",
+    "health": {
+      "cpu_threshold": 80.0,
+      "disk_threshold_gb": 1.0,
+      "enabled": true,
+      "memory_threshold_mb": 500,
+      "queue_threshold": 1000
+    },
+    "logging": {
+      "backup_count": 5,
+      "file": "",
+      "format": "json",
+      "level": "CRITICAL",
+      "max_size_mb": 100,
+      "structured": true
+    },
+    "source": "config/agent.yaml.example (shipped defaults) + run overrides"
+  },
+  "environment": {
+    "cpu_count_logical": 12,
+    "cpu_count_physical": 8,
+    "machine": "AMD64",
+    "memory_total_bytes": 12595355648,
+    "memory_total_gib": 11.73,
+    "os_release": "11",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 151 Stepping 2, GenuineIntel",
+    "psutil_version": "7.2.2",
+    "python_implementation": "CPython",
+    "python_version": "3.12.10"
+  },
+  "finished_at": "2026-11-29T02:28:02.564197+00:00",
+  "limitations": [],
+  "limits": {
+    "backpressure_threshold": 0.8,
+    "max_batch_size": 100,
+    "max_pending_bytes": 33554432,
+    "max_pending_records": 10000
+  },
+  "measurements": {
+    "buffered_records_by_type": {
+      "eventlog": 0,
+      "process": 1027,
+      "service": 0,
+      "startup": 0
+    },
+    "cpu": {
+      "cpu_average_percent_of_one_core": 3.22,
+      "cpu_average_sample_percent": 3.08,
+      "cpu_peak_sample_percent": 52.9,
+      "wall_seconds": 18.937
+    },
+    "health_counters": {
+      "batches_attempted": 0,
+      "batches_created": 0,
+      "batches_failed": 0,
+      "batches_retried": 0,
+      "batches_sent": 0,
+      "events_rejected": 1973,
+      "events_sent": 0,
+      "records_acknowledged": 0,
+      "records_dropped": 1973
+    },
+    "production": {
+      "backpressure_events": 14,
+      "produced_records": 3000,
+      "production_rate_records_per_second": 158.42,
+      "production_seconds": 18.937
+    },
+    "queue": {
+      "per_type": {
+        "eventlog": {
+          "bytes": 0,
+          "dropped": 0,
+          "records": 0,
+          "saturation": 0.0
+        },
+        "process": {
+          "bytes": 33542847,
+          "dropped": 1973,
+          "records": 1027,
+          "saturation": 0.9997
+        },
+        "service": {
+          "bytes": 0,
+          "dropped": 0,
+          "records": 0,
+          "saturation": 0.0
+        },
+        "startup": {
+          "bytes": 0,
+          "dropped": 0,
+          "records": 0,
+          "saturation": 0.0
+        }
+      },
+      "saturation": 0.9997,
+      "total_bytes": 33542847,
+      "total_dropped": 1973,
+      "total_records": 1027
+    },
+    "rss": {
+      "average_mb": 57.118,
+      "baseline_mb": 69.48,
+      "bucket_median_slope_mb_per_minute": -297.3648,
+      "bucket_median_slope_mb_per_second": -4.95608,
+      "first_quarter_peak_mb": 100.32,
+      "growth_from_baseline_mb": 31.461,
+      "last_quarter_peak_mb": 43.227,
+      "max_mb": 100.941,
+      "median_mb": 41.641,
+      "metric_note": "rss = Windows working set (the OS may trim it while idle); private = private committed bytes; peak_wset = OS high-water mark",
+      "min_mb": 1.812,
+      "peak_working_set_mb": 102.93,
+      "private_average_mb": 80.357,
+      "private_baseline_mb": 50.328,
+      "private_bucket_median_slope_mb_per_minute": 8.559,
+      "private_bucket_median_slope_mb_per_second": 0.14265,
+      "private_first_quarter_peak_mb": 81.352,
+      "private_growth_from_baseline_mb": 31.836,
+      "private_last_quarter_peak_mb": 82.141,
+      "private_max_mb": 82.164,
+      "private_median_mb": 81.352,
+      "private_min_mb": 50.328,
+      "samples": 73
+    }
+  },
+  "mode": "bytes",
+  "record_size": {
+    "maximum_cmdline_bytes": 32000,
+    "maximum_serialized_record_bytes": 32647,
+    "typical_cmdline_bytes": 512,
+    "typical_serialized_record_bytes": 1159
+  },
+  "scenario": "B-saturation-bytes",
+  "started_at": "2026-11-29T02:27:43.400871+00:00",
+  "status": "EXECUTED",
+  "workload": {
+    "batch_size_records": 150,
+    "cmdline_bytes": 32000,
+    "flush_loop_running": false,
+    "target_records": 3000,
+    "telemetry_type": "process"
+  }
+}

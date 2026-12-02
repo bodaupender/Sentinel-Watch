@@ -19,7 +19,11 @@ classifiers = [
 ]
 dependencies = [
     "psutil>=5.9.0",
-    "pywin32>=306",
+    "pywin32>=306; sys_platform == 'win32'",
+    # Both are imported unconditionally by the running agent; they were missing
+    # from the declared dependencies, so a clean install could not start.
+    "aiohttp>=3.9.0",
+    "ruamel.yaml>=0.18.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.3.0",
     "requests>=2.31.0",

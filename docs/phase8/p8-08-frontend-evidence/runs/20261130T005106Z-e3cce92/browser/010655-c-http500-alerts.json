@@ -1,0 +1,19 @@
+{
+  "scenario": "C-http500-alerts",
+  "records": [
+    {
+      "routeId": "alerts",
+      "route": "/alerts",
+      "scenario": "C-http500",
+      "at": "2026-11-30T01:06:55.029Z",
+      "urlPath": "/alerts",
+      "heading": "",
+      "roleAlerts": [],
+      "retryLabel": null,
+      "tableRows": 0,
+      "text": "",
+      "rootChildren": 0,
+      "crashed": true
+    }
+  ]
+}

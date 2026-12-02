@@ -13,6 +13,8 @@ import { Label } from '@components/ui/label'
 import { Textarea } from '@components/ui/textarea'
 import { cn } from '@lib/utils'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
+import { isQueryPaused } from '@lib/queryState'
 
 interface EnrollmentToken {
   id: string
@@ -73,7 +75,7 @@ export function EnrollmentTokensPage() {
   const [revokeReason, setRevokeReason] = useState('')
   const [showNewToken, setShowNewToken] = useState<{ token: string; prefix: string } | null>(null)
 
-  const { data: tokensResponse, isLoading, error, refetch } = useQuery<{
+  const { data: tokensResponse, isLoading, error, fetchStatus, refetch } = useQuery<{
     data: EnrollmentToken[]
     total: number
     page: number
@@ -176,10 +178,44 @@ export function EnrollmentTokensPage() {
 
   const filteredTokens = tokensResponse?.data || []
 
+  // WP-07 (SW-007): a paused query has no data and no error; without this branch the
+  // token table would render as a successful empty result.
+  if (isQueryPaused({ data: tokensResponse, fetchStatus })) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Enrollment Tokens</h1>
+          <p className="text-muted-foreground">Manage enrollment tokens for agent registration</p>
+        </div>
+        <Card>
+          <CardContent className="py-6">
+            <ApiPendingState resource="enrollment tokens" onRetry={() => refetch()} />
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
   if (isLoading) {
     return (
       <div className="flex h-screen items-center justify-center">
         <Loader2 className="animate-spin h-8 w-8 text-primary" />
+      </div>
+    )
+  }
+
+  if (error) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Enrollment Tokens</h1>
+          <p className="text-muted-foreground">Manage enrollment tokens for agent registration</p>
+        </div>
+        <Card>
+          <CardContent className="py-6">
+            <ApiErrorState error={error} resource="enrollment tokens" onRetry={() => refetch()} />
+          </CardContent>
+        </Card>
       </div>
     )
   }

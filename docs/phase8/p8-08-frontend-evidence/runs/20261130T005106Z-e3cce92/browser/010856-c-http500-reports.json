@@ -1,0 +1,19 @@
+{
+  "scenario": "C-http500-reports",
+  "records": [
+    {
+      "routeId": "reports",
+      "route": "/reports",
+      "scenario": "C-http500",
+      "at": "2026-11-30T01:08:56.031Z",
+      "urlPath": "/reports",
+      "heading": "Reports",
+      "roleAlerts": [],
+      "retryLabel": null,
+      "tableRows": 0,
+      "text": "SentinelWatch\nSentinelWatch\nDashboard\nEndpoints\nAgents\nProcesses\nProcess Explorer\nServices\nAlerts\nAI Investigation\nWindows Events\nDetection Rules\nReports\nAudit\nSettings\nCollapse\nReports\nGenerate and export security reports\nExport All\nLast 7 Days\nLast 30 Days\nAlerts\nEndpoints\nInvestigation\nAudit\nTotal Alerts\n0\nTotal alerts in period\nCritical\n0\nCritical severity\nHigh\n0\nHigh severity\nMedium\n0\nMedium severity\nAlert Timeline\nAlerts by Severity\nNo alert data available\nAlerts by Status\nNo status data available",
+      "rootChildren": 2,
+      "crashed": false
+    }
+  ]
+}

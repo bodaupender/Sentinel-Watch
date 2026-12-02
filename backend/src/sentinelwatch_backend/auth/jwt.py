@@ -1,7 +1,19 @@
 """
 JWT Token handling for SentinelWatch Backend.
+
+Every token this module mints carries a mandatory ``type`` claim and is bound
+to the configured issuer. Callers must state the type they expect when
+decoding, so:
+
+* a refresh token can never authenticate an API request, and
+* an access token can never be exchanged for a new session.
+
+Agent credentials use their own ``type`` value ("agent") because they are a
+machine credential with a different subject table and a credential-generation
+check; they are not interchangeable with user tokens either.
 """
 
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 from pydantic import BaseModel
@@ -9,6 +21,18 @@ from pydantic import BaseModel
 from jose import jwt, JWTError
 
 from ..config import get_config
+
+
+ACCESS_TOKEN_TYPE = "access"
+REFRESH_TOKEN_TYPE = "refresh"
+AGENT_TOKEN_TYPE = "agent"
+
+# Claims this module owns. Callers cannot set or shadow them through ``data``.
+_RESERVED_CLAIMS = frozenset({"exp", "iat", "type", "iss", "jti"})
+
+
+class InvalidTokenError(ValueError):
+    """Raised for a malformed, expired, wrongly-signed or wrong-type token."""
 
 
 class TokenData(BaseModel):
@@ -20,17 +44,45 @@ class TokenData(BaseModel):
     type: str = "access"
 
 
+def _encode(
+    data: Dict[str, Any],
+    expires_delta: timedelta,
+    token_type: str,
+) -> str:
+    """Sign ``data`` with the reserved claims set by this module."""
+    config = get_config()
+    now = datetime.now(timezone.utc)
+    to_encode = {key: value for key, value in data.items() if key not in _RESERVED_CLAIMS}
+    to_encode.update({
+        "exp": now + expires_delta,
+        "iat": now,
+        "type": token_type,
+        "iss": config.auth.jwt_issuer,
+        # Unique id. Without it, two tokens minted for the same subject in the
+        # same second carry identical claims and therefore identical bytes
+        # (HMAC is deterministic), which makes rotation a no-op and lets a
+        # rotated refresh token be replayed.
+        "jti": str(uuid.uuid4()),
+    })
+    return jwt.encode(to_encode, config.auth.jwt_secret, algorithm=config.auth.jwt_algorithm)
+
+
 def create_access_token(
     data: Dict[str, Any],
-    expires_delta: Optional[timedelta] = None
+    expires_delta: Optional[timedelta] = None,
+    token_type: str = ACCESS_TOKEN_TYPE,
 ) -> str:
-    """Create a JWT access token."""
+    """Create a signed token.
+
+    ``token_type`` defaults to an access token. Agent credentials pass
+    ``AGENT_TOKEN_TYPE`` explicitly; nothing else should.
+    """
     config = get_config()
-    to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=config.auth.access_token_expire_minutes))
-    to_encode.update({"exp": expire, "iat": datetime.now(timezone.utc), "type": to_encode.get("type", "access")})
-    encoded_jwt = jwt.encode(to_encode, config.auth.jwt_secret, algorithm=config.auth.jwt_algorithm)
-    return encoded_jwt
+    return _encode(
+        data,
+        expires_delta or timedelta(minutes=config.auth.access_token_expire_minutes),
+        token_type,
+    )
 
 
 def create_refresh_token(
@@ -39,27 +91,41 @@ def create_refresh_token(
 ) -> str:
     """Create a JWT refresh token."""
     config = get_config()
-    to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(days=config.auth.refresh_token_expire_days))
-    to_encode.update({"exp": expire, "iat": datetime.now(timezone.utc), "type": "refresh"})
-    encoded_jwt = jwt.encode(to_encode, config.auth.jwt_secret, algorithm=config.auth.jwt_algorithm)
-    return encoded_jwt
+    return _encode(
+        data,
+        expires_delta or timedelta(days=config.auth.refresh_token_expire_days),
+        REFRESH_TOKEN_TYPE,
+    )
 
 
-def decode_token(token: str) -> Dict[str, Any]:
-    """Decode and validate a JWT token."""
+def decode_token(token: str, *, expected_type: str) -> Dict[str, Any]:
+    """Decode a token and require it to be of ``expected_type``.
+
+    Verifies signature, allowed algorithm, expiration, issuer and the token
+    type. ``expected_type`` is keyword-only and mandatory so no call site can
+    accidentally accept whatever token happens to be presented.
+    """
     config = get_config()
     try:
-        payload = jwt.decode(token, config.auth.jwt_secret, algorithms=[config.auth.jwt_algorithm])
-        return payload
-    except JWTError:
-        raise ValueError("Invalid token")
+        payload = jwt.decode(
+            token,
+            config.auth.jwt_secret,
+            algorithms=[config.auth.jwt_algorithm],
+            issuer=config.auth.jwt_issuer,
+            options={"require_exp": True, "require_iat": True, "require_sub": True},
+        )
+    except JWTError as exc:
+        raise InvalidTokenError("Invalid token") from exc
+
+    if payload.get("type") != expected_type:
+        raise InvalidTokenError("Unexpected token type")
+    return payload
 
 
-def verify_token(token: str) -> bool:
-    """Verify if a token is valid."""
+def verify_token(token: str, *, expected_type: str = ACCESS_TOKEN_TYPE) -> bool:
+    """Verify if a token is valid for the given type."""
     try:
-        decode_token(token)
+        decode_token(token, expected_type=expected_type)
         return True
     except ValueError:
         return False

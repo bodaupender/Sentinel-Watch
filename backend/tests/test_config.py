@@ -95,6 +95,39 @@ class TestBackendConfig:
 
         assert config.auth.jwt_secret == "a-generated-secret-with-more-than-32-characters"
 
+    def test_env_overrides_yaml_database_url(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+        """Documented precedence is defaults < file < environment."""
+        monkeypatch.setenv("SW_BACKEND_DATABASE__URL", "sqlite+aiosqlite:///./from_env.db")
+        config_file = tmp_path / "config.yaml"
+        write_yaml(config_file, {"database": {"url": "sqlite+aiosqlite:///./from_yaml.db"}})
+
+        config = BackendConfig.load_from_file(config_file)
+
+        assert config.database.url == "sqlite+aiosqlite:///./from_env.db"
+
+    def test_yaml_value_used_when_env_absent(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+        monkeypatch.delenv("SW_BACKEND_DATABASE__URL", raising=False)
+        config_file = tmp_path / "config.yaml"
+        write_yaml(config_file, {"database": {"url": "sqlite+aiosqlite:///./from_yaml.db"}})
+
+        config = BackendConfig.load_from_file(config_file)
+
+        assert config.database.url == "sqlite+aiosqlite:///./from_yaml.db"
+
+    def test_retention_config_defaults_and_disabling(self):
+        """A zero retention window disables purging instead of deleting everything."""
+        from sentinelwatch_backend.config import RetentionConfig
+
+        config = BackendConfig()
+        assert config.retention.process_telemetry_days == 30
+        assert config.retention.service_telemetry_days == 90
+        assert config.retention.alerts_days == 365
+        assert config.retention.audit_logs_days == 2555
+        assert RetentionConfig(process_telemetry_days=0).process_telemetry_days == 0
+
+        with pytest.raises(ValueError):
+            RetentionConfig(batch_size=0)
+
     def test_cors_allowed_origins_list(self):
         """Test CORS allowed origins parsing."""
         config = BackendConfig(cors={"allowed_origins": "https://a.com, https://b.com,https://c.com"})

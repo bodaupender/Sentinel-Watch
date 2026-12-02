@@ -1,0 +1,27 @@
+{
+  "probe": "wp06-environment-blockers",
+  "generated_at": "2026-12-01T04:34:45.536795+00:00",
+  "platform": "win32",
+  "repository": "C:\\Users\\lenovo\\Downloads\\CYBER SECURITY PROJECTS\\Project by Unified Mentor 3\\SentinelWatch",
+  "postgresql": {
+    "id": "SW-201",
+    "url_supplied": false,
+    "asyncpg_installed": false,
+    "tcp_5432_listening": true,
+    "available": false,
+    "prerequisite": "a reachable PostgreSQL server plus SW_PHASE8_POSTGRES_URL (with credentials) and the asyncpg driver",
+    "blocked_because": "no PostgreSQL URL was supplied"
+  },
+  "windows_security_channel": {
+    "id": "SW-202",
+    "process_elevated": false,
+    "command": "wevtutil qe Security /c:1 /rd:true /f:json",
+    "exit_code": 5,
+    "stdout_first_200_chars": "",
+    "stderr_first_200_chars": "Access is denied.\n\nFailed to open event query.\nAccess is denied.",
+    "read_succeeded": false,
+    "prerequisite": "run the agent and this probe from an elevated (Administrator) context",
+    "status": "BLOCKED",
+    "blocked_because": "process is not elevated; Security channel read denied"
+  }
+}

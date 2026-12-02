@@ -1,0 +1,20 @@
+{
+  "scenario": "C-http500-processes",
+  "records": [
+    {
+      "routeId": "processes",
+      "route": "/processes",
+      "scenario": "C-http500",
+      "urlPath": "/processes",
+      "heading": "",
+      "roleAlerts": [],
+      "retryLabel": null,
+      "tableRows": 0,
+      "text": "",
+      "requests": [],
+      "consoleErrors": [],
+      "rootChildren": 0,
+      "at": "2026-11-29T03:23:17.455Z"
+    }
+  ]
+}

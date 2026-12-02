@@ -27,6 +27,8 @@ import { Skeleton } from '@components/ui/skeleton'
 import { Separator } from '@components/ui/separator'
 import { cn } from '@lib/utils'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
+import { isQueryPaused } from '@lib/queryState'
 import { formatDate, formatRelativeTime } from '@lib/utils'
 
 interface ProcessTelemetry {
@@ -131,7 +133,7 @@ export function ProcessExplorerPage() {
     status: '',
   })
 
-  const { data: processesResponse, isLoading, error } = useQuery<ProcessListResponse>({
+  const { data: processesResponse, isLoading, error, fetchStatus, refetch } = useQuery<ProcessListResponse>({
     queryKey: ['processes', 'list', page, pageSize, sort, order, filters],
     queryFn: async () => {
       const params = new URLSearchParams({
@@ -147,11 +149,10 @@ export function ProcessExplorerPage() {
       const response = await api.get<ProcessListResponse>(`/api/v1/telemetry/processes?${params.toString()}`)
       return response.data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
     refetchInterval: 60_000,
   })
 
-  const { data: processDetail, isLoading: detailLoading } = useQuery<ProcessDetailResponse>({
+  const { data: processDetail, isLoading: detailLoading, error: detailError } = useQuery<ProcessDetailResponse>({
     queryKey: ['process', 'detail', selectedProcess?.id],
     queryFn: async () => {
       const response = await api.get(`/api/v1/telemetry/processes/${selectedProcess?.id}`)
@@ -201,6 +202,24 @@ export function ProcessExplorerPage() {
       default:
         return <Badge>{status}</Badge>
     }
+  }
+
+  // WP-07 (SW-007): a paused query has no data and no error; without this branch the
+  // table renders as a successful empty result.
+  if (isQueryPaused({ data: processesResponse, fetchStatus })) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Process Explorer</h1>
+          <p className="text-muted-foreground">Search and analyze running processes across endpoints</p>
+        </div>
+        <Card>
+          <CardContent className="py-6">
+            <ApiPendingState resource="processes" onRetry={() => refetch()} />
+          </CardContent>
+        </Card>
+      </div>
+    )
   }
 
   if (isLoading) {
@@ -275,10 +294,8 @@ export function ProcessExplorerPage() {
           </div>
         </div>
         <Card>
-          <CardContent className="text-center py-8">
-            <Cpu className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Failed to load processes</h2>
-            <p className="mt-2 text-muted-foreground">{error.message || 'Unknown error'}</p>
+          <CardContent className="py-6">
+            <ApiErrorState error={error} resource="processes" onRetry={() => refetch()} />
           </CardContent>
         </Card>
       </div>

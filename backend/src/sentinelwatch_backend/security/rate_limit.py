@@ -69,14 +69,20 @@ class TokenBucketRateLimiter:
 
 
 def _rate_limit_for_path(path: str, config):
+    """Map a request path to its rate-limit class.
+
+    Agent endpoints are served at /agent/v1 (their router has no /api parent
+    prefix), so they must be matched before the dashboard /api/ check or they
+    would fall through to ``None`` and go unthrottled.
+    """
+    if path.startswith("/agent/v1/"):
+        if path.startswith("/agent/v1/register"):
+            return "register", config.register_limit, config.register_burst
+        return "agent", config.agent_limit, config.agent_burst
     if not path.startswith("/api/"):
         return None
-    if path.startswith("/api/v1/agent/v1/register"):
-        return "register", config.register_limit, config.register_burst
     if path.startswith("/api/v1/auth/"):
         return "auth", config.auth_limit, config.auth_burst
-    if path.startswith("/api/v1/agent/v1/"):
-        return "agent", config.agent_limit, config.agent_burst
     return "default", config.default_limit, config.default_burst
 
 

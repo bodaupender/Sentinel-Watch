@@ -56,19 +56,63 @@ def _build_alembic_cfg(database_url: str) -> AlembicConfig:
     ``_PROJECT_ROOT`` so that scripts_location resolves correctly."""
     cfg = AlembicConfig(_PROJECT_ROOT / "alembic.ini")
     cfg.set_main_option("sqlalchemy.url", database_url)
+    # env.py prefers this explicit value over the application configuration.
+    cfg.attributes["sqlalchemy_url"] = database_url
     return cfg
+
+
+def migrations_pending(database_url: str) -> bool:
+    """Return True when the database is not at the Alembic head revision.
+
+    Unknown state (remote database, unreadable file, fresh file) returns True so
+    callers take the safe path: back up (when the file exists) and migrate.
+    """
+    try:
+        from alembic.script import ScriptDirectory
+
+        head = ScriptDirectory.from_config(_build_alembic_cfg(database_url)).get_current_head()
+    except Exception as exc:  # noqa: BLE001 - never block startup on a lookup error
+        logger.warning("migration_head_lookup_failed", error=str(exc))
+        return True
+
+    if "sqlite" not in database_url:
+        return True
+
+    db_file = _resolve_sqlite_path(database_url)
+    if not db_file.exists():
+        return True
+
+    try:
+        conn = sqlite3.connect(str(db_file))
+        try:
+            row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        # No alembic_version table: an unmanaged or pre-migration database.
+        return True
+
+    current = row[0] if row else None
+    if current != head:
+        logger.info("database_migrations_pending", current=current, head=head)
+        return True
+    return False
 
 
 async def _run_migrations_via_subprocess(database_url: str) -> bool:
     """Run ``alembic upgrade head`` in a child process to avoid event-loop
     conflicts while uvicorn is already running.  Returns True on success."""
-    cfg = _build_alembic_cfg(database_url)
+    _build_alembic_cfg(database_url)  # validates the config/script location
+    env = dict(os.environ)
+    # env.py reads this so the explicit URL wins over config/backend.yaml.
+    env["SW_ALEMBIC_DB_URL"] = database_url
     result = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=str(_PROJECT_ROOT),
         capture_output=True,
         text=True,
         timeout=120,
+        env=env,
     )
     if result.returncode == 0:
         logger.info("database_initialized")
@@ -147,13 +191,26 @@ async def initialize_database_safe(
     force_migrate: bool = False,
     skip_backup: bool = False,
 ) -> bool:
-    """Initialize database safely, preserving existing data."""
+    """Initialize the database and apply pending migrations.
+
+    Every startup compares the recorded revision with the Alembic head. An
+    existing database that already matches the head is left alone; a database
+    that exists but is behind is backed up and upgraded. Previously any
+    existing database caused an early return, so new migration files were never
+    applied to a deployment that had already been initialised once.
+    """
     config = get_config()
 
     db_exists = await check_database_exists()
 
-    if db_exists and not force_migrate:
-        logger.info("database_exists_skip_init", message="Database already initialized.")
+    # Ensure the data directory exists before attempting any operation.
+    db_file = _resolve_sqlite_path(config.database.url)
+    _ensure_data_dir(db_file)
+
+    pending = migrations_pending(config.database.url)
+
+    if db_exists and not pending and not force_migrate:
+        logger.info("database_schema_current", message="Database already at Alembic head.")
         return True
 
     if db_exists:
@@ -162,10 +219,6 @@ async def initialize_database_safe(
             await backup_database("pre_migration")
     else:
         logger.info("database_not_found_creating", message="No existing database found, creating new schema...")
-
-    # Ensure the data directory exists before attempting any operation.
-    db_file = _resolve_sqlite_path(config.database.url)
-    _ensure_data_dir(db_file)
 
     return await _run_migrations_via_subprocess(config.database.url)
 
@@ -204,9 +257,12 @@ async def verify_database_schema() -> dict:
                 rows = await cur.fetchall()
                 existing_tables = {row[0] for row in rows}
 
+        # Alembic's bookkeeping table and SQLite's internal tables are not part
+        # of the ORM schema and must not be reported as drift.
+        internal_tables = {"alembic_version", "sqlite_sequence"}
         result["tables_found"] = len(existing_tables)
         result["missing_tables"] = sorted(expected_tables - existing_tables)
-        result["extra_tables"] = sorted(existing_tables - expected_tables)
+        result["extra_tables"] = sorted(existing_tables - expected_tables - internal_tables)
         result["schema_ok"] = len(result["missing_tables"]) == 0
 
         logger.info(
@@ -286,9 +342,14 @@ async def verify_database_integrity() -> dict:
         conn = sqlite3.connect(str(db_file))
         cursor = conn.cursor()
 
-        # Check foreign keys are enforced.
+        # SQLite enforcement is a per-connection setting, so a fresh
+        # connection always reports 0 for PRAGMA foreign_keys no matter how
+        # the application configures its engine. Enable it here to verify the
+        # database is capable of FK enforcement, and report violations from
+        # foreign_key_check rather than the new connection's default.
+        cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA foreign_keys")
-        fk_enabled = cursor.fetchone()[0]
+        fk_supported = cursor.fetchone()[0] == 1
 
         cursor.execute("PRAGMA foreign_key_check")
         violations = cursor.fetchall()
@@ -298,8 +359,10 @@ async def verify_database_integrity() -> dict:
 
         conn.close()
 
-        result["foreign_keys_ok"] = fk_enabled == 1 and len(violations) == 0
+        result["foreign_keys_supported"] = fk_supported
+        result["foreign_keys_ok"] = fk_supported and len(violations) == 0
         all_clean = all(row[0] == "ok" for row in integrity)
+        result["integrity_ok"] = all_clean
         result["checks_passed"] = result["foreign_keys_ok"] and all_clean
 
         if violations:

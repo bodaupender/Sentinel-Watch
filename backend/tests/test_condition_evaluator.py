@@ -89,10 +89,10 @@ class TestConditionEvaluator:
     def test_matches_regex(self, evaluator):
         telemetry = {"process_exe": "C:\\Users\\evil\\hack.exe"}
         assert evaluator.evaluate(
-            'process_exe matches regex "(?i)(temp|tmp)\\"', telemetry
+            'process_exe matches regex "(?i)(temp|tmp)"', telemetry
         ) is False
         assert evaluator.evaluate(
-            'process_exe matches regex "(?i)users\\\\\\"', telemetry
+            'process_exe matches regex "(?i)users\\\\"', telemetry
         ) is True
 
     def test_nested_field_access(self, evaluator):
@@ -128,6 +128,45 @@ class TestConditionEvaluator:
 
 
 # ---------- evaluate_rules convenience helper ----------
+
+class TestModuleImportContract:
+    """SW-001 regression: the module-level annotation must not require a runtime import."""
+
+    def test_module_imports_and_exposes_helper(self):
+        import importlib
+
+        module = importlib.import_module(
+            "sentinelwatch_backend.detection_rules.condition_evaluator"
+        )
+        assert callable(module.evaluate_rule_condition)
+
+    def test_rule_condition_helper_accepts_a_rule_object(self):
+        from sentinelwatch_backend.detection_rules.condition_evaluator import (
+            evaluate_rule_condition,
+        )
+
+        class FakeRule:
+            condition = 'process_name == "evil.exe"'
+
+        assert evaluate_rule_condition(FakeRule(), {"process_name": "evil.exe"}) is True
+        assert evaluate_rule_condition(FakeRule(), {"process_name": "good.exe"}) is False
+
+    def test_no_circular_import_between_evaluator_and_rule_model(self):
+        """Both import orders must succeed in fresh interpreters."""
+        import subprocess
+        import sys
+
+        for module in (
+            "sentinelwatch_backend.detection_rules.condition_evaluator",
+            "sentinelwatch_backend.detection_rules.rule_model",
+        ):
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", f"import {module}"],
+                capture_output=True,
+                text=True,
+            )
+            assert result.returncode == 0, result.stderr
+
 
 class TestEvaluateRules:
     def test_skips_inactive(self):

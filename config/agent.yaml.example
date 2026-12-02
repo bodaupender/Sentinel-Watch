@@ -6,11 +6,20 @@
 backend:
   # Backend URL (HTTPS in production)
   url: "https://api.sentinelwatch.local"
-  api_prefix: "/api/v1"
+  # Agent API root on the backend (backend mounts the agent router at /agent/v1).
+  api_prefix: "/agent/v1"
   timeout: 30
   max_retries: 3
   retry_base_delay: 1.0
   retry_max_delay: 60.0
+  # Circuit-breaker probe interval (seconds), 5-300. While the circuit is open
+  # the flush loop wakes just after this deadline, so backend recovery resumes
+  # within one interval instead of waiting a stale exponential backoff.
+  circuit_reset_seconds: 15.0
+  # Flush-loop cadence and the bounded backoff used before the circuit opens.
+  flush_interval_seconds: 5.0
+  flush_backoff_base_seconds: 5.0
+  flush_backoff_max_seconds: 15.0
 
 # TLS/mTLS configuration
 tls:
@@ -49,18 +58,29 @@ collection:
   config: 300
 
 # Batching configuration
+# Both queue limits are enforced on every enqueue. max_pending_bytes caps
+# memory when record sizes vary (process vs event-log telemetry); the record
+# count alone is not a safe bound. Defaults cap buffered telemetry at ~128 MiB
+# across the four collectors. Over the record budget the OLDEST records are
+# evicted and counted in records_dropped (never silently discarded).
 batching:
   max_size: 100
   max_interval: 5.0
-  compress: true
-  compression_level: 3
+  max_pending_records: 10000
+  max_pending_bytes: 33554432
+  # Collectors slow down once any buffer reaches this fraction of capacity.
+  backpressure_threshold: 0.8
+  # Wire compression is not implemented (WP-08): the agent always sends
+  # uncompressed JSON with no Content-Encoding. `compress: true` is rejected
+  # at startup; `compression_level` is reserved for a future implementation.
+  compress: false
 
 # Event log configuration
 eventlog:
   channels:
-    - "Security"
-    - "System"
-    - "Application"
+    - 'Security'
+    - 'System'
+    - 'Application'
   event_ids:
     - 4688
     - 4689
@@ -98,18 +118,18 @@ startup:
 redaction:
   enabled: true
   patterns:
-    - "(?i)(--?password\\s*[=:])[^\s]+"
-    - "(?i)(--?token\\s*[=:])[^\s]+"
-    - "(?i)(--?key\\s*[=:])[^\s]+"
-    - "(?i)(--?secret\\s*[=:])[^\s]+"
-    - "(?i)(api[_-]?key\\s*[=:])[^\s]+"
-    - "(?i)(access[_-]?token\\s*[=:])[^\s]+"
-    - "(?i)(aws[_-]?access[_-]?key[_-]?id\\s*[=:])[^\s]+"
-    - "(?i)(aws[_-]?secret[_-]?access[_-]?key\\s*[=:])[^\s]+"
-    - "(?i)(github[_-]?token\\s*[=:])[^\s]+"
-    - "(?i)(database[_-]?url\\s*[=:])[^\s]+"
-    - "(?i)(connection[_-]?string\\s*[=:])[^\s]+"
-    - "([A-Za-z0-9+/]{40,}={0,2})"
+    - '(?i)(--?password\s*[=:])[^\s]+'
+    - '(?i)(--?token\s*[=:])[^\s]+'
+    - '(?i)(--?key\s*[=:])[^\s]+'
+    - '(?i)(--?secret\s*[=:])[^\s]+'
+    - '(?i)(api[_-]?key\s*[=:])[^\s]+'
+    - '(?i)(access[_-]?token\s*[=:])[^\s]+'
+    - '(?i)(aws[_-]?access[_-]?key[_-]?id\s*[=:])[^\s]+'
+    - '(?i)(aws[_-]?secret[_-]?access[_-]?key\s*[=:])[^\s]+'
+    - '(?i)(github[_-]?token\s*[=:])[^\s]+'
+    - '(?i)(database[_-]?url\s*[=:])[^\s]+'
+    - '(?i)(connection[_-]?string\s*[=:])[^\s]+'
+    - '([A-Za-z0-9+/]{40,}={0,2})'
   replacement: "[REDACTED]"
 
 # Health monitoring configuration

@@ -9,6 +9,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Skeleton } from '@components/ui/skeleton'
 import { cn } from '@lib/utils'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
+import { isQueryPaused } from '@lib/queryState'
 import { formatRelativeTime } from '@lib/utils'
 
 interface ProcessTelemetry {
@@ -57,7 +59,7 @@ export function ProcessesPage() {
     username: '',
   })
 
-  const { data: processesResponse, isLoading, error, refetch } = useQuery<ProcessListResponse, Error>({
+  const { data: processesResponse, isLoading, error, fetchStatus, refetch } = useQuery<ProcessListResponse, Error>({
     queryKey: ['processes', 'list', page, pageSize, sort, order, filters, search],
     queryFn: async () => {
       const params = new URLSearchParams({
@@ -73,7 +75,6 @@ export function ProcessesPage() {
       const response = await api.get<ProcessListResponse>(`/api/v1/telemetry/processes?${params.toString()}`)
       return response.data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
     refetchInterval: 60_000,
   })
   const { data: agentResponse } = useQuery<{ data: { id: string; hostname: string; status: string }[] }>({
@@ -95,6 +96,24 @@ export function ProcessesPage() {
   const clearFilters = () => {
     setFilters({ agent_id: '', name: '', username: '' })
     setSearch('')
+  }
+
+  // WP-07 (SW-007): a paused query (inactive window / offline) has no data and no
+  // error, so without this branch the table below renders as a successful empty result.
+  if (isQueryPaused({ data: processesResponse, fetchStatus })) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Processes</h1>
+          <p className="text-muted-foreground">Search and analyze running processes across endpoints</p>
+        </div>
+        <Card>
+          <CardContent className="py-6">
+            <ApiPendingState resource="processes" onRetry={() => refetch()} />
+          </CardContent>
+        </Card>
+      </div>
+    )
   }
 
   if (isLoading) {
@@ -153,11 +172,8 @@ export function ProcessesPage() {
           </div>
         </div>
         <Card>
-          <CardContent className="text-center py-8">
-            <Cpu className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Failed to load processes</h2>
-            <p className="mt-2 text-muted-foreground">{error.message || 'Unknown error'}</p>
-            <Button className="mt-4" onClick={() => refetch()}>Retry</Button>
+          <CardContent className="py-6">
+            <ApiErrorState error={error} resource="processes" onRetry={() => refetch()} />
           </CardContent>
         </Card>
       </div>

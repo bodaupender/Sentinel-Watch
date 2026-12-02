@@ -1,8 +1,28 @@
 """
-Service and Process Detections for SentinelWatch.
+Service, process and startup detections for SentinelWatch.
 
-Defensive detections for Windows process and service telemetry.
-Implements the detection rules specified in Phase 3 Steps 2-4.
+Every condition below is written against the field contract produced by:
+
+    agent collector model  ->  backend ingestion  ->  DetectionEngine._normalize_telemetry
+
+See PHASE_3_DETECTION_ENGINE_REPORT.md for the field mapping. A condition that
+references a field no component produces is a rule that can never fire, so
+nothing here refers to a field without a documented producer.
+
+Field vocabulary used by the rules
+----------------------------------
+service   service_name, service_display_name, service_binary_path,
+          service_binary_directory, service_account, service_start_type,
+          service_status, service_binary_path_unquoted_with_spaces,
+          service_binary_writable, service_directory_writable, is_new_service
+process   process_name, process_exe, process_exe_directory, process_cmdline,
+          process_pid, parent_pid, parent_process_name, parent_process_exe,
+          process_username, process_integrity_level, process_signature.is_signed,
+          process_signature_verified, is_new_process
+startup   startup_source, startup_name, startup_entry, startup_command,
+          startup_executable_path, startup_user_context, task_actions,
+          task_triggers, is_new_startup_entry, inventory_growth_ratio,
+          observed_entity_count, baseline_size
 """
 
 from typing import Dict, Any, Optional, List
@@ -19,11 +39,15 @@ from .rule_model import (
 UNQUOTED_SERVICE_PATH = DetectionRule(
     rule_id="SV-001",
     rule_name="Unquoted Service Path Detection",
-    description="Detects Windows services with unquoted service paths that could lead to hijacking",
+    description="Detects Windows services whose unquoted image path hides the executable behind a directory containing spaces",
     category="service",
     severity="high",
     confidence=70.0,
-    condition='service_binary_path matches regex "^[A-Za-z]:\\\\[^\"\\s]+\\s+[^/]" and not (service_binary_path.startswith("\"") and service_binary_path.endswith("\""))',
+    # Derived at ingestion time from the reported image path. Only a space in
+    # the *directory* portion of an unquoted path is exploitable; arguments that
+    # contain spaces are not, which the previous regex-based condition could not
+    # distinguish.
+    condition='service_binary_path and service_binary_path_unquoted_with_spaces',
     mitre_techniques=["T1543.003"],
     evidence_requirements=["service_binary_path", "service_name", "service_display_name"],
     investigation_guidance="Check if the service binary path is properly quoted. Unquoted paths with spaces can be exploited for hijacking. Verify the service binary location.",
@@ -43,9 +67,13 @@ WRITABLE_SERVICE_BINARY = DetectionRule(
     category="service",
     severity="medium",
     confidence=65.0,
-    condition="service_binary_path and service_binary_is_writable_by_non_admin",
+    # The agent reports this as config_audit.binary_writable_by_user; the backend
+    # normaliser exposes it as service_binary_writable. The previous condition
+    # tested for "service_binary_permissions" in ["WRITE", "FULL"], a field and
+    # value vocabulary no component produces.
+    condition="service_binary_path and service_binary_writable",
     mitre_techniques=["T1543.003"],
-    evidence_requirements=["service_binary_path", "service_binary_permissions"],
+    evidence_requirements=["service_binary_path", "service_binary_writable"],
     investigation_guidance="Check service binary file permissions. If writable by non-admin users, this could allow service modification by standard users.",
     version=1,
     enabled=True,
@@ -63,9 +91,9 @@ WRITABLE_SERVICE_DIR = DetectionRule(
     category="service",
     severity="medium",
     confidence=60.0,
-    condition="service_binary_directory and directory_is_writable_by_non_admin",
+    condition="service_binary_directory and service_directory_writable",
     mitre_techniques=["T1543.003"],
-    evidence_requirements=["service_binary_path", "service_binary_directory", "directory_permissions"],
+    evidence_requirements=["service_binary_path", "service_binary_directory", "service_directory_writable"],
     investigation_guidance="Check the directory containing the service binary. If writable by non-admin users, this could allow service binary replacement.",
     version=1,
     enabled=True,
@@ -83,9 +111,13 @@ UNEXPECTED_SERVICE_INSTALL = DetectionRule(
     category="service",
     severity="high",
     confidence=75.0,
-    condition="new_service_detected and service_name not in known_services",
+    # is_new_service is produced by the behavioural baseline: true when the
+    # service name was not present in an earlier observation of this endpoint.
+    # The previous condition tested "service_name not in known_services", and no
+    # component ever produced known_services, so the rule could not fire.
+    condition="is_new_service",
     mitre_techniques=["T1543.003"],
-    evidence_requirements=["service_name", "service_display_name", "service_binary_path", "service_start_type"],
+    evidence_requirements=["service_name", "service_display_name", "service_binary_path", "service_start_type", "is_new_service"],
     investigation_guidance="Check if the newly installed service is expected. Look for services with names similar to legitimate services but in unusual locations. Check the service binary path and start type.",
     version=1,
     enabled=True,
@@ -99,18 +131,22 @@ UNEXPECTED_SERVICE_INSTALL = DetectionRule(
 SUSPICIOUS_SERVICE_ACCOUNT = DetectionRule(
     rule_id="SV-005",
     rule_name="Suspicious Service Account Configuration",
-    description="Detects services running with unusual or high-privilege accounts",
+    description="Detects services running under a plain or unusual account instead of a built-in or virtual service account",
     category="service",
     severity="high",
     confidence=70.0,
-    condition='service_account not in ["LocalSystem", "NetworkService", "LocalService"] and not service_account.matches(r"^[A-Za-z]{1,2}\\\\.[A-Za-z]{1,}")',
+    # The previous condition used ".matches regex(r\"...\")" method-call syntax
+    # that the condition language does not support, and a pattern that matched
+    # almost nothing. This version names the accounts that are expected and
+    # allows the documented NT SERVICE\<name> virtual account form.
+    condition='service_account and service_account not in ["LocalSystem", "NetworkService", "LocalService", "NT AUTHORITY\\\\SYSTEM", "NT AUTHORITY\\\\LOCAL SERVICE", "NT AUTHORITY\\\\NETWORK SERVICE"] and not service_account matches regex "(?i)^nt service\\\\"',
     mitre_techniques=["T1543.003"],
     evidence_requirements=["service_account", "service_name", "service_display_name"],
-    investigation_guidance="Check if the service account is expected. Service accounts should typically be LocalSystem, NetworkService, or a dedicated domain account. Unusual accounts may indicate privilege escalation or persistence.",
+    investigation_guidance="Check if the service account is expected. Service accounts should typically be a built-in account, an NT SERVICE virtual account, or a documented domain service account. A service running as a personal or local user may indicate privilege escalation or persistence.",
     version=1,
     enabled=True,
-    false_positive_rate=0.15,
-    false_positive_justification="Some applications require specific service accounts to function.",
+    false_positive_rate=0.25,
+    false_positive_justification="Some applications legitimately require a dedicated domain user account.",
     suppression_expiry=None,
 )
 
@@ -123,9 +159,12 @@ LOOKALIKE_PROCESS_NAME = DetectionRule(
     category="process",
     severity="medium",
     confidence=65.0,
-    condition='process_name in ["sihost.exe", "svch0st.exe", "explore.exe", "csrss.exe", "lsass.exe", "services.exe", "winlogon.exe"] and process_exe not in expected_paths',
+    # Path containment, not list membership. "process_exe not in
+    # [\"C:\\\\Windows\\\\System32\\\\\"]" compared a full file path against directory
+    # strings, so it was true for every record including legitimate binaries.
+    condition='process_name in ["sihost.exe", "svch0st.exe", "explore.exe", "csrss.exe", "lsass.exe", "services.exe", "winlogon.exe"] and not (process_exe under "C:\\Windows\\System32" or process_exe under "C:\\Windows\\SysWOW64")',
     mitre_techniques=["T1036.005"],
-    evidence_requirements=["process_name", "process_exe", "process_pid", "process_ppid"],
+    evidence_requirements=["process_name", "process_exe", "process_pid", "parent_pid"],
     investigation_guidance="Check if the process name is a lookalike of a legitimate system process. Verify the executable path and parent process. Legitimate system processes run from specific locations.",
     version=1,
     enabled=True,
@@ -163,7 +202,7 @@ UNEXPECTED_SCRIPT_INTERPRETER = DetectionRule(
     category="process",
     severity="medium",
     confidence=60.0,
-    condition='process_name in ["powershell.exe", "wscript.exe", "cscript.exe", "mshta.exe"] and process_exe not in ["C:\\Windows\\System32\\", "C:\\Windows\\SysWOW64\\"]',
+    condition='process_name in ["powershell.exe", "wscript.exe", "cscript.exe", "mshta.exe"] and not (process_exe under "C:\\Windows\\System32" or process_exe under "C:\\Windows\\SysWOW64")',
     mitre_techniques=["T1059.001", "T1059.003", "T1059.005"],
     evidence_requirements=["process_name", "process_exe", "process_cmdline", "process_username"],
     investigation_guidance="Script interpreters should typically run from System32 or SysWOW64. Execution from temp directories, user profiles, or network shares is suspicious.",
@@ -223,9 +262,12 @@ UNSIGNED_EXECUTABLE_ANOMALY = DetectionRule(
     category="process",
     severity="medium",
     confidence=55.0,
-    condition='not process_signature.is_signed and (process_username in ["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE"] or process_integrity_level in ["High", "System"])',
+    # "not process_signature.is_signed" evaluated to true whenever signature
+    # data was absent, because a missing field was treated as a false value.
+    # "-- false" pins the condition to a *recorded* unsigned signature.
+    condition='process_signature.is_signed == false and process_signature_verified and (process_username in ["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE"] or process_integrity_level in ["High", "System"])',
     mitre_techniques=["T1055", "T1036"],
-    evidence_requirements=["process_exe", "process_signature", "process_username", "process_integrity_level"],
+    evidence_requirements=["process_exe", "process_signature", "process_signature_verified", "process_username", "process_integrity_level"],
     investigation_guidance="Unsigned executables running with high privileges are suspicious. Check the file origin, hash reputation, and parent process.",
     version=1,
     enabled=True,
@@ -243,7 +285,7 @@ UNEXPECTED_PRIVILEGED_PROCESS = DetectionRule(
     category="process",
     severity="high",
     confidence=75.0,
-    condition='process_integrity_level in ["High", "System"] and process_name not in expected_system_processes',
+    condition='process_integrity_level in ["High", "System"] and process_name not in ["svchost.exe", "lsass.exe", "csrss.exe", "wininit.exe", "services.exe", "smss.exe", "winlogon.exe"]',
     mitre_techniques=["T1055", "T1068"],
     evidence_requirements=["process_name", "process_exe", "process_integrity_level", "process_username", "process_pid"],
     investigation_guidance="Processes running with High or System integrity should be well-known system processes. Unexpected processes at this level may indicate privilege escalation.",
@@ -263,7 +305,7 @@ SUSPICIOUS_COMMAND_LINE = DetectionRule(
     category="process",
     severity="high",
     confidence=80.0,
-    condition='process_cmdline matches regex "(?i)(-enc|--encoded|-nop|--noninteractive|bypass|-w hidden|downloadstring|invoke-expression|iex|frombase64|iex|powershell.*-e|certutil.*-decode|regsvr32.*scrobj|rundll32.*javascript|mshta.*javascript)"',
+    condition='process_cmdline matches regex "(?i)(-enc|--encoded|-nop|--noninteractive|bypass|-w hidden|downloadstring|invoke-expression|iex|frombase64|powershell.*-e|certutil.*-decode|regsvr32.*scrobj|rundll32.*javascript|mshta.*javascript)"',
     mitre_techniques=["T1059.001", "T1027", "T1218"],
     evidence_requirements=["process_cmdline", "process_name", "process_pid", "process_username"],
     investigation_guidance="These command line patterns are commonly used in obfuscated payloads and living-off-the-land attacks. Review the full command line and parent process.",
@@ -279,18 +321,23 @@ SUSPICIOUS_COMMAND_LINE = DetectionRule(
 PROCESS_BASELINE_DEVIATION = DetectionRule(
     rule_id="PR-009",
     rule_name="Process Baseline Deviation",
-    description="Detects processes that deviate from established baselines (execution time, frequency, user context)",
+    description="Detects system process names that are new to the endpoint or running outside their expected user context",
     category="process",
     severity="medium",
     confidence=50.0,
-    condition='process_name in known_processes and (execution_time outside expected_window or user_context != expected_user or frequency > expected_frequency)',
+    # The previous condition used "create_time outside {\"min\": 0, \"max\":
+    # 3600}", a syntax the language never supported (an operator that does not
+    # exist plus a dictionary literal), so the rule could not parse. Deviation is
+    # now expressed with the two signals the contract actually provides: first
+    # observation of the name, and a user context that is not SYSTEM.
+    condition='process_name in ["svchost.exe", "lsass.exe", "csrss.exe", "wininit.exe", "services.exe", "smss.exe", "winlogon.exe"] and (is_new_process or process_username != "SYSTEM")',
     mitre_techniques=["T1059", "T1053"],
-    evidence_requirements=["process_name", "process_username", "create_time", "execution_history"],
-    investigation_guidance="Processes that deviate from historical baselines may indicate account compromise or unauthorized activity. Review the execution pattern and user context.",
+    evidence_requirements=["process_name", "process_username", "process_exe", "is_new_process"],
+    investigation_guidance="A system process name that has never been seen on this endpoint, or that is running outside the SYSTEM account, may indicate name masquerading or account compromise. Verify the executable path and parent process.",
     version=1,
     enabled=True,
     false_positive_rate=0.25,
-    false_positive_justification="Baselines may not capture all legitimate variations in process behavior.",
+    false_positive_justification="Baselines may not capture all legitimate variations in process behaviour, and some Windows builds run system-named processes under other accounts.",
     suppression_expiry=None,
 )
 
@@ -299,18 +346,21 @@ PROCESS_BASELINE_DEVIATION = DetectionRule(
 UNEXPECTED_PROCESS_EXECUTION = DetectionRule(
     rule_id="PR-010",
     rule_name="Unexpected Process Execution",
-    description="Detects processes that are unexpected in the current environment context",
+    description="Detects processes that are new to this endpoint's behavioural baseline",
     category="process",
     severity="medium",
     confidence=55.0,
-    condition='process_name not in environment_baseline and not process_name in allowed_processes',
+    # The previous condition was a hard-coded allowlist of ten Windows binaries,
+    # not a baseline: every other process on the host matched. is_new_process is
+    # produced by the baseline store from previously observed executions.
+    condition="is_new_process",
     mitre_techniques=["T1059"],
-    evidence_requirements=["process_name", "process_exe", "process_cmdline", "process_username", "process_pid"],
-    investigation_guidance="Processes not in the environment baseline may indicate unauthorized software or lateral movement. Verify the executable hash and origin.",
+    evidence_requirements=["process_name", "process_exe", "process_cmdline", "process_username", "process_pid", "is_new_process"],
+    investigation_guidance="A process not previously observed on this endpoint may be unauthorised software or lateral movement. Verify the executable hash and origin.",
     version=1,
     enabled=True,
-    false_positive_rate=0.20,
-    false_positive_justification="New legitimate software may not be in the baseline yet.",
+    false_positive_rate=0.35,
+    false_positive_justification="Legitimate software installation, updates and one-off administrative tools all produce first-time process executions.",
     suppression_expiry=None,
 )
 
@@ -319,13 +369,16 @@ UNEXPECTED_PROCESS_EXECUTION = DetectionRule(
 STARTUP_UNEXPECTED_ENTRY = DetectionRule(
     rule_id="ST-001",
     rule_name="Unexpected Startup Entry",
-    description="Detects unexpected entries in startup locations",
+    description="Detects startup entries that are new to this endpoint's baseline",
     category="startup",
     severity="high",
     confidence=80.0,
-    condition='startup_entry not in known_startup_entries and startup_source in ["registry_run", "registry_runonce", "startup_folder", "scheduled_task"]',
+    # Values match the agent's StartupSource enum (startup_folder_user /
+    # startup_folder_common, not the previously used "startup_folder"), and the
+    # five-product allowlist is replaced by the observed baseline.
+    condition='startup_source in ["registry_run", "registry_runonce", "startup_folder_user", "startup_folder_common", "scheduled_task"] and is_new_startup_entry',
     mitre_techniques=["T1547.001", "T1053.005"],
-    evidence_requirements=["startup_source", "startup_name", "startup_command", "startup_user_context"],
+    evidence_requirements=["startup_source", "startup_name", "startup_command", "startup_user_context", "is_new_startup_entry"],
     investigation_guidance="Review the new startup entry. Check the executable path, command line, and whether it matches legitimate software. Persistence mechanisms are commonly added to startup locations.",
     version=1,
     enabled=True,
@@ -337,13 +390,13 @@ STARTUP_UNEXPECTED_ENTRY = DetectionRule(
 STARTUP_NEW_ENTRY = DetectionRule(
     rule_id="ST-002",
     rule_name="New Startup Entry Detected",
-    description="Detects new startup entries since last collection",
+    description="Detects new startup entries since the last observation of this endpoint",
     category="startup",
     severity="medium",
     confidence=70.0,
-    condition="new_startup_entry_detected",
+    condition="is_new_startup_entry",
     mitre_techniques=["T1547.001", "T1053.005"],
-    evidence_requirements=["startup_source", "startup_name", "startup_command", "startup_user_context"],
+    evidence_requirements=["startup_source", "startup_name", "startup_command", "startup_user_context", "is_new_startup_entry"],
     investigation_guidance="Review the new startup entry. Verify it corresponds to a recent legitimate software installation or update.",
     version=1,
     enabled=True,
@@ -373,13 +426,16 @@ STARTUP_PATH_ANOMALY = DetectionRule(
 STARTUP_BASELINE_DEVIATION = DetectionRule(
     rule_id="ST-004",
     rule_name="Startup Baseline Deviation",
-    description="Detects deviations from startup inventory baseline",
+    description="Detects a startup inventory that has grown significantly beyond the endpoint baseline",
     category="startup",
     severity="medium",
     confidence=55.0,
-    condition='startup_entry_count > baseline_count * 1.5 or new_persistence_mechanism_detected',
+    # A fixed "startup_entry_count > 50" threshold is a global constant, not a
+    # deviation from this host. inventory_growth_ratio compares the observed
+    # inventory against the baseline snapshot size for the same endpoint.
+    condition="inventory_growth_ratio > 1.5",
     mitre_techniques=["T1547", "T1053"],
-    evidence_requirements=["startup_entries", "baseline_count", "changes_since_last_collection"],
+    evidence_requirements=["observed_entity_count", "baseline_size", "inventory_growth_ratio"],
     investigation_guidance="Significant increases in startup entries or new persistence mechanisms may indicate systematic compromise.",
     version=1,
     enabled=True,
@@ -391,32 +447,38 @@ STARTUP_BASELINE_DEVIATION = DetectionRule(
 SUSPICIOUS_SCHEDULED_TASK = DetectionRule(
     rule_id="ST-005",
     rule_name="Suspicious Scheduled Task Configuration",
-    description="Detects scheduled tasks with suspicious configurations",
+    description="Detects scheduled tasks whose action invokes a script interpreter or LOLBin",
     category="startup",
     severity="high",
     confidence=75.0,
-    condition='task_action_executable matches regex "(?i)(powershell|cmd|wscript|cscript|mshta|regsvr32|rundll32)" and task_trigger_type in ["on_idle", "on_logon", "at_startup"]',
+    # The agent records the task action as free text in task_actions (for
+    # example "C:\\Windows\\System32\\powershell.exe -enc ..."). The previous
+    # condition read task_action_executable and task_trigger_type, which are not
+    # part of any model and were discarded at ingestion.
+    condition='startup_source == "scheduled_task" and task_actions matches regex "(?i)(powershell|cmd|wscript|cscript|mshta|regsvr32|rundll32)"',
     mitre_techniques=["T1053.005"],
-    evidence_requirements=["task_name", "task_action_executable", "task_arguments", "task_trigger_type", "task_user_context"],
-    investigation_guidance="Scheduled tasks running script interpreters or system utilities with persistence triggers are commonly used for malware persistence.",
+    evidence_requirements=["startup_name", "startup_command", "task_actions", "startup_source"],
+    investigation_guidance="Scheduled tasks running script interpreters or system utilities are commonly used for malware persistence. Review the task action, its trigger and the executing account.",
     version=1,
     enabled=True,
-    false_positive_rate=0.15,
-    false_positive_justification="Legitimate administrative tasks may use these patterns.",
+    false_positive_rate=0.20,
+    false_positive_justification="Legitimate administrative tasks may use these binaries.",
     suppression_expiry=None,
 )
 
 UNUSUAL_AUTO_START_SERVICE = DetectionRule(
     rule_id="ST-006",
     rule_name="Unusual Automatic-Start Service",
-    description="Detects services set to auto-start that are unusual or unexpected",
+    description="Detects auto-start services that are new to this endpoint's baseline",
     category="startup",
     severity="medium",
     confidence=60.0,
-    condition='service_start_type == "auto" and service_name not in expected_auto_start_services',
+    # "service_name not in expected_auto_start_services" referenced a field that
+    # does not exist; the expected set is whatever this endpoint has already run.
+    condition='service_start_type == "auto" and is_new_service',
     mitre_techniques=["T1543.003"],
-    evidence_requirements=["service_name", "service_display_name", "service_start_type", "service_binary_path"],
-    investigation_guidance="Auto-start services that are not part of the expected baseline may indicate persistence. Verify the service purpose and binary.",
+    evidence_requirements=["service_name", "service_display_name", "service_start_type", "service_binary_path", "is_new_service"],
+    investigation_guidance="Auto-start services that are not part of the observed baseline may indicate persistence. Verify the service purpose and binary.",
     version=1,
     enabled=True,
     false_positive_rate=0.15,
@@ -426,19 +488,25 @@ UNUSUAL_AUTO_START_SERVICE = DetectionRule(
 
 # --- Event Correlation Rules ---
 
+# Correlation rules need cross-event state (a service install followed by a
+# process creation, a logon followed by a process creation). The single-record
+# evaluator cannot express that, so these rules are disabled and typed
+# "correlation": DetectionEngine._evaluate_condition skips non-condition rule
+# types instead of pretending to evaluate a placeholder condition.
 CORRELATION_PROCESS_SERVICE = DetectionRule(
     rule_id="CR-001",
     rule_name="Process-Service Correlation",
     description="Correlates process creation with service installation events",
     category="correlation",
+    rule_type="correlation",
     severity="high",
     confidence=75.0,
-    condition="service_install_event and related_process_creation within 300 seconds",
+    condition="",
     mitre_techniques=["T1543.003", "T1055"],
     evidence_requirements=["service_install_event", "process_creation_event", "time_delta"],
     investigation_guidance="A service installation followed by related process creation may indicate malware installing persistence and immediately executing.",
     version=1,
-    enabled=True,
+    enabled=False,
     false_positive_rate=0.10,
     false_positive_justification="Legitimate software installers may create services and launch processes.",
     suppression_expiry=None,
@@ -449,14 +517,15 @@ CORRELATION_LOGON_PROCESS = DetectionRule(
     rule_name="Logon-Process Correlation",
     description="Correlates successful logons with subsequent suspicious process execution",
     category="correlation",
+    rule_type="correlation",
     severity="medium",
     confidence=60.0,
-    condition="logon_event (4624) and suspicious_process_creation within 600 seconds by same user",
+    condition="",
     mitre_techniques=["T1059", "T1556"],
     evidence_requirements=["logon_event", "process_creation_event", "user_sid", "time_delta"],
     investigation_guidance="A successful logon followed by suspicious process execution may indicate post-exploitation activity.",
     version=1,
-    enabled=True,
+    enabled=False,
     false_positive_rate=0.20,
     false_positive_justification="Legitimate user activity after logon may trigger this correlation.",
     suppression_expiry=None,

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
 
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
@@ -45,6 +46,16 @@ async def test_engine(test_config: BackendConfig):
         test_config.database.url,
         connect_args={"check_same_thread": False},
     )
+
+    # WP-06 (SW-214): CI must catch foreign-key violations instead of silently
+    # ignoring them. The application engine sets the same pragma on connect
+    # (``database.py``), so the suite now exercises the same constraint
+    # behaviour as the product.
+    @event.listens_for(engine.sync_engine, "connect")
+    def _sqlite_foreign_keys(dbapi_connection, connection_record):  # noqa: ANN001
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
 
     # Create tables
     async with engine.begin() as conn:

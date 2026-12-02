@@ -17,9 +17,10 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@compo
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@components/ui/alert-dialog'
 import { Textarea } from '@components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
-import { cn } from '@lib/utils'
+import { cn, formatDate } from '@lib/utils'
 import api from '@lib/api'
-import { formatDate } from '@lib/utils'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
+import { isQueryPaused } from '@lib/queryState'
 import { toast } from 'sonner'
 
 interface AlertDetail {
@@ -139,7 +140,7 @@ export function AlertInvestigationPage() {
   const [newNote, setNewNote] = useState('')
   const [selectedMitre, setSelectedMitre] = useState<{ id: string; name: string; description: string; tactics: string[] } | null>(null)
 
-  const { data: alertDetail, isLoading: alertLoading, error: alertError } = useQuery<AlertDetailResponse>({
+  const { data: alertDetail, isLoading: alertLoading, error: alertError, fetchStatus: alertFetchStatus, refetch: refetchAlert } = useQuery<AlertDetailResponse>({
     queryKey: ['alert', 'detail', id],
     queryFn: async () => {
       const response = await api.get<AlertDetail>(`/api/v1/alerts/${id}`)
@@ -149,7 +150,7 @@ export function AlertInvestigationPage() {
     retry: 1,
   })
 
-  const { data: evidenceData } = useQuery<AlertEvidence>({
+  const { data: evidenceData, error: evidenceError, refetch: refetchEvidence } = useQuery<AlertEvidence>({
     queryKey: ['evidence', id],
     queryFn: async () => {
       const response = await api.get<AlertEvidence>(`/api/v1/alerts/${id}/evidence`)
@@ -288,15 +289,33 @@ export function AlertInvestigationPage() {
     )
   }
 
+  // WP-07 (SW-007): a paused query has no data *and* no error; the branch below
+  // would render an error card for a request that has not failed.
+  if (isQueryPaused({ data: alertDetail, fetchStatus: alertFetchStatus })) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Alert Investigation</h1>
+          <p className="text-muted-foreground">Investigate alert details and evidence</p>
+        </div>
+        <Card>
+          <CardContent className="py-6">
+            <ApiPendingState resource="this alert" onRetry={() => refetchAlert()} />
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
   if (alertError || !alertDetail) {
     return (
       <div className="flex h-screen items-center justify-center">
         <Card className="w-full max-w-md mx-auto">
-          <CardContent className="text-center py-8">
-            <AlertCircle className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Alert Not Found</h2>
-            <p className="mt-2 text-muted-foreground">The alert you're looking for doesn't exist or has been removed.</p>
-            <Button className="mt-4" onClick={() => window.history.back()}>Go Back</Button>
+          <CardContent className="space-y-4 py-6">
+            <AlertCircle className="mx-auto h-10 w-10 text-muted-foreground" />
+            <h2 className="text-center text-xl font-semibold">Alert unavailable</h2>
+            <ApiErrorState error={alertError} resource="this alert" onRetry={() => refetchAlert()} />
+            <Button variant="outline" className="w-full" onClick={() => window.history.back()}>Go Back</Button>
           </CardContent>
         </Card>
       </div>
@@ -544,7 +563,9 @@ export function AlertInvestigationPage() {
               <CardDescription>Raw telemetry records that triggered this alert</CardDescription>
             </CardHeader>
             <CardContent>
-              {evidence?.raw_records && evidence.raw_records.length > 0 ? (
+              {evidenceError ? (
+                <ApiErrorState error={evidenceError} resource="alert evidence" onRetry={() => refetchEvidence()} />
+              ) : evidence?.raw_records && evidence.raw_records.length > 0 ? (
                 <ScrollArea className="h-[400px]">
                   <Table>
                     <TableHeader>
@@ -557,7 +578,9 @@ export function AlertInvestigationPage() {
                     <TableBody>
                       {evidence.raw_records.map((record: any, index: number) => (
                         <TableRow key={index}>
-                          <TableCell className="font-mono text-xs">{record.telemetry_type || 'unknown'}</TableCell>
+                          <TableCell className="font-mono text-xs">
+                            {record.telemetry_type || record.source || evidence?.telemetry_type || 'unknown'}
+                          </TableCell>
                           <TableCell className="max-w-md">
                             <pre className="text-xs whitespace-pre-wrap max-h-20 overflow-auto">{JSON.stringify(record, null, 2)}</pre>
                           </TableCell>

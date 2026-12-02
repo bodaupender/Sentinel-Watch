@@ -1,0 +1,15 @@
+{
+  "captured_with": "sentinelwatch_agent.transport.http_client.HTTPClient.send_telemetry_batch",
+  "method": "POST",
+  "url": "https://sentinel.example/agent/v1/telemetry",
+  "headers": {
+    "Authorization": "Bearer capture-token",
+    "Content-Type": "application/json"
+  },
+  "content_encoding_present": false,
+  "sha256": "19e2d2195fc59781804b068b957c9ad3ef08a7b21d7aff3b4abd006b8bd4153c",
+  "bytes": 2233,
+  "large_sha256": "b28dead12d0fffc03a012b2b5cb48aa2614daf6629b8eba0247f2d3a2d5e78a6",
+  "large_bytes": 713013,
+  "note": "Body is UTF-8 JSON, never compressed. The Authorization value is a placeholder used by the capture harness, not a real credential."
+}

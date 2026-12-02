@@ -67,7 +67,7 @@ Set these fields before first run:
 ```yaml
 backend:
   url: "https://your-sentinelwatch-server.example"
-  api_prefix: "/api/v1"
+  api_prefix: "/agent/v1"
 agent:
   enrollment_token: "<token generated for the intended organization>"
   tags: "optional,comma,separated,tags"
@@ -82,16 +82,16 @@ The checked-in example contains additional sections and safe sample defaults. Do
 
 ## Backend connection and enrollment
 
-The agent registers at `POST /api/v1/agent/v1/register` using the organization enrollment token, machine GUID, hostname, OS version, agent version and a CSR. The backend returns an agent ID, a 15-minute signed access token, and a rotating 90-day refresh token. The agent keeps both tokens protected with Windows DPAPI and rotates them automatically after an access-token expiry. Refresh-token hashes are stored by the backend; revoking or re-enrolling an agent invalidates its previous credentials. Existing agent identities created before refresh-token support must re-enroll once with a valid enrollment token. The organization enrollment token is needed for first enrollment (or re-enrollment) only, not every service restart.
+The agent registers at `POST /agent/v1/register` using the organization enrollment token, machine GUID, hostname, OS version, agent version and a CSR. The backend returns an agent ID, a 15-minute signed access token, and a rotating 90-day refresh token. The agent keeps both tokens protected with Windows DPAPI and rotates them automatically after an access-token expiry. Refresh-token hashes are stored by the backend; revoking or re-enrolling an agent invalidates its previous credentials. Existing agent identities created before refresh-token support must re-enroll once with a valid enrollment token. The organization enrollment token is needed for first enrollment (or re-enrollment) only, not every service restart.
 
 The current flow does **not** issue or require client certificates and is **not mTLS**. The agent verifies TLS certificates for HTTPS by default; `tls.ca_file` can provide an additional CA bundle. Use HTTPS for any network deployment. The sample hostname is not a usable server address; replace it with the reachable server URL.
 
 Registration and telemetry routes are currently:
 
-- `POST /api/v1/agent/v1/register`
-- `POST /api/v1/agent/v1/heartbeat`
-- `POST /api/v1/agent/v1/telemetry`
-- `POST /api/v1/agent/v1/config/poll`
+- `POST /agent/v1/register`
+- `POST /agent/v1/heartbeat`
+- `POST /agent/v1/telemetry`
+- `POST /agent/v1/config/poll`
 
 ## Collection and privacy
 

@@ -178,8 +178,23 @@ class HealthChecker:
             )
 
     def check_memory(self) -> HealthStatus:
-        """Check memory usage."""
-        import psutil
+        """Check memory usage.
+
+        ``psutil`` is an optional probe: it is not required to serve traffic,
+        and importing it outside the try block made ``/ready`` return 500 on any
+        host where it is not installed (it is now declared in pyproject, but an
+        existing install may predate that). An unavailable probe is reported as
+        such instead of failing readiness.
+        """
+        try:
+            import psutil
+        except ImportError:
+            logger.warning("health_check_memory_unavailable", reason="psutil not installed")
+            return HealthStatus(
+                healthy=True,
+                component="memory",
+                details={"status": "unavailable", "reason": "psutil not installed"},
+            )
 
         try:
             memory = psutil.virtual_memory()

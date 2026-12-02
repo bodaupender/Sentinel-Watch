@@ -20,12 +20,26 @@ export function Header() {
     enabled: isAuthenticated,
   })
   const organizations = organizationsQuery.data ?? []
+  // Safety net for selections that became invalid after login (membership revoked,
+  // organization deactivated, or a stale value restored from storage). The login flow
+  // already resolves a valid tenant, so this only fires when the server disagrees.
   useEffect(() => {
+    if (organizationsQuery.isLoading) return
     const firstOrganization = organizations[0]
-    if (firstOrganization && !organizations.some((organization) => organization.id === selectedOrganizationId)) {
+    const selectionIsValid = organizations.some((organization) => organization.id === selectedOrganizationId)
+
+    if (!selectionIsValid && firstOrganization) {
       setSelectedOrganizationId(firstOrganization.id)
+      // Requests already sent with the stale header failed (403/400); refetch them with
+      // the corrected tenant so the user is not left on an unrecoverable error page.
+      void queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey[0] !== 'organizations',
+      })
+    } else if (!firstOrganization && selectedOrganizationId) {
+      // No authorized organization at all: drop the stale id instead of retrying with it.
+      setSelectedOrganizationId(null)
     }
-  }, [organizations, selectedOrganizationId, setSelectedOrganizationId])
+  }, [organizationsQuery.isLoading, organizations, selectedOrganizationId, setSelectedOrganizationId, queryClient])
 
   return (
     <header className="flex h-16 items-center gap-4 border-b bg-card px-4 shadow-sm">

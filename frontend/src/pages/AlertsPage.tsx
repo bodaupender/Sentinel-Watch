@@ -31,6 +31,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Skeleton } from '@components/ui/skeleton'
 import { cn } from '@lib/utils'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
 import { formatRelativeTime } from '@lib/utils'
 import { toast } from 'sonner'
 
@@ -95,7 +96,6 @@ export function AlertsPage() {
       const response = await api.get<AlertListResponse>(`/api/v1/alerts?${params.toString()}`)
       return response.data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
     refetchInterval: 30_000,
   })
 
@@ -218,18 +218,27 @@ export function AlertsPage() {
           </div>
         </div>
         <Card>
-          <CardContent className="text-center py-8">
-            <AlertTriangle className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Failed to load alerts</h2>
-            <p className="mt-2 text-muted-foreground">{error.message || 'Unknown error'}</p>
-            <Button className="mt-4" onClick={() => refetch()}>Retry</Button>
+          <CardContent className="py-6">
+            <ApiErrorState error={error} resource="alerts" onRetry={() => refetch()} />
           </CardContent>
         </Card>
       </div>
     )
   }
 
-  const alertsData = alertsResponse as AlertListResponse
+  // No data and no error: the query is paused (unfocused window / offline) or its
+  // first attempt has not resolved. Never fall through to the table with undefined data.
+  if (!alertsResponse) {
+    return (
+      <Card>
+        <CardContent className="py-6">
+          <ApiPendingState resource="alerts" onRetry={() => refetch()} />
+        </CardContent>
+      </Card>
+    )
+  }
+
+  const alertsData = alertsResponse
 
   return (
     <div className="space-y-6">

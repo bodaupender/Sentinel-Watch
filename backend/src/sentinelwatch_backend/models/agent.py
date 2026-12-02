@@ -2,25 +2,19 @@
 Agent model for SentinelWatch Backend.
 """
 
-import enum
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, String, func
+from sqlalchemy import DateTime, ForeignKey, Index, String, func, JSON
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from .agent_status import AgentStatus, AgentStatusType, normalize_agent_status
 from .base import Base
+from .custom_types import UTCDateTime
 
-
-class AgentStatus(str, enum.Enum):
-    """Agent connection status."""
-    ONLINE = "online"
-    OFFLINE = "offline"
-    STALE = "stale"  # Missed heartbeats
-    UNREGISTERED = "unregistered"  # Pending registration
-
+__all__ = ["Agent", "AgentStatus"]
 
 class Agent(Base):
     """Agent/endpoint registration and metadata."""
@@ -48,46 +42,52 @@ class Agent(Base):
 
     # Certificate (for mTLS)
     cert_fingerprint: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, unique=True, index=True)
-    cert_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    cert_expires_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     # Status
+    # ``AgentStatusType`` persists the canonical lowercase value and normalises
+    # legacy ``ONLINE`` rows on read, so presence reporting stays correct even
+    # if the new code runs before the normalisation migration.
     status: Mapped[str] = mapped_column(
-        Enum(AgentStatus), default="unregistered", nullable=False, index=True
+        AgentStatusType(),
+        default=AgentStatus.UNREGISTERED.value,
+        nullable=False,
+        index=True,
     )
-    last_seen: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
-    last_heartbeat: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True, index=True)
+    last_heartbeat: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     # Configuration
     config_version: Mapped[int] = mapped_column(default=0, nullable=False)
-    config_applied_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    assigned_config: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    config_applied_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    assigned_config: Mapped[Optional[dict]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
 
     # Metadata
     tags: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # Comma-separated
     enrollment_token: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
-    enrolled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    enrolled_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     # Identity validation fields
     identity_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)  # SHA256 of fingerprint
-    last_fingerprint: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)  # Last known fingerprint
+    last_fingerprint: Mapped[Optional[dict]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)  # Last known fingerprint
     re_enrollment_count: Mapped[int] = mapped_column(default=0, nullable=False)
     credential_version: Mapped[int] = mapped_column(default=0, nullable=False)
 
     # Health
-    health_data: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
-    health_alerts: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    health_data: Mapped[Optional[dict]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
+    health_alerts: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
 
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
-    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True, index=True)
 
     # Relationships
     process_telemetry = relationship("ProcessTelemetry", back_populates="agent", lazy="dynamic")
@@ -110,9 +110,18 @@ class Agent(Base):
         return f"<Agent(id={self.id}, hostname={self.hostname}, status={self.status})>"
 
     @property
+    def canonical_status(self) -> str:
+        """Stored status normalised to the canonical lowercase contract."""
+        return normalize_agent_status(self.status)
+
+    @property
     def is_online(self) -> bool:
-        """Check if agent is considered online."""
-        if self.status != "online":
+        """Check if agent is considered online.
+
+        Normalises before comparing so a legacy uppercase row (``ONLINE``)
+        still reports presence correctly during a rolling upgrade.
+        """
+        if self.canonical_status != AgentStatus.ONLINE.value:
             return False
         if not self.last_heartbeat:
             return False

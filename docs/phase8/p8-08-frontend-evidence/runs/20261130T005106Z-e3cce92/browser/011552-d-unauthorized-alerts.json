@@ -1,0 +1,19 @@
+{
+  "scenario": "D-unauthorized-alerts",
+  "records": [
+    {
+      "routeId": "alerts",
+      "route": "/alerts",
+      "scenario": "D-unauthorized-401",
+      "at": "2026-11-30T01:15:52.019Z",
+      "urlPath": "/alerts",
+      "heading": "",
+      "roleAlerts": [],
+      "retryLabel": null,
+      "tableRows": 0,
+      "text": "",
+      "rootChildren": 0,
+      "crashed": true
+    }
+  ]
+}

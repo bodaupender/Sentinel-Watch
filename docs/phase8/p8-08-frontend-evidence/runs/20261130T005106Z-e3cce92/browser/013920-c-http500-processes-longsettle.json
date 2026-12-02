@@ -1,0 +1,15 @@
+{
+  "scenario": "C-http500-processes-longsettle",
+  "records": [
+    {
+      "routeId": "processes",
+      "route": "/processes",
+      "scenario": "C-http500(long settle 6s)",
+      "at": "2026-11-30T01:39:20.028Z",
+      "urlPath": "/processes",
+      "alerts": [],
+      "btns": [],
+      "text": "SentinelWatch\nSentinelWatch\nDashboard\nEndpoints\nAgents\nProcesses\nProcess Explorer\nServices\nAlerts\nAI Investigation\nWindows Events\nDetection Rules\nReports\nAudit\nSettings\nCollapse\nProcesses\nSearch and analyze running processes across endpoints\nExport CSV\nAll Agents\nClear Filters\nCurrent Processes (0)\nDistinct process IDs from the latest collected snapshot\nCollection Time\nPID\tName\tCPU %\tMemory %\tUser\tCommand Line\nNo processes found\nShowing 1 to 0 of 0 results"
+    }
+  ]
+}

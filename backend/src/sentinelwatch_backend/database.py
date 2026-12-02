@@ -124,6 +124,7 @@ async def init_database() -> None:
     from .models import (  # noqa: F401
         Agent,
         Alert,
+        ApiKey,
         AuditLog,
         Evidence,
         ProcessTelemetry,

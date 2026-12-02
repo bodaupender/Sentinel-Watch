@@ -32,6 +32,7 @@ from ...auth import (
     decode_token,
     TokenData,
 )
+from ...auth.jwt import REFRESH_TOKEN_TYPE, InvalidTokenError
 
 logger = get_logger(__name__)
 
@@ -42,8 +43,14 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
 # Token models
 class Token(BaseModel):
+    """Token response body.
+
+    Deliberately excludes the refresh token. It is delivered only as an
+    HttpOnly, SameSite=strict cookie scoped to the auth endpoints, so it is
+    never readable by page scripts or captured in a response log.
+    """
+
     access_token: str
-    refresh_token: str
     token_type: str = "bearer"
     expires_in: int
 
@@ -99,6 +106,38 @@ def _resolve_refresh_token(body_token: Optional[str], cookie_token: Optional[str
             detail="Invalid refresh token",
         )
     return token
+
+
+REFRESH_COOKIE_NAME = "refresh_token"
+REFRESH_COOKIE_PATH = "/api/v1/auth"
+
+
+def _cookie_is_secure(config) -> bool:
+    """Only allow a non-Secure refresh cookie in explicit local debug mode."""
+    return bool(config.tls.enabled) or not bool(config.server.debug)
+
+
+def _set_refresh_cookie(response: Response, token: str, config) -> None:
+    response.set_cookie(
+        key=REFRESH_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        secure=_cookie_is_secure(config),
+        samesite="strict",
+        path=REFRESH_COOKIE_PATH,
+        max_age=config.auth.refresh_token_expire_days * 24 * 60 * 60,
+    )
+
+
+def _clear_refresh_cookie(response: Response, config) -> None:
+    """Expire the refresh cookie; the path must match the one used to set it."""
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        httponly=True,
+        secure=_cookie_is_secure(config),
+        samesite="strict",
+        path=REFRESH_COOKIE_PATH,
+    )
 
 
 def _valid_totp(secret: str, code: str) -> bool:
@@ -263,19 +302,12 @@ async def login(
 
     logger.info("login_success", user_id=user.id, username=user.username)
 
-    # Set refresh token in HttpOnly cookie
-    response.set_cookie(
-        key="refresh_token",
-        value=refresh_token,
-        httponly=True,
-        secure=config.tls.enabled,
-        samesite="strict",
-        max_age=config.auth.refresh_token_expire_days * 24 * 60 * 60,
-    )
+    # The refresh token travels only as an HttpOnly cookie.
+    _set_refresh_cookie(response, refresh_token, config)
+    response.headers["Cache-Control"] = "no-store"
 
     return Token(
         access_token=access_token,
-        refresh_token=refresh_token,
         token_type="bearer",
         expires_in=config.auth.access_token_expire_minutes * 60,
     )
@@ -296,14 +328,15 @@ async def refresh_token(
     )
 
     try:
-        payload = decode_token(raw_refresh_token)
+        # An access token must never be exchanged for a new session.
+        payload = decode_token(raw_refresh_token, expected_type=REFRESH_TOKEN_TYPE)
         user_id = payload.get("sub")
-        if not user_id:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid refresh token"
-            )
-    except Exception:
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token"
+        )
+    if not user_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid refresh token"
@@ -341,19 +374,11 @@ async def refresh_token(
     user.refresh_tokens = updated_tokens
     await db.commit()
 
-    # Set new refresh token in cookie
-    response.set_cookie(
-        key="refresh_token",
-        value=new_refresh_token,
-        httponly=True,
-        secure=config.tls.enabled,
-        samesite="strict",
-        max_age=config.auth.refresh_token_expire_days * 24 * 60 * 60,
-    )
+    _set_refresh_cookie(response, new_refresh_token, config)
+    response.headers["Cache-Control"] = "no-store"
 
     return Token(
         access_token=access_token,
-        refresh_token=new_refresh_token,
         token_type="bearer",
         expires_in=config.auth.access_token_expire_minutes * 60,
     )
@@ -376,13 +401,8 @@ async def logout(
             if token != raw_refresh_token
         ]
         await db.commit()
-    # Clear refresh token cookie
-    response.delete_cookie(
-        key="refresh_token",
-        httponly=True,
-        secure=config.tls.enabled,
-        samesite="strict",
-    )
+    # Clear refresh token cookie (same path used when it was set).
+    _clear_refresh_cookie(response, config)
 
     logger.info("logout_success", user_id=current_user.id)
 

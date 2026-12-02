@@ -10,6 +10,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
 import { cn } from '@lib/utils'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
+import { isQueryPaused } from '@lib/queryState'
 import { EnrollAgentHelp } from '@components/EnrollAgentHelp'
 import { formatDate } from '@lib/utils'
 
@@ -60,7 +62,7 @@ export function EndpointManagementPage() {
   const [order, setOrder] = useState<'asc' | 'desc'>('desc')
   const [statusFilter, setStatusFilter] = useState('all')
 
-  const { data: agentsResponse, isLoading, error } = useQuery<AgentListResponse>({
+  const { data: agentsResponse, isLoading, error, fetchStatus, refetch } = useQuery<AgentListResponse>({
     queryKey: ['agents', page, pageSize, sort, order, statusFilter],
     queryFn: async () => {
       const params = new URLSearchParams({
@@ -73,7 +75,6 @@ export function EndpointManagementPage() {
       const response = await api.get<AgentListResponse>(`/api/v1/agents?${params.toString()}`)
       return response.data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
   })
 
   const filteredAgents = agentsResponse?.data || []
@@ -102,10 +103,44 @@ export function EndpointManagementPage() {
     }
   }
 
+  // WP-07 (SW-007): paused queries (inactive window / offline) have no data and no
+  // error; without this branch the table renders as a successful empty result.
+  if (isQueryPaused({ data: agentsResponse, fetchStatus })) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Endpoint Management</h1>
+          <p className="text-muted-foreground">Manage and monitor enrolled endpoints</p>
+        </div>
+        <Card>
+          <CardContent className="py-6">
+            <ApiPendingState resource="enrolled endpoints" onRetry={() => refetch()} />
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
   if (isLoading) {
     return (
       <div className="flex h-screen items-center justify-center">
         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+      </div>
+    )
+  }
+
+  if (error) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Endpoint Management</h1>
+          <p className="text-muted-foreground">Manage and monitor enrolled endpoints</p>
+        </div>
+        <Card>
+          <CardContent className="py-6">
+            <ApiErrorState error={error} resource="enrolled endpoints" onRetry={() => refetch()} />
+          </CardContent>
+        </Card>
       </div>
     )
   }

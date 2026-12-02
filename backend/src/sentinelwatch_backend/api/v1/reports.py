@@ -8,7 +8,6 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session
 from sqlalchemy import func, select, desc
 
 from ...database import get_db
@@ -162,33 +161,50 @@ async def get_endpoint_report(
 @router.get("/investigation/{alert_id}", response_model=dict)
 async def export_investigation(
     alert_id: str,
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_analyst),
     organization: Organization = Depends(get_current_organization),
 ):
     """Export investigation data for an alert."""
     from ...models import Evidence, EventLogEntry, AuditLog
 
-    alert = db.query(Alert).join(Agent, Agent.id == Alert.agent_id).filter(
-        Alert.id == alert_id, Agent.organization_id == organization.id, Agent.deleted_at.is_(None)
-    ).first()
-    if not alert:
+    # The tenant guard and the hostname are resolved in one statement. Reading
+    # alert.agent here would emit a lazy load that an AsyncSession cannot serve
+    # outside a greenlet context.
+    alert_row = (await db.execute(
+        select(Alert, Agent.hostname)
+        .join(Agent, Agent.id == Alert.agent_id)
+        .where(
+            Alert.id == alert_id,
+            Agent.organization_id == organization.id,
+            Agent.deleted_at.is_(None),
+        )
+    )).first()
+    if alert_row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Alert not found"
         )
+    alert, agent_hostname = alert_row
 
-    evidence = alert.evidence
-    related_events = db.query(EventLogEntry).filter(
-        EventLogEntry.agent_id == alert.agent_id,
-        EventLogEntry.event_timestamp >= alert.created_at - timedelta(hours=1),
-        EventLogEntry.event_timestamp <= alert.created_at + timedelta(hours=1),
-    ).all()
+    evidence = (await db.execute(
+        select(Evidence).where(Evidence.alert_id == alert.id)
+    )).scalar_one_or_none()
 
-    investigation_notes = db.query(AuditLog).filter(
-        AuditLog.resource_type == "alert",
-        AuditLog.resource_id == alert_id,
-    ).all()
+    related_events = (await db.execute(
+        select(EventLogEntry).where(
+            EventLogEntry.agent_id == alert.agent_id,
+            EventLogEntry.event_timestamp >= alert.created_at - timedelta(hours=1),
+            EventLogEntry.event_timestamp <= alert.created_at + timedelta(hours=1),
+        )
+    )).scalars().all()
+
+    investigation_notes = (await db.execute(
+        select(AuditLog).where(
+            AuditLog.resource_type == "alert",
+            AuditLog.resource_id == alert_id,
+        )
+    )).scalars().all()
 
     return {
         "alert_id": alert.id,
@@ -199,7 +215,7 @@ async def export_investigation(
             "status": alert.status,
             "rule_name": alert.rule_name,
             "created_at": alert.created_at.isoformat(),
-            "agent_hostname": alert.agent.hostname if alert.agent else None,
+            "agent_hostname": agent_hostname,
         },
         "evidence": evidence.raw_records if evidence else {},
         "related_events": [
@@ -230,7 +246,7 @@ async def export_alerts_csv(
     end_time: Optional[datetime] = Query(None),
     severity: Optional[str] = Query(None),
     status_filter: Optional[str] = Query(None),
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_analyst),
     organization: Organization = Depends(get_current_organization),
 ):
@@ -239,20 +255,26 @@ async def export_alerts_csv(
     import csv
     import io
 
-    query = db.query(Alert).join(Agent, Agent.id == Alert.agent_id).filter(
-        Agent.organization_id == organization.id, Agent.deleted_at.is_(None)
+    statement = (
+        select(Alert, Agent.hostname)
+        .join(Agent, Agent.id == Alert.agent_id)
+        .where(Agent.organization_id == organization.id, Agent.deleted_at.is_(None))
     )
 
     if start_time:
-        query = query.filter(Alert.created_at >= start_time)
+        statement = statement.where(Alert.created_at >= start_time)
     if end_time:
-        query = query.filter(Alert.created_at <= end_time)
+        statement = statement.where(Alert.created_at <= end_time)
     if severity:
-        query = query.filter(Alert.severity == severity)
+        statement = statement.where(Alert.severity == severity)
     if status_filter:
-        query = query.filter(Alert.status == status_filter)
+        statement = statement.where(Alert.status == status_filter)
 
-    alerts = query.order_by(Alert.created_at.desc()).limit(10000).all()
+    # The agent hostname is selected with the alert: a per-row alert.agent access
+    # would both lazy-load on an AsyncSession and issue one query per alert.
+    alert_rows = (await db.execute(
+        statement.order_by(desc(Alert.created_at)).limit(10000)
+    )).all()
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -262,14 +284,14 @@ async def export_alerts_csv(
         "Resolved At", "Resolution", "Assignee"
     ])
 
-    for alert in alerts:
+    for alert, agent_hostname in alert_rows:
         writer.writerow([
             alert.id,
             alert.rule_id or "",
             alert.rule_name or "",
             alert.severity,
             alert.status,
-            alert.agent.hostname if alert.agent else "",
+            agent_hostname or "",
             alert.summary,
             alert.created_at.isoformat(),
             alert.updated_at.isoformat(),

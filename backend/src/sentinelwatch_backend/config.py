@@ -5,6 +5,8 @@ Loads configuration from YAML file with environment variable overrides.
 All environment variables use prefix: SW_BACKEND_
 """
 
+import copy
+import json
 import os
 from pathlib import Path
 from typing import Any, Optional
@@ -20,6 +22,53 @@ def load_yaml(path: Path) -> dict:
     yaml_loader.preserve_quotes = True
     with path.open("r", encoding="utf-8") as f:
         return yaml_loader.load(f) or {}
+
+
+_ENV_PREFIX = "SW_BACKEND_"
+
+
+def apply_env_overrides(data: dict, environ: Optional[dict] = None) -> dict:
+    """Overlay ``SW_BACKEND_A__B`` environment variables onto YAML data.
+
+    Values passed to ``BackendConfig(**kwargs)`` outrank environment variables
+    in pydantic-settings, so loading YAML as keyword arguments silently made the
+    file beat the environment. That contradicted the documented precedence
+    (defaults < file < environment) and meant an operator could not repoint the
+    database with ``SW_BACKEND_DATABASE__URL``. Applying the environment to the
+    mapping first restores the documented order.
+    """
+    merged = copy.deepcopy(data) if data else {}
+    source = os.environ if environ is None else environ
+
+    for key, raw in source.items():
+        if not key.upper().startswith(_ENV_PREFIX):
+            continue
+        remainder = key[len(_ENV_PREFIX):]
+        if not remainder:
+            continue
+        path = [part.lower() for part in remainder.split("__")]
+        value: Any = raw
+        stripped = raw.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                value = json.loads(stripped)
+            except ValueError:
+                value = raw
+        cursor = merged
+        for part in path[:-1]:
+            nxt = cursor.get(part)
+            if not isinstance(nxt, dict):
+                nxt = {}
+                cursor[part] = nxt
+            cursor = nxt
+        cursor[path[-1]] = value
+
+    return merged
+
+
+# Symmetric algorithms only: the signing key is a shared secret, so asymmetric
+# algorithms cannot be used and ``none`` must never be accepted.
+_ALLOWED_JWT_ALGORITHMS = frozenset({"HS256", "HS384", "HS512"})
 
 
 class ServerConfig(BaseModel):
@@ -59,6 +108,9 @@ class AuthConfig(BaseModel):
 
     jwt_secret: str = os.getenv("SW_BACKEND_AUTH__JWT_SECRET", "CHANGE_ME_IN_PRODUCTION_USE_STRONG_RANDOM_KEY")
     jwt_algorithm: str = "HS256"
+    # Bound into every token and required on decode, so a token minted for a
+    # different deployment (which may share a key) is rejected here.
+    jwt_issuer: str = "sentinelwatch-api"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
     password_hash_algorithm: str = "argon2"
@@ -93,6 +145,22 @@ class AuthConfig(BaseModel):
         performs the same check after assembling the full configuration.
         """
         return self
+
+    @field_validator("jwt_algorithm")
+    @classmethod
+    def validate_jwt_algorithm(cls, v: str) -> str:
+        """Only HMAC algorithms are usable with a shared secret.
+
+        Rejecting everything else blocks ``none`` (unsigned tokens) and the
+        RSA/EC algorithm-confusion class outright, rather than relying on the
+        decoder to reject them per call.
+        """
+        normalized = v.upper()
+        if normalized not in _ALLOWED_JWT_ALGORITHMS:
+            raise ValueError(
+                f"jwt_algorithm must be one of {sorted(_ALLOWED_JWT_ALGORITHMS)}"
+            )
+        return normalized
 
     @field_validator("password_hash_algorithm")
     @classmethod
@@ -246,15 +314,27 @@ class WebSocketConfig(BaseModel):
 
 
 class RetentionConfig(BaseModel):
-    """Data retention configuration."""
+    """Data retention configuration.
 
-    process_telemetry_days: int = 30
-    service_telemetry_days: int = 90
-    startup_inventory_days: int = 365
-    eventlog_days: int = 365
-    alerts_days: int = 365
-    evidence_days: int = 365
-    audit_logs_days: int = 2555
+    ``*_days`` values are the documented retention policy. A value of ``0``
+    disables purging for that data type (it never means "delete everything"),
+    which keeps a mis-typed ``0`` from destroying live data.
+    """
+
+    process_telemetry_days: int = Field(default=30, ge=0, le=36500)
+    service_telemetry_days: int = Field(default=90, ge=0, le=36500)
+    startup_inventory_days: int = Field(default=365, ge=0, le=36500)
+    eventlog_days: int = Field(default=365, ge=0, le=36500)
+    alerts_days: int = Field(default=365, ge=0, le=36500)
+    evidence_days: int = Field(default=365, ge=0, le=36500)
+    audit_logs_days: int = Field(default=2555, ge=0, le=36500)
+
+    # Operational knobs for the cleanup job.
+    enabled: bool = True
+    interval_hours: int = Field(default=24, ge=1, le=168)
+    batch_size: int = Field(default=500, ge=1, le=10000)
+    max_batches_per_run: int = Field(default=200, ge=1, le=100000)
+    dry_run: bool = False
 
 
 class FeatureFlagsConfig(BaseModel):
@@ -331,10 +411,10 @@ class BackendConfig(BaseSettings):
 
         data = load_yaml(path)
 
-        # Environment values must override nested YAML settings.
-        jwt_secret = os.getenv("SW_BACKEND_AUTH__JWT_SECRET")
-        if jwt_secret:
-            data.setdefault("auth", {})["jwt_secret"] = jwt_secret
+        # Environment values must override nested YAML settings; keyword
+        # arguments outrank the environment in pydantic-settings, so the
+        # overlay has to happen before the model is built.
+        data = apply_env_overrides(data)
 
         return cls(**data)
 

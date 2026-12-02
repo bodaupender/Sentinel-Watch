@@ -1,0 +1,101 @@
+{
+  "scenario": "B-empty-services",
+  "records": [
+    {
+      "routeId": "services",
+      "route": "/services",
+      "scenario": "B-empty",
+      "rootChildren": 0,
+      "requests": [
+        {
+          "t": "xhr",
+          "m": "GET",
+          "u": "/api/v1/enrollment-tokens?page=1&limit=20",
+          "s": 200
+        },
+        {
+          "t": "fetch",
+          "m": "GET",
+          "u": "/api/v1/events/stream",
+          "s": 503
+        },
+        {
+          "t": "fetch",
+          "m": "POST",
+          "u": "http://127.0.0.1:8120/__evidence",
+          "s": 200
+        },
+        {
+          "t": "xhr",
+          "m": "GET",
+          "u": "/api/v1/rules/builtin",
+          "s": 200
+        },
+        {
+          "t": "xhr",
+          "m": "GET",
+          "u": "/api/v1/alerts/stats/summary?start_time=2026-11-28T03%3A21%3A45.115Z&end_time=2026-11-29T03%3A21%3A45.115Z",
+          "s": 200
+        },
+        {
+          "t": "xhr",
+          "m": "GET",
+          "u": "/api/v1/telemetry/processes?limit=1",
+          "s": 200
+        },
+        {
+          "t": "xhr",
+          "m": "GET",
+          "u": "/api/v1/telemetry/services?status=running&limit=1",
+          "s": 200
+        },
+        {
+          "t": "xhr",
+          "m": "GET",
+          "u": "/api/v1/rules?status_filter=active&limit=1000",
+          "s": 200
+        },
+        {
+          "t": "xhr",
+          "m": "GET",
+          "u": "/api/v1/reports/alerts?start_time=2026-11-28T03%3A21%3A45.143Z&end_time=2026-11-29T03%3A21%3A45.143Z",
+          "s": 200
+        },
+        {
+          "t": "xhr",
+          "m": "GET",
+          "u": "/api/v1/alerts?page=1&limit=5&sort=created_at&order=desc",
+          "s": 200
+        },
+        {
+          "t": "xhr",
+          "m": "GET",
+          "u": "/api/v1/telemetry/services?page=1&limit=50&sort=collected_at&order=desc",
+          "s": 200
+        }
+      ],
+      "consoleErrors": [
+        {
+          "kind": "console.error",
+          "msg": "Warning: React has detected a change in the order of Hooks called by %s. This will lead to bugs and errors if not fixed. For more information, read the Rules of Hooks: https://reactjs.org/link/rules-of-hooks\n\n   Previous render            Next render\n   ------------------------------------------------------\n%s   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n%s ServicesPage 1. useState                   useState\n2. useState                   useState\n3. useState                   useState\n4. useState                   useState\n5. useState                   useState\n6. useContext       "
+        },
+        {
+          "kind": "window.error",
+          "msg": "Uncaught Error: Rendered more hooks than during the previous render."
+        },
+        {
+          "kind": "window.error",
+          "msg": "Uncaught Error: Rendered more hooks than during the previous render."
+        },
+        {
+          "kind": "console.error",
+          "msg": "The above error occurred in the <ServicesPage> component:\n\n    at ServicesPage (http://127.0.0.1:3000/src/pages/ServicesPage.tsx:34:31)\n    at RenderedRoute (http://127.0.0.1:3000/node_modules/.vite/deps/react-router-dom.js?v=1f61d87b:4112:5)\n    at Outlet (http://127.0.0.1:3000/node_modules/.vite/deps/react-router-dom.js?v=1f61d87b:4518:26)\n    at main\n    at div\n    at div\n    at Layout\n    at ProtectedRoute (http://127.0.0.1:3000/src/App.tsx:38:27)\n    at RenderedRoute (http://127.0.0.1:3000/node_modules/.vite/deps/react-router-dom.js?v=1f61d87b:4112:5)\n    at Routes (http://127.0.0.1:3000/"
+        },
+        {
+          "kind": "window.error",
+          "msg": "Uncaught Error: Rendered more hooks than during the previous render."
+        }
+      ]
+    }
+  ]
+}

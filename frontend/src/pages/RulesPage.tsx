@@ -76,7 +76,6 @@ export function DetectionRulesPage() {
       const response = await api.get<{ data: any[]; total: number; page: number; page_size: number; total_pages: number }>(`/api/v1/rules?${params.toString()}`)
       return response.data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
   })
 
   const { data: builtinRules } = useQuery({

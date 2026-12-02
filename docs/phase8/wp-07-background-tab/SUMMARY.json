@@ -1,0 +1,53 @@
+{
+  "work_package": "WP-07",
+  "title": "Background-tab query state and recovery",
+  "finding": "SW-007",
+  "date": "2026-12-01",
+  "repository": {
+    "branch": "main",
+    "head": "e3cce92d24a7aa4550ffd175d6da959f349b3816",
+    "git_status_entries_before": 177,
+    "destructive_git_commands_used": false
+  },
+  "root_cause": "TanStack Query v5 pauses fetches/retries in an unfocused tab or offline: status='pending', fetchStatus='paused', error=null, data=undefined, isLoading=false. Pages branching only on isLoading/error fell through to their success markup.",
+  "fix": {
+    "shared_helper": "frontend/src/lib/queryState.ts (isQueryPaused, queryViewState)",
+    "shared_component": "ApiPendingState copy now names the paused reason (inactive window / offline) and states that nothing is shown as an empty result",
+    "pages_corrected": [
+      "DashboardPage",
+      "ProcessesPage",
+      "ProcessExplorerPage",
+      "EndpointManagementPage",
+      "WindowsEventsPage",
+      "DetectionRulesPage",
+      "EnrollmentTokensPage",
+      "ReportsPage",
+      "AIInvestigationPage",
+      "ServiceInvestigationPage",
+      "AlertInvestigationPage"
+    ],
+    "pages_already_correct": ["AgentsPage", "AlertsPage", "AuditPage", "ServicesPage"],
+    "pages_not_applicable": ["SettingsPage (no query)", "LoginPage (auth form)"],
+    "query_defaults_changed": false
+  },
+  "tests": {
+    "new_file": "frontend/src/pages/__tests__/wp07-background-tab.test.tsx",
+    "new_tests": 26,
+    "full_suite": "12 files, 137 tests passed",
+    "retained_suites": ["wp01-safe-data", "wp02-services-hooks", "wp03 api-states", "ApiState", "Header", "RouteErrorBoundary", "org-session", "lib tests"]
+  },
+  "gates": {
+    "npx vitest run": "PASS (137 passed)",
+    "npx tsc --noEmit": "PASS (exit 0)",
+    "npm run build": "PASS (tsc + vite build, 15.15 s)",
+    "lint": "NOT RUN — no ESLint configuration exists in the repository"
+  },
+  "tooling_note": "frontend/node_modules had no .bin links, so npx/npm run could not resolve the local tsc/vitest and npx fetched vitest@5.1.2 from the npm cache (which cannot resolve jsdom). `npm install --no-audit --no-fund` restored the links from the existing lockfile; package.json and package-lock.json are unchanged.",
+  "browser_evidence": "NOT PRODUCED for the paused state (no way to blur/offline a focused automated tab); see BROWSER_EVIDENCE.md. Foreground states are covered by executable page tests and the prior P8-08 browser evidence.",
+  "evidence": [
+    "docs/phase8/wp-07-background-tab/ROUTE_MATRIX.md",
+    "docs/phase8/wp-07-background-tab/logs/vitest-run.log",
+    "docs/phase8/wp-07-background-tab/logs/tsc-noemit.log",
+    "docs/phase8/wp-07-background-tab/logs/npm-build.log"
+  ]
+}

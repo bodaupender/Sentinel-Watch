@@ -16,6 +16,7 @@ from ..config import get_config
 from sentinelwatch_backend.database import get_db
 from sentinelwatch_backend.models import Organization, OrganizationMembership, OrganizationRole, OrganizationStatus, User
 from sentinelwatch_backend.auth import decode_token, TokenData
+from sentinelwatch_backend.auth.jwt import ACCESS_TOKEN_TYPE
 
 # OAuth2 scheme
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
@@ -38,7 +39,9 @@ async def get_current_user(
     )
 
     try:
-        payload = decode_token(token)
+        # A refresh token must never authenticate an API request: the expected
+        # type is checked inside the decoder, not inferred from the caller.
+        payload = decode_token(token, expected_type=ACCESS_TOKEN_TYPE)
         user_id: str = payload.get("sub")
         if user_id is None:
             raise HTTPException(

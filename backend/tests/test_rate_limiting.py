@@ -26,9 +26,12 @@ def test_sensitive_routes_receive_their_configured_rate_class():
     config = RateLimitingConfig()
 
     assert _rate_limit_for_path("/api/v1/auth/login", config)[0] == "auth"
-    assert _rate_limit_for_path("/api/v1/agent/v1/register", config)[0] == "register"
-    assert _rate_limit_for_path("/api/v1/agent/v1/telemetry", config)[0] == "agent"
     assert _rate_limit_for_path("/api/v1/telemetry/processes", config)[0] == "default"
+
+    # Agent endpoints are served at /agent/v1, not under the /api prefix.
+    assert _rate_limit_for_path("/agent/v1/register", config)[0] == "register"
+    assert _rate_limit_for_path("/agent/v1/telemetry", config)[0] == "agent"
+    assert _rate_limit_for_path("/agent/v1/heartbeat", config)[0] == "agent"
     assert _rate_limit_for_path("/health", config) is None
 
 

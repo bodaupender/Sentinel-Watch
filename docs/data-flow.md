@@ -161,11 +161,10 @@ Collector (every 30s)                    Backend
      ├─ Add metadata:                      │
      │   {agent_id, timestamp, seq_num}    │
      ├─ Batch (max 100, max 5s)            │
-     ├─ Compress (zstd)                    │
-     ├─ POST /api/v1/telemetry/process     │
-     │     {batch: [...], compressed: true}│
+     ├─ Serialize JSON (no compression)    │
+     ├─ POST /agent/v1/telemetry           │
+     │  {batch: [...], compressed: false}  │
      │                    ──►              │
-     │                                     ├─ Decompress
      │                                     ├─ Validate each record (Pydantic)
      │                                     ├─ Store in process_telemetry table
      │                                     ├─ Run detection rules
@@ -187,7 +186,7 @@ Collector (every 60s)                    Backend
      │   - binary_path                     │
      │   - service_type                    │
      │   - dependencies                    │
-     ├─ Normalize, batch, compress         │
+     ├─ Normalize, batch (JSON, no deflate)│
      ├─ POST /api/v1/telemetry/service     │
      │                    ──►              │
      │                                     ├─ Validate, store, detect
@@ -208,7 +207,7 @@ Collector (every 3600s)                  Backend
      │   - source (registry/task/folder/wmi)│
      │   - name, command, user_context     │
      │   - enabled                         │
-     ├─ Normalize, batch, compress         │
+     ├─ Normalize, batch (JSON, no deflate)│
      ├─ POST /api/v1/telemetry/startup     │
      │                    ──►              │
 ```
@@ -235,7 +234,7 @@ Collector (continuous, poll every 10s)   Backend
      │   - message, xml (selective)        │
      │   - extracted fields (PID, cmdline, │
      │     service_name, task_name, etc.)  │
-     ├─ Batch, compress                    │
+     ├─ Batch (JSON, no compression)       │
      ├─ POST /api/v1/telemetry/events      │
      │                    ──►              │
 ```

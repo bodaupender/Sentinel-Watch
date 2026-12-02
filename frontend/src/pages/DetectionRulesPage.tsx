@@ -15,6 +15,8 @@ import { Skeleton } from '@components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@components/ui/tabs'
 import { cn } from '@lib/utils'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
+import { isQueryPaused } from '@lib/queryState'
 import { formatDate } from '@lib/utils'
 import { toast } from 'sonner'
 
@@ -76,10 +78,23 @@ export function DetectionRulesPage() {
   const [isEditOpen, setIsEditOpen] = useState(false)
   const [isCreateOpen, setIsCreateOpen] = useState(false)
   const [activeTab, setActiveTab] = useState<string>('custom')
+  const [ruleForm, setRuleForm] = useState({
+    name: '',
+    display_name: '',
+    description: '',
+    rule_type: 'condition',
+    severity: 'medium',
+    status: 'active',
+    condition: '',
+    mitre: 'T1059',
+  })
+  const [testTelemetry, setTestTelemetry] = useState('{\n  "source": "process",\n  "process_name": "example.exe"\n}')
+  const [testResult, setTestResult] = useState<any>(null)
+  const [testRuleId, setTestRuleId] = useState<string | null>(null)
 
   const queryClient = useQueryClient()
 
-  const { data: rulesResponse, isLoading, error } = useQuery<RuleListResponse>({
+  const { data: rulesResponse, isLoading, error, fetchStatus, refetch } = useQuery<RuleListResponse>({
     queryKey: ['rules', 'list', page, pageSize, typeFilter, statusFilter, search],
     queryFn: async () => {
       const params = new URLSearchParams({
@@ -92,7 +107,6 @@ export function DetectionRulesPage() {
       const response = await api.get<RuleListResponse>(`/api/v1/rules?${params.toString()}`)
       return response.data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
     refetchInterval: 60_000,
   })
 
@@ -105,18 +119,88 @@ export function DetectionRulesPage() {
     refetchInterval: 60_000,
   })
 
+  // A real dry run against the telemetry the analyst supplies. The previous
+  // payload sent `evaluate_all: true`, which made the engine report a match for
+  // any rule, so the test button always claimed success.
   const testMutation = useMutation({
-    mutationFn: async (ruleId: string) => {
-      const response = await api.post(`/api/v1/rules/${ruleId}/test`, { telemetry: { evaluate_all: true } })
+    mutationFn: async ({ id, telemetry }: { id: string; telemetry: Record<string, unknown> }) => {
+      const response = await api.post(`/api/v1/rules/${id}/test`, { telemetry })
       return response.data
     },
-    onSuccess: () => {
-      toast.success('Rule test completed')
+    onSuccess: (data: any) => {
+      setTestResult(data)
+      toast.success(
+        data?.matched
+          ? 'Rule matched the sample telemetry'
+          : 'Rule condition is valid; the sample telemetry did not match'
+      )
     },
     onError: (error: any) => {
       toast.error(error.response?.data?.detail || 'Test failed')
     },
   })
+
+  const emptyRuleForm = {
+    name: '',
+    display_name: '',
+    description: '',
+    rule_type: 'condition',
+    severity: 'medium',
+    status: 'active',
+    condition: '',
+    mitre: 'T1059',
+  }
+
+  const openCreateDialog = () => {
+    setRuleForm(emptyRuleForm)
+    setIsCreateOpen(true)
+  }
+
+  const openEditDialog = (rule: DetectionRule) => {
+    setSelectedRule(rule)
+    setRuleForm({
+      name: rule.name,
+      display_name: rule.display_name,
+      description: rule.description || '',
+      rule_type: rule.rule_type,
+      severity: rule.severity,
+      status: rule.status,
+      condition: rule.condition,
+      mitre: (rule.mitre_techniques || []).join(', '),
+    })
+    setIsEditOpen(true)
+  }
+
+  const openTestDialog = (rule: DetectionRule | BuiltinRule) => {
+    setSelectedRule(rule)
+    setTestRuleId('id' in rule ? rule.id : rule.rule_id)
+    setTestResult(null)
+    setIsTestOpen(true)
+  }
+
+  const rulePayload = () => ({
+    name: ruleForm.name,
+    display_name: ruleForm.display_name,
+    description: ruleForm.description || null,
+    rule_type: ruleForm.rule_type,
+    severity: ruleForm.severity,
+    status: ruleForm.status,
+    condition: ruleForm.condition,
+    mitre_techniques: ruleForm.mitre.split(',').map((technique) => technique.trim()).filter(Boolean),
+  })
+
+  const submitRuleTest = () => {
+    if (!testRuleId) return
+    let telemetry: Record<string, unknown>
+    try {
+      telemetry = JSON.parse(testTelemetry)
+    } catch {
+      toast.error('Sample telemetry must be valid JSON')
+      return
+    }
+    setTestResult(null)
+    testMutation.mutate({ id: testRuleId, telemetry })
+  }
 
   const promoteMutation = useMutation({
     mutationFn: async (ruleId: string) => {
@@ -218,6 +302,8 @@ export function DetectionRulesPage() {
       startup: 'bg-purple-100 text-purple-800 dark:bg-purple-900/30 text-purple-300',
       eventlog: 'bg-orange-100 text-orange-800 dark:bg-orange-900/30 text-orange-300',
       correlation: 'bg-red-100 text-red-800 dark:bg-red-900/30 text-red-300',
+      condition: 'bg-blue-100 text-blue-800 dark:bg-blue-900/30 text-blue-300',
+      threshold: 'bg-purple-100 text-purple-800 dark:bg-purple-900/30 text-purple-300',
     }
     return <Badge className={colors[type as keyof typeof colors] || 'badge-info'}>{type}</Badge>
   }
@@ -233,6 +319,91 @@ export function DetectionRulesPage() {
     return <Badge className={colors[severity as keyof typeof colors] || 'badge-info'}>{severity}</Badge>
   }
 
+  const ruleFormFields = (
+    <div className="space-y-3">
+      <div className="grid gap-2">
+        <Label htmlFor="rule-name">Name</Label>
+        <Input id="rule-name" value={ruleForm.name} onChange={(e) => setRuleForm({ ...ruleForm, name: e.target.value })} placeholder="detect-phase6-probe" />
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor="rule-display-name">Display name</Label>
+        <Input id="rule-display-name" value={ruleForm.display_name} onChange={(e) => setRuleForm({ ...ruleForm, display_name: e.target.value })} placeholder="Phase 6 probe execution" />
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor="rule-description">Description</Label>
+        <Input id="rule-description" value={ruleForm.description} onChange={(e) => setRuleForm({ ...ruleForm, description: e.target.value })} placeholder="What this rule detects" />
+      </div>
+      <div className="grid grid-cols-3 gap-3">
+        <div className="grid gap-2">
+          <Label>Type</Label>
+          <Select value={ruleForm.rule_type} onValueChange={(value) => setRuleForm({ ...ruleForm, rule_type: value })}>
+            <SelectTrigger><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="condition">Condition</SelectItem>
+              <SelectItem value="correlation">Correlation</SelectItem>
+              <SelectItem value="threshold">Threshold</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="grid gap-2">
+          <Label>Severity</Label>
+          <Select value={ruleForm.severity} onValueChange={(value) => setRuleForm({ ...ruleForm, severity: value })}>
+            <SelectTrigger><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {['critical', 'high', 'medium', 'low', 'info'].map((severity) => (
+                <SelectItem key={severity} value={severity}>{severity}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="grid gap-2">
+          <Label>Status</Label>
+          <Select value={ruleForm.status} onValueChange={(value) => setRuleForm({ ...ruleForm, status: value })}>
+            <SelectTrigger><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {['active', 'staging', 'disabled', 'draft'].map((status) => (
+                <SelectItem key={status} value={status}>{status}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor="rule-condition">Condition</Label>
+        <Textarea
+          id="rule-condition"
+          className="font-mono text-sm"
+          rows={3}
+          value={ruleForm.condition}
+          onChange={(e) => setRuleForm({ ...ruleForm, condition: e.target.value })}
+          placeholder='process_name == "evil.exe"'
+        />
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor="rule-mitre">MITRE techniques</Label>
+        <Input id="rule-mitre" value={ruleForm.mitre} onChange={(e) => setRuleForm({ ...ruleForm, mitre: e.target.value })} placeholder="T1059, T1543.003" />
+      </div>
+    </div>
+  )
+
+  // WP-07 (SW-007): a paused query has no data and no error; without this branch the
+  // custom-rules table would render as a successful empty result.
+  if (isQueryPaused({ data: rulesResponse, fetchStatus })) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Detection Rules</h1>
+          <p className="text-muted-foreground">Manage and test detection rules</p>
+        </div>
+        <Card>
+          <CardContent className="py-6">
+            <ApiPendingState resource="detection rules" onRetry={() => refetch()} />
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
   if (isLoading) {
     return (
       <div className="space-y-6">
@@ -241,7 +412,7 @@ export function DetectionRulesPage() {
             <h1 className="text-3xl font-bold tracking-tight">Detection Rules</h1>
             <p className="text-muted-foreground">Manage and test detection rules</p>
           </div>
-          <Button onClick={() => setIsCreateOpen(true)}>
+          <Button onClick={openCreateDialog}>
             <Plus className="mr-2 h-4 w-4" />
             Create Rule
           </Button>
@@ -295,10 +466,8 @@ export function DetectionRulesPage() {
           </div>
         </div>
         <Card>
-          <CardContent className="text-center py-8">
-            <FileCode className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Failed to load rules</h2>
-            <p className="mt-2 text-muted-foreground">{error.message || 'Unknown error'}</p>
+          <CardContent className="py-6">
+            <ApiErrorState error={error} resource="detection rules" onRetry={() => refetch()} />
           </CardContent>
         </Card>
       </div>
@@ -340,11 +509,11 @@ export function DetectionRulesPage() {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="all">All Types</SelectItem>
-                      <SelectItem value="process">Process</SelectItem>
-                      <SelectItem value="service">Service</SelectItem>
-                      <SelectItem value="startup">Startup</SelectItem>
-                      <SelectItem value="eventlog">Event Log</SelectItem>
+                      {/* These are the rule types the backend evaluates; sending
+                          collector names such as "process" was rejected with 422. */}
+                      <SelectItem value="condition">Condition</SelectItem>
                       <SelectItem value="correlation">Correlation</SelectItem>
+                      <SelectItem value="threshold">Threshold</SelectItem>
                     </SelectContent>
                   </Select>
                   <Select value={statusFilter} onValueChange={setStatusFilter}>
@@ -393,11 +562,11 @@ export function DetectionRulesPage() {
                               </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
-                              <DropdownMenuItem onClick={() => { setSelectedRule(rule); setIsTestOpen(true); }}>
+                              <DropdownMenuItem onClick={() => openTestDialog(rule)}>
                                 <Eye className="mr-2 h-4 w-4" />
                                 Test Rule
                               </DropdownMenuItem>
-                              <DropdownMenuItem onClick={() => { setSelectedRule(rule); setIsEditOpen(true); }}>
+                              <DropdownMenuItem onClick={() => openEditDialog(rule)}>
                                 <Edit className="mr-2 h-4 w-4" />
                                 Edit
                               </DropdownMenuItem>
@@ -489,13 +658,10 @@ export function DetectionRulesPage() {
                                 </Button>
                               </DropdownMenuTrigger>
                               <DropdownMenuContent align="end">
-                                <DropdownMenuItem onClick={() => { setSelectedRule(rule); setIsTestOpen(true); }}>
+                                {/* Built-in rules are shipped with the product and cannot be edited, but they can be dry-run. */}
+                                <DropdownMenuItem onClick={() => openTestDialog(rule)}>
                                   <Eye className="mr-2 h-4 w-4" />
                                   Test Rule
-                                </DropdownMenuItem>
-                                <DropdownMenuItem onClick={() => { setSelectedRule(rule); setIsEditOpen(true); }}>
-                                  <Edit className="mr-2 h-4 w-4" />
-                                  Edit
                                 </DropdownMenuItem>
                               </DropdownMenuContent>
                             </DropdownMenu>
@@ -515,6 +681,78 @@ export function DetectionRulesPage() {
           </Card>
         </TabsContent>
       </Tabs>
+
+      <Dialog open={isCreateOpen} onOpenChange={setIsCreateOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Create custom rule</DialogTitle>
+            <DialogDescription>Custom rules are evaluated against every accepted telemetry batch.</DialogDescription>
+          </DialogHeader>
+          {ruleFormFields}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setIsCreateOpen(false)}>Cancel</Button>
+            <Button
+              disabled={createMutation.isPending}
+              onClick={() => createMutation.mutate(rulePayload(), { onSuccess: () => setIsCreateOpen(false) })}
+            >
+              Create Rule
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={isEditOpen} onOpenChange={setIsEditOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Edit rule</DialogTitle>
+            <DialogDescription>Changes are versioned; the previous version is kept for review.</DialogDescription>
+          </DialogHeader>
+          {ruleFormFields}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setIsEditOpen(false)}>Cancel</Button>
+            <Button
+              disabled={updateMutation.isPending}
+              onClick={() => {
+                const id = selectedRule && 'id' in selectedRule ? selectedRule.id : null
+                if (!id) return
+                updateMutation.mutate({ id, data: rulePayload() }, { onSuccess: () => setIsEditOpen(false) })
+              }}
+            >
+              Save Changes
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={isTestOpen} onOpenChange={setIsTestOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Test rule</DialogTitle>
+            <DialogDescription>Evaluate this rule against a sample telemetry record. Nothing is stored.</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="grid gap-2">
+              <Label htmlFor="rule-test-telemetry">Sample telemetry (JSON)</Label>
+              <Textarea
+                id="rule-test-telemetry"
+                className="font-mono text-sm"
+                rows={7}
+                value={testTelemetry}
+                onChange={(e) => setTestTelemetry(e.target.value)}
+              />
+            </div>
+            {testResult && (
+              <pre className="max-h-48 overflow-auto rounded-md bg-muted p-3 text-xs">
+                {JSON.stringify(testResult, null, 2)}
+              </pre>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setIsTestOpen(false)}>Close</Button>
+            <Button disabled={testMutation.isPending} onClick={submitRuleTest}>Run Test</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

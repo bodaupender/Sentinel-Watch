@@ -272,6 +272,22 @@ websocket:
 
 # Data Retention Configuration
 retention:
+  # Enable the scheduled cleanup job (also runnable: `... migrate` CLI
+  # subcommand `db-retention [--dry-run]`). A value of 0 for a *_days setting
+  # disables purging for that data type; it never means "delete everything".
+  enabled: true
+
+  # How often the background job runs, in hours (1-168)
+  interval_hours: 24
+
+  # Rows deleted per committed batch, and the maximum batches per table per run
+  # (a truncated run resumes at the next interval)
+  batch_size: 500
+  max_batches_per_run: 200
+
+  # Report what would be deleted without writing
+  dry_run: false
+
   # Process telemetry retention (days)
   process_telemetry_days: 30
 

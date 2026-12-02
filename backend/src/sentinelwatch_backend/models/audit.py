@@ -7,11 +7,12 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, String, Text, func
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, String, Text, func, JSON
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
+from .custom_types import UTCDateTime
 
 
 class AuditActorType(str, enum.Enum):
@@ -54,7 +55,7 @@ class AuditLog(Base):
     resource_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
 
     # Details (structured, no PII)
-    details: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    details: Mapped[Optional[dict]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
 
     # Context
     ip_address: Mapped[Optional[str]] = mapped_column(String(45), nullable=True)
@@ -67,7 +68,7 @@ class AuditLog(Base):
 
     # Timestamp (immutable)
     timestamp: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False, index=True
     )
 
     # No updated_at - audit logs are immutable

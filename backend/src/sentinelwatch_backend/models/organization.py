@@ -8,6 +8,7 @@ from sqlalchemy import DateTime, Enum, ForeignKey, Index, String, UniqueConstrai
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base
+from .custom_types import UTCDateTime
 
 
 class OrganizationStatus(str, enum.Enum):
@@ -35,10 +36,10 @@ class Organization(Base):
         nullable=False, default=OrganizationStatus.ACTIVE, index=True
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+        UTCDateTime(), nullable=False, default=lambda: datetime.now(timezone.utc)
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc),
+        UTCDateTime(), nullable=False, default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
 
@@ -64,7 +65,7 @@ class OrganizationMembership(Base):
         nullable=False, default=OrganizationRole.VIEWER
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+        UTCDateTime(), nullable=False, default=lambda: datetime.now(timezone.utc)
     )
 
     organization: Mapped[Organization] = relationship(back_populates="memberships")

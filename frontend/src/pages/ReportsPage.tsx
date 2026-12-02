@@ -10,6 +10,8 @@ import { Button } from '@components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@components/ui/tabs'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
+import { isQueryPaused } from '@lib/queryState'
 import { formatDate, formatRelativeTime } from '@lib/utils'
 import {
   BarChart as RechartsBarChart,
@@ -69,7 +71,7 @@ export function ReportsPage() {
     to: new Date(),
   })
 
-  const { data: alertReport, isLoading: alertLoading } = useQuery<AlertReport>({
+  const { data: alertReport, isLoading: alertLoading, error: alertError, fetchStatus: alertReportFetchStatus, refetch: refetchAlertReport } = useQuery<AlertReport>({
     queryKey: ['reports', 'alerts', { from: dateRange?.from?.toISOString(), to: dateRange?.to?.toISOString() }],
     queryFn: async () => {
       const params = new URLSearchParams({
@@ -81,13 +83,18 @@ export function ReportsPage() {
     },
   })
 
-  const { data: endpointReport, isLoading: endpointLoading } = useQuery<EndpointReport>({
+  const { data: endpointReport, isLoading: endpointLoading, error: endpointError, fetchStatus: endpointReportFetchStatus, refetch: refetchEndpointReport } = useQuery<EndpointReport>({
     queryKey: ['reports', 'endpoints'],
     queryFn: async () => {
       const response = await api.get('/api/v1/reports/endpoints')
       return response.data
     },
   })
+
+  // WP-07 (SW-007): TanStack pauses fetches in an unfocused tab or offline; without
+  // this the report tabs render as a successful all-zero report.
+  const alertReportPaused = isQueryPaused({ data: alertReport, fetchStatus: alertReportFetchStatus })
+  const endpointReportPaused = isQueryPaused({ data: endpointReport, fetchStatus: endpointReportFetchStatus })
 
   const formatNumber = (num: number) => new Intl.NumberFormat().format(num)
 
@@ -163,7 +170,11 @@ export function ReportsPage() {
         </TabsList>
 
         <TabsContent value="alerts" className="space-y-6">
-          {alertLoading ? (
+          {alertError ? (
+            <ApiErrorState error={alertError} resource="the alert report" onRetry={() => refetchAlertReport()} />
+          ) : alertReportPaused ? (
+            <ApiPendingState resource="the alert report" onRetry={() => refetchAlertReport()} />
+          ) : alertLoading ? (
             <div className="flex h-64 items-center justify-center">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
             </div>
@@ -322,7 +333,11 @@ export function ReportsPage() {
         </TabsContent>
 
         <TabsContent value="endpoints" className="space-y-6">
-          {endpointLoading ? (
+          {endpointError ? (
+            <ApiErrorState error={endpointError} resource="the endpoint report" onRetry={() => refetchEndpointReport()} />
+          ) : endpointReportPaused ? (
+            <ApiPendingState resource="the endpoint report" onRetry={() => refetchEndpointReport()} />
+          ) : endpointLoading ? (
             <div className="flex h-64 items-center justify-center">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
             </div>

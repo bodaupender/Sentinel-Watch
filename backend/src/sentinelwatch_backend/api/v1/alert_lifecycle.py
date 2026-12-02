@@ -58,6 +58,22 @@ class AlertResponse(BaseModel):
         from_attributes = True
 
 
+class AlertListResponse(BaseModel):
+    """Paginated alert list.
+
+    The dashboard reads ``data``/``total``/``page``/``page_size``/``total_pages``
+    here, exactly as it does for ``/agents`` and ``/audit``. Returning a bare
+    array made every alert list render "Alerts (0)" even while the stats
+    endpoint reported thousands of alerts.
+    """
+
+    data: List[AlertResponse]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
 class AlertEvidenceResponse(BaseModel):
     id: str
     alert_id: str
@@ -92,10 +108,13 @@ class BulkTriageRequest(BaseModel):
     notes: Optional[str] = None
 
 
-@router.get("", response_model=List[AlertResponse])
+@router.get("", response_model=AlertListResponse)
 async def list_alerts(
     agent_id: Optional[str] = Query(None),
-    status_filter: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, description="Filter by alert status"),
+    # The same filter is also addressed as ?status=...; without this alias such a
+    # request was silently unfiltered and returned every alert.
+    status_query: Optional[str] = Query(None, alias="status", description="Filter by alert status"),
     severity: Optional[str] = Query(None),
     rule_id: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
@@ -103,6 +122,7 @@ async def list_alerts(
     end_time: Optional[datetime] = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=1000),
+    page: int = Query(1, ge=1, description="1-based page number; overrides skip when > 1"),
     sort: str = Query("created_at", pattern="^(created_at|severity|status)$"),
     order: str = Query("desc", pattern="^(asc|desc)$"),
     db: AsyncSession = Depends(get_db),
@@ -111,7 +131,8 @@ async def list_alerts(
 ):
     filters = [Alert.agent_id.in_(_organization_agents(organization.id))]
     if agent_id: filters.append(Alert.agent_id == agent_id)
-    if status_filter: filters.append(Alert.status == status_filter)
+    requested_status = status_filter or status_query
+    if requested_status: filters.append(Alert.status == requested_status)
     if severity: filters.append(Alert.severity == severity)
     if rule_id: filters.append(Alert.rule_id == rule_id)
     if search:
@@ -121,16 +142,26 @@ async def list_alerts(
     if end_time: filters.append(Alert.created_at <= end_time)
     sort_column = getattr(Alert, sort)
     ordering = desc(sort_column) if order == "desc" else sort_column.asc()
+    offset = (page - 1) * limit if page > 1 else skip
     rows = (await db.execute(
         select(Alert, Agent.hostname).outerjoin(Agent, Alert.agent_id == Agent.id)
-        .where(*filters).order_by(ordering).offset(skip).limit(limit)
+        .where(*filters).order_by(ordering).offset(offset).limit(limit)
     )).all()
     response = []
     for alert, hostname in rows:
         data = AlertResponse.model_validate(alert, from_attributes=True).model_dump()
         data["agent_hostname"] = hostname
         response.append(AlertResponse(**data))
-    return response
+    total = (await db.execute(
+        select(func.count()).select_from(Alert).where(*filters)
+    )).scalar_one()
+    return AlertListResponse(
+        data=response,
+        total=total,
+        page=(offset // limit) + 1,
+        page_size=limit,
+        total_pages=max(1, -(-total // limit)),
+    )
 
 
 @router.get("/{alert_id}", response_model=AlertResponse)
@@ -148,7 +179,14 @@ async def get_alert(
             detail="Alert not found"
         )
 
-    return AlertResponse.model_validate(alert, from_attributes=True)
+    # The list endpoint resolves the endpoint hostname; the detail page showed
+    # "Agent: Unknown" without it.
+    hostname = (await db.execute(
+        select(Agent.hostname).where(Agent.id == alert.agent_id)
+    )).scalar_one_or_none()
+    return AlertResponse.model_validate(alert, from_attributes=True).model_copy(
+        update={"agent_hostname": hostname}
+    )
 
 
 @router.get("/{alert_id}/evidence", response_model=AlertEvidenceResponse)
@@ -180,6 +218,58 @@ async def get_alert_evidence(
         )
 
     return evidence
+
+
+@router.post("/bulk/triage", response_model=List[AlertResponse])
+async def bulk_triage(
+    bulk_data: BulkTriageRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_analyst),
+    organization: Organization = Depends(get_current_organization),
+):
+    """Triage multiple alerts at once."""
+    alerts = (await db.execute(select(Alert).where(
+        Alert.id.in_(bulk_data.alert_ids), Alert.agent_id.in_(_organization_agents(organization.id))
+    ))).scalars().all()
+    if len(alerts) != len(bulk_data.alert_ids):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="One or more alerts not found"
+        )
+
+    valid_statuses = ["new", "investigating", "true_positive", "false_positive", "benign", "resolved", "suppressed"]
+    if bulk_data.status not in valid_statuses:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid status. Must be one of: {valid_statuses}"
+        )
+
+    for alert in alerts:
+        previous_status = str(getattr(alert.status, "value", alert.status))
+        alert.status = bulk_data.status
+        alert.assignee = bulk_data.assignee or current_user.username
+        alert.triage_notes = bulk_data.notes
+        alert.triaged_at = datetime.now(timezone.utc)
+        alert.updated_at = datetime.now(timezone.utc)
+        # Bulk actions are state changes like any other and must leave the same
+        # audit trail as single-alert triage.
+        db.add(AuditLog.create(
+            action="alert.triaged", organization_id=organization.id,
+            actor_type=AuditActorType.USER, actor_id=current_user.id,
+            actor_name=current_user.username, resource_type="alert", resource_id=alert.id,
+            details={"old_status": previous_status, "new_status": bulk_data.status,
+                     "notes": bulk_data.notes, "bulk": True},
+        ))
+
+    await db.commit()
+    publish_organization_update(organization.id)
+
+    for alert in alerts:
+        await db.refresh(alert)
+
+    logger.info("bulk_triage", alert_ids=bulk_data.alert_ids, status=bulk_data.status, assignee=current_user.username)
+
+    return [AlertResponse.model_validate(a, from_attributes=True) for a in alerts]
 
 
 @router.post("/{alert_id}/triage", response_model=AlertResponse)
@@ -224,7 +314,54 @@ async def triage_alert(
 
     logger.info("alert_triaged", alert_id=alert_id, status=triage_data.status, assignee=current_user.username)
 
-    return AlertResponse.from_orm(alert)
+    return AlertResponse.model_validate(alert, from_attributes=True)
+
+
+@router.post("/{alert_id}/reopen", response_model=AlertResponse)
+async def reopen_alert(
+    alert_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_analyst),
+    organization: Organization = Depends(get_current_organization),
+):
+    """Reopen a closed alert, clearing the resolution it was closed with."""
+    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
+    if not alert:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Alert not found"
+        )
+
+    if alert.status == "new" and not alert.resolution:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Alert is already open"
+        )
+
+    previous_status = str(getattr(alert.status, "value", alert.status))
+    previous_resolution = alert.resolution
+    alert.status = "new"
+    alert.resolution = None
+    alert.resolution_notes = None
+    alert.resolved_at = None
+    alert.resolved_by = None
+    alert.triaged_at = None
+    alert.updated_at = datetime.now(timezone.utc)
+    db.add(AuditLog.create(
+        action="alert.reopened", organization_id=organization.id,
+        actor_type=AuditActorType.USER, actor_id=current_user.id,
+        actor_name=current_user.username, resource_type="alert", resource_id=alert.id,
+        details={"old_status": previous_status, "new_status": "new",
+                 "previous_resolution": previous_resolution},
+    ))
+
+    await db.commit()
+    publish_organization_update(organization.id)
+    await db.refresh(alert)
+
+    logger.info("alert_reopened", alert_id=alert_id, reopened_by=current_user.username)
+
+    return AlertResponse.model_validate(alert, from_attributes=True)
 
 
 @router.post("/{alert_id}/resolve", response_model=AlertResponse)
@@ -271,49 +408,9 @@ async def resolve_alert(
 
     logger.info("alert_resolved", alert_id=alert_id, resolution=resolve_data.resolution, resolved_by=current_user.username)
 
-    return AlertResponse.from_orm(alert)
+    return AlertResponse.model_validate(alert, from_attributes=True)
 
 
-@router.post("/bulk/triage", response_model=List[AlertResponse])
-async def bulk_triage(
-    bulk_data: BulkTriageRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_analyst),
-    organization: Organization = Depends(get_current_organization),
-):
-    """Triage multiple alerts at once."""
-    alerts = (await db.execute(select(Alert).where(
-        Alert.id.in_(bulk_data.alert_ids), Alert.agent_id.in_(_organization_agents(organization.id))
-    ))).scalars().all()
-    if len(alerts) != len(bulk_data.alert_ids):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="One or more alerts not found"
-        )
-
-    valid_statuses = ["new", "investigating", "true_positive", "false_positive", "benign", "resolved", "suppressed"]
-    if bulk_data.status not in valid_statuses:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid status. Must be one of: {valid_statuses}"
-        )
-
-    for alert in alerts:
-        alert.status = bulk_data.status
-        alert.assignee = bulk_data.assignee or current_user.username
-        alert.triage_notes = bulk_data.notes
-        alert.triaged_at = datetime.now(timezone.utc)
-        alert.updated_at = datetime.now(timezone.utc)
-
-    await db.commit()
-    publish_organization_update(organization.id)
-
-    for alert in alerts:
-        await db.refresh(alert)
-
-    logger.info("bulk_triage", alert_ids=bulk_data.alert_ids, status=bulk_data.status, assignee=current_user.username)
-
-    return [AlertResponse.from_orm(a) for a in alerts]
 
 
 @router.get("/{alert_id}/history")
@@ -329,7 +426,10 @@ async def get_alert_history(
     rows = (await db.execute(select(AuditLog).where(
         AuditLog.resource_type == "alert", AuditLog.resource_id == alert_id,
         AuditLog.organization_id == organization.id,
-        AuditLog.action.in_(["alert.triaged", "alert.resolved", "alert.note_added"]),
+        AuditLog.action.in_([
+            "alert.triaged", "alert.resolved", "alert.reopened",
+            "alert.note_added", "alert.suppressed",
+        ]),
     ).order_by(AuditLog.timestamp))).scalars().all()
     return {"history": [{
         "id": row.id, "alert_id": alert_id, "action": row.action,

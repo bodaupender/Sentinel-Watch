@@ -1,0 +1,44 @@
+{
+  "scenario": "C-http500-agents",
+  "records": [
+    {
+      "routeId": "agents",
+      "route": "/agents",
+      "scenario": "C-http500",
+      "urlPath": "/agents",
+      "heading": "",
+      "roleAlerts": [],
+      "retryLabel": null,
+      "tableRows": 0,
+      "text": "",
+      "requests": [
+        {
+          "t": "xhr",
+          "m": "GET",
+          "u": "/api/v1/agents?page=1&limit=50&sort=last_seen&order=desc",
+          "s": 500
+        }
+      ],
+      "consoleErrors": [
+        {
+          "kind": "window.error",
+          "msg": "Uncaught TypeError: Cannot read properties of undefined (reading 'data')"
+        },
+        {
+          "kind": "window.error",
+          "msg": "Uncaught TypeError: Cannot read properties of undefined (reading 'data')"
+        },
+        {
+          "kind": "console.error",
+          "msg": "The above error occurred in the <AgentsPage> component:\n\n    at AgentsPage (http://127.0.0.1:3000/src/pages/AgentsPage.tsx:37:27)\n    at RenderedRoute (http://127.0.0.1:3000/node_modules/.vite/deps/react-router-dom.js?v=1f61d87b:4112:5)\n    at Outlet (http://127.0.0.1:3000/node_modules/.vite/deps/react-router-dom.js?v=1f61d87b:4518:26)\n    at main\n    at div\n    at div\n    at Layout\n    at ProtectedRoute (http://127.0.0.1:3000/src/App.tsx:38:27)\n    at RenderedRoute (http://127.0.0.1:3000/node_modules/.vite/deps/react-router-dom.js?v=1f61d87b:4112:5)\n    at Routes (http://127.0.0.1:3000/node_m"
+        },
+        {
+          "kind": "window.error",
+          "msg": "Uncaught TypeError: Cannot read properties of undefined (reading 'data')"
+        }
+      ],
+      "rootChildren": 0,
+      "at": "2026-11-29T03:22:59.461Z"
+    }
+  ]
+}

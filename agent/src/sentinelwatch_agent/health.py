@@ -7,6 +7,7 @@ network, and collector status.
 
 import platform
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -67,10 +68,19 @@ class HealthMetrics:
 
     # Queue metrics
     queue_depth: int = 0
+    queue_bytes: int = 0
+    records_dropped: int = 0
+    batches_created: int = 0
+    batches_attempted: int = 0
     batches_sent: int = 0
     batches_failed: int = 0
+    batches_retried: int = 0
     events_sent: int = 0
     events_rejected: int = 0
+    records_acknowledged: int = 0
+    records_generated: int = 0
+    records_attempt_failed: int = 0
+    records_rejected_validation: int = 0
 
     # Last successful backend communication
     last_heartbeat: Optional[datetime] = None
@@ -109,10 +119,19 @@ class HealthMetrics:
                 for name, c in self.collectors.items()
             },
             "queue_depth": self.queue_depth,
+            "queue_bytes": self.queue_bytes,
+            "records_dropped": self.records_dropped,
+            "batches_created": self.batches_created,
+            "batches_attempted": self.batches_attempted,
             "batches_sent": self.batches_sent,
             "batches_failed": self.batches_failed,
+            "batches_retried": self.batches_retried,
             "events_sent": self.events_sent,
             "events_rejected": self.events_rejected,
+            "records_acknowledged": self.records_acknowledged,
+            "records_generated": self.records_generated,
+            "records_attempt_failed": self.records_attempt_failed,
+            "records_rejected_validation": self.records_rejected_validation,
             "last_heartbeat": self.last_heartbeat.isoformat() if self.last_heartbeat else None,
             "last_config_poll": self.last_config_poll.isoformat() if self.last_config_poll else None,
         }
@@ -144,16 +163,57 @@ class HealthMetrics:
 class HealthMonitor:
     """Monitors agent health metrics."""
 
-    def __init__(self, config: Optional[AgentConfig] = None):
+    #: Counters that exist both per session and per lifetime.
+    _COUNTER_NAMES = (
+        "batches_created",
+        "batches_attempted",
+        "batches_sent",
+        "batches_failed",
+        "batches_retried",
+        "events_sent",
+        "events_rejected",
+        "records_acknowledged",
+        "records_generated",
+        "records_attempt_failed",
+        "records_rejected_validation",
+        "records_dropped",
+    )
+
+    #: Maximum number of remembered acknowledgement identities. A batch is
+    #: acknowledged once in practice; the history exists so a repeated ack is a
+    #: no-op instead of inflating delivery counters, and it stays bounded.
+    _ACK_HISTORY_LIMIT = 2048
+
+    def __init__(
+        self,
+        config: Optional[AgentConfig] = None,
+        metrics_store=None,
+    ):
         self.config = config or get_config()
         self._start_time = time.monotonic()
+        self._session_started_at = datetime.now(timezone.utc)
         self._last_net_io = psutil.net_io_counters()
         self._collectors: dict[str, CollectorStatus] = {}
         self._queue_depth = 0
+        self._queue_bytes = 0
+        self._batches_created = 0
+        self._batches_attempted = 0
         self._batches_sent = 0
         self._batches_failed = 0
+        self._batches_retried = 0
         self._events_sent = 0
         self._events_rejected = 0
+        self._records_acknowledged = 0
+        self._records_generated = 0
+        self._records_attempt_failed = 0
+        self._records_rejected_validation = 0
+        self._records_dropped = 0
+        self._recent_acks: deque[str] = deque()
+        self._recent_ack_set: set[str] = set()
+        self._metrics_store = metrics_store
+        if metrics_store is not None:
+            # Increments the durable restart count before any traffic starts.
+            metrics_store.register_start()
         self._last_heartbeat: Optional[datetime] = None
         self._last_config_poll: Optional[datetime] = None
         self._process = psutil.Process()
@@ -188,20 +248,203 @@ class HealthMonitor:
         """Decrement queue depth."""
         self._queue_depth = max(0, self._queue_depth - count)
 
-    def record_batch_sent(self, event_count: int) -> None:
-        """Record successful batch send."""
-        self._batches_sent += 1
-        self._events_sent += event_count
+    def update_queue(self, depth: int, buffered_bytes: int = 0) -> None:
+        """Publish the authoritative buffered depth/bytes from the batchers."""
+        self._queue_depth = max(0, int(depth))
+        self._queue_bytes = max(0, int(buffered_bytes))
+
+    def _bump(self, **deltas: int) -> None:
+        """Update a session counter and mirror the delta into lifetime state."""
+        for name, delta in deltas.items():
+            if name not in self._COUNTER_NAMES:
+                raise ValueError(f"unknown transport counter: {name}")
+            setattr(self, f"_{name}", getattr(self, f"_{name}") + delta)
+        if self._metrics_store is not None:
+            self._metrics_store.add(**deltas)
+
+    def record_batch_created(self, count: int = 1) -> None:
+        """Record batches produced by the batchers."""
+        self._bump(batches_created=count)
+
+    def record_batch_attempt(self) -> None:
+        """Record one upload attempt, before its result is known."""
+        self._bump(batches_attempted=1)
+
+    def _remember_ack(self, ack_key: str) -> bool:
+        """Return True for a new acknowledgement identity, False for a repeat."""
+
+        if ack_key in self._recent_ack_set:
+            return False
+        self._recent_ack_set.add(ack_key)
+        self._recent_acks.append(ack_key)
+        while len(self._recent_acks) > self._ACK_HISTORY_LIMIT:
+            self._recent_ack_set.discard(self._recent_acks.popleft())
+        return True
+
+    def record_records_generated(self, count: int = 1) -> None:
+        """Record telemetry records produced and accepted into a bounded buffer."""
+
+        amount = max(0, int(count))
+        if amount:
+            self._bump(records_generated=amount)
+
+    def record_batch_sent(
+        self,
+        event_count: int,
+        rejected_count: int = 0,
+        duplicate_count: int = 0,
+        ack_key: Optional[str] = None,
+    ) -> None:
+        """Record a batch the backend confirmed (HTTP 2xx).
+
+        Counts follow the backend's own classification:
+
+        * ``event_count`` (``accepted``) - records newly persisted. Mirrored to
+          ``events_sent``, whose meaning is unchanged.
+        * ``duplicate_count`` (``duplicates``) - records the backend already had.
+          A retry whose first acknowledgement was lost lands here; those records
+          *are* delivered, so they count as acknowledged once, not as new
+          ingestions.
+        * ``rejected_count`` (``rejected``) - records permanently rejected by
+          validation. They are never retried, so the count is terminal.
+
+        ``ack_key`` identifies the batch. A repeated acknowledgement for the
+        same batch is ignored so delivery counts cannot be inflated twice.
+        """
+
+        if ack_key is not None and not self._remember_ack(ack_key):
+            logger.warning("duplicate_batch_acknowledgement_ignored", ack_key=ack_key)
+            return
+        accepted = max(0, int(event_count))
+        duplicates = max(0, int(duplicate_count))
+        rejected = max(0, int(rejected_count))
+        self._bump(
+            batches_sent=1,
+            events_sent=accepted,
+            records_acknowledged=accepted + duplicates,
+            records_rejected_validation=rejected,
+            # Deprecated aggregate kept for one release (COUNTER_SEMANTICS.md).
+            events_rejected=rejected,
+        )
         self._last_heartbeat = datetime.now(timezone.utc)
 
-    def record_batch_failed(self, event_count: int) -> None:
-        """Record failed batch send."""
-        self._batches_failed += 1
-        self._events_rejected += event_count
+    def record_batch_failed(self, event_count: int, retry: bool = True) -> None:
+        """Record a failed upload attempt.
+
+        ``records_attempt_failed`` is attempt-level: these records are requeued
+        and may still be delivered, so they are *not* part of the terminal
+        acknowledged/rejected/dropped partition. ``events_rejected`` keeps the
+        historical arithmetic for one release.
+        """
+
+        attempted = max(0, int(event_count))
+        self._bump(
+            batches_failed=1,
+            records_attempt_failed=attempted,
+            batches_retried=1 if retry else 0,
+            events_rejected=attempted,
+        )
+
+    def record_queue_overflow(self, dropped_records: int) -> None:
+        """Record records evicted locally by a bounded buffer.
+
+        ``records_dropped`` is the local-loss counter. It deliberately keeps a
+        single name: a second name for the same number is how double counting
+        starts, so the roadmap sketch's ``records_dropped_overflow`` was not
+        added as an alias.
+        """
+        if dropped_records > 0:
+            self._bump(
+                records_dropped=dropped_records,
+                events_rejected=dropped_records,
+            )
 
     def record_config_poll(self) -> None:
         """Record configuration poll."""
         self._last_config_poll = datetime.now(timezone.utc)
+
+    def get_transport_counters(self) -> dict[str, int]:
+        """Return **session** transport counters.
+
+        The agent previously incremented ``AgentHealth`` in the flush loop and
+        then overwrote it from these (never-updated) monitor fields every
+        health cycle, which is why ``batches_sent`` was always reported as 0.
+
+        These values reset when the process restarts. Durable totals are in
+        :meth:`get_lifetime_counters`.
+        """
+        return {
+            name: getattr(self, f"_{name}") for name in self._COUNTER_NAMES
+        }
+
+    def get_lifetime_counters(self) -> dict[str, int]:
+        """Return counters that survive agent restarts.
+
+        When no store is configured (unit tests, embedded use) this returns the
+        session values so callers still get a consistent shape.
+        """
+        if self._metrics_store is None:
+            return self.get_transport_counters()
+        counters = self._metrics_store.counters()
+        return {name: counters.get(name, 0) for name in self._COUNTER_NAMES}
+
+    def get_accounting_summary(self) -> dict[str, Any]:
+        """Session-level delivery accounting, for operators and tests.
+
+        ``generated == acknowledged + rejected_validation + dropped + pending``
+        holds while no upload is in flight. ``unaccounted`` is negative for the
+        duration of a send and zero once the batch outcome is recorded; a
+        positive value means records were still buffered when a previous process
+        exited (not delivered, not terminal - see COUNTER_SEMANTICS.md).
+        ``attempt_failed`` is attempt-level and excluded from the partition.
+        """
+
+        counters = self.get_transport_counters()
+        terminal = (
+            counters["records_acknowledged"]
+            + counters["records_rejected_validation"]
+            + counters["records_dropped"]
+        )
+        generated = counters["records_generated"]
+        pending = self._queue_depth
+        return {
+            "generated": generated,
+            "acknowledged": counters["records_acknowledged"],
+            "rejected_validation": counters["records_rejected_validation"],
+            "dropped": counters["records_dropped"],
+            "pending": pending,
+            "attempt_failed": counters["records_attempt_failed"],
+            "unaccounted": generated - terminal - pending,
+            "reconciles": generated == terminal + pending,
+        }
+
+    def get_health_metrics_payload(self) -> dict:
+        """Heartbeat block that makes session vs lifetime semantics explicit."""
+        if self._metrics_store is not None:
+            store_snapshot = self._metrics_store.snapshot()
+            persistence = self._metrics_store.status()
+            restart_count = store_snapshot["restart_count"]
+        else:
+            store_snapshot = {
+                "first_started_at": None,
+                "last_started_at": self._session_started_at.isoformat(),
+                "restart_count": 0,
+            }
+            persistence = {"enabled": False}
+            restart_count = 0
+
+        return {
+            "semantics": "session counters reset on agent start; lifetime counters persist",
+            "counter_contract_version": 2,
+            "session_started_at": self._session_started_at.isoformat(),
+            "session": self.get_transport_counters(),
+            "lifetime": self.get_lifetime_counters(),
+            "accounting": self.get_accounting_summary(),
+            "restart_count": restart_count,
+            "first_started_at": store_snapshot.get("first_started_at"),
+            "last_started_at": store_snapshot.get("last_started_at"),
+            "persistence": persistence,
+        }
 
     def collect(self, agent_id: str = "") -> HealthMetrics:
         """Collect current health metrics."""
@@ -260,10 +503,19 @@ class HealthMonitor:
             open_connections=open_connections,
             collectors=dict(self._collectors),
             queue_depth=self._queue_depth,
+            queue_bytes=self._queue_bytes,
+            records_dropped=self._records_dropped,
+            batches_created=self._batches_created,
+            batches_attempted=self._batches_attempted,
             batches_sent=self._batches_sent,
             batches_failed=self._batches_failed,
+            batches_retried=self._batches_retried,
             events_sent=self._events_sent,
             events_rejected=self._events_rejected,
+            records_acknowledged=self._records_acknowledged,
+            records_generated=self._records_generated,
+            records_attempt_failed=self._records_attempt_failed,
+            records_rejected_validation=self._records_rejected_validation,
             last_heartbeat=self._last_heartbeat,
             last_config_poll=self._last_config_poll,
         )

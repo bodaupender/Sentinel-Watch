@@ -14,7 +14,6 @@ interface User {
 interface AuthState {
   user: User | null
   accessToken: string | null
-  refreshToken: string | null
   isAuthenticated: boolean
   isLoading: boolean
   selectedOrganizationId: string | null
@@ -22,18 +21,58 @@ interface AuthState {
   logout: () => Promise<void>
   refreshAccessToken: () => Promise<void>
   checkAuth: () => Promise<void>
-  setTokens: (access: string, refresh: string) => void
   setSelectedOrganizationId: (organizationId: string | null) => void
 }
 
-type PersistedAuthState = Pick<AuthState, 'user' | 'accessToken' | 'refreshToken' | 'isAuthenticated'>
+type PersistedAuthState = Pick<AuthState, 'user' | 'accessToken' | 'isAuthenticated'>
+type SetState = (partial: Partial<AuthState>) => void
+
+const ORGANIZATION_STORAGE_KEY = 'sentinelwatch-organization'
+
+function persistOrganizationSelection(organizationId: string | null): void {
+  if (typeof window === 'undefined') return
+  if (organizationId) window.localStorage.setItem(ORGANIZATION_STORAGE_KEY, organizationId)
+  else window.localStorage.removeItem(ORGANIZATION_STORAGE_KEY)
+}
+
+/** Ends a session without leaving tenant state behind for the next identity. */
+function endSession(set: SetState): void {
+  set({ user: null, accessToken: null, isAuthenticated: false, selectedOrganizationId: null })
+  persistOrganizationSelection(null)
+}
+
+/**
+ * Chooses the tenant for a freshly authenticated user.
+ *
+ * The backend resolves the tenant only from a verified membership, so a foreign id
+ * cannot expose data — it returns 403 and the UI has no way to recover. Keeping a
+ * selection is therefore allowed only when the current user is a member of it;
+ * otherwise the first authorized organization is used.
+ */
+async function resolveOrganizationForSession(
+  accessToken: string,
+  currentSelection: string | null,
+): Promise<string | null> {
+  try {
+    const response = await api.get<Array<{ id: string }>>('/api/v1/organizations', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+    const organizations = Array.isArray(response.data) ? response.data : []
+    if (currentSelection && organizations.some((organization) => organization.id === currentSelection)) {
+      return currentSelection
+    }
+    return organizations[0]?.id ?? null
+  } catch {
+    // Membership lookup failed: do not carry a possibly-foreign selection forward.
+    return null
+  }
+}
 
 export const useAuthStore = create<AuthState>()(
   persist(
     (set, get) => ({
       user: null,
       accessToken: null,
-      refreshToken: null,
       isAuthenticated: false,
       isLoading: true,
       selectedOrganizationId: typeof window === 'undefined' ? null : window.localStorage.getItem('sentinelwatch-organization'),
@@ -44,29 +83,33 @@ export const useAuthStore = create<AuthState>()(
         set({ selectedOrganizationId: organizationId })
       },
 
-      setTokens: (access: string, refresh: string) => {
-        set({ accessToken: access, refreshToken: refresh })
-      },
-
       login: async (username: string, password: string, mfaCode?: string) => {
         set({ isLoading: true })
         try {
           const response = await authApi.login(username, password, mfaCode)
-          const { access_token, refresh_token } = response.data
+          const { access_token } = response.data
           const userResponse = await api.get('/api/v1/auth/me', {
             headers: { Authorization: `Bearer ${access_token}` },
           })
 
+          // Resolve the tenant for THIS identity before the app renders authenticated
+          // pages: a selection left over from a previous user must never be sent.
+          const organizationId = await resolveOrganizationForSession(
+            access_token,
+            get().selectedOrganizationId,
+          )
+
           set({
             user: userResponse.data,
             accessToken: access_token,
-            refreshToken: refresh_token,
             isAuthenticated: true,
             isLoading: false,
+            selectedOrganizationId: organizationId,
           })
+          persistOrganizationSelection(organizationId)
 
-          // Store tokens in httpOnly cookies via backend
-          // The backend sets cookies, we just keep tokens in memory for API calls
+          // The refresh token is never exposed to script: the backend returns
+          // it only as an HttpOnly cookie. We keep the access token in memory.
         } catch (error) {
           set({ isLoading: false })
           throw error
@@ -74,40 +117,30 @@ export const useAuthStore = create<AuthState>()(
       },
 
       logout: async () => {
-        const { refreshToken } = get()
         try {
-          await api.post('/api/v1/auth/logout', refreshToken ? { refresh_token: refreshToken } : undefined)
+          // The refresh cookie is sent automatically; no body credential needed.
+          await api.post('/api/v1/auth/logout')
         } catch {
           // Ignore logout errors
         } finally {
           set({
             user: null,
             accessToken: null,
-            refreshToken: null,
             isAuthenticated: false,
             selectedOrganizationId: null,
           })
-          if (typeof window !== 'undefined') window.localStorage.removeItem('sentinelwatch-organization')
+          persistOrganizationSelection(null)
         }
       },
 
       refreshAccessToken: async () => {
-        const { refreshToken } = get()
         try {
-          const response = await api.post(
-            '/api/v1/auth/refresh',
-            refreshToken ? { refresh_token: refreshToken } : undefined,
-          )
-
-          const { access_token, refresh_token } = response.data
-          set({ accessToken: access_token, refreshToken: refresh_token })
+          // Rotation happens server-side against the HttpOnly cookie.
+          const response = await api.post('/api/v1/auth/refresh')
+          const { access_token } = response.data
+          set({ accessToken: access_token })
         } catch (error) {
-          set({
-            user: null,
-            accessToken: null,
-            refreshToken: null,
-            isAuthenticated: false,
-          })
+          endSession(set)
           throw error
         }
       },
@@ -119,12 +152,7 @@ export const useAuthStore = create<AuthState>()(
           const response = await api.get('/api/v1/auth/me')
           set({ user: response.data, isAuthenticated: true })
         } catch {
-          set({
-            user: null,
-            accessToken: null,
-            refreshToken: null,
-            isAuthenticated: false,
-          })
+          endSession(set)
         } finally {
           set({ isLoading: false })
         }
@@ -150,7 +178,6 @@ export const useAuthStore = create<AuthState>()(
       partialize: (state): PersistedAuthState => ({
         user: state.user,
         accessToken: state.accessToken,
-        refreshToken: state.refreshToken,
         isAuthenticated: state.isAuthenticated,
       }),
     }

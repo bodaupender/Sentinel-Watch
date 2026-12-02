@@ -184,6 +184,9 @@ def log_startup(config: AgentConfig) -> None:
         batching={
             "max_size": config.batching.max_size,
             "max_interval": config.batching.max_interval,
+            "max_pending_records": config.batching.max_pending_records,
+            "max_pending_bytes": config.batching.max_pending_bytes,
+            "backpressure_threshold": config.batching.backpressure_threshold,
             "compress": config.batching.compress,
         },
         features=config.features.model_dump(),

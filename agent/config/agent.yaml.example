@@ -1,11 +1,15 @@
 {
   "backend": {
     "url": "https://api.sentinelwatch.local",
-    "api_prefix": "/api/v1",
+    "api_prefix": "/agent/v1",
     "timeout": 30,
     "max_retries": 3,
     "retry_base_delay": 1.0,
-    "retry_max_delay": 60.0
+    "retry_max_delay": 60.0,
+    "circuit_reset_seconds": 15.0,
+    "flush_interval_seconds": 5.0,
+    "flush_backoff_base_seconds": 5.0,
+    "flush_backoff_max_seconds": 15.0
   },
   "tls": {
     "cert_file": "",
@@ -34,8 +38,9 @@
     "max_size": 100,
     "max_interval": 5.0,
     "max_pending_records": 10000,
-    "compress": true,
-    "compression_level": 3
+    "max_pending_bytes": 33554432,
+    "backpressure_threshold": 0.8,
+    "compress": false
   },
   "eventlog": {
     "channels": ["Security", "System", "Application"],

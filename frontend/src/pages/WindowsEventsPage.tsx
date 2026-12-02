@@ -12,6 +12,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
 import { Skeleton } from '@components/ui/skeleton'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
+import { isQueryPaused } from '@lib/queryState'
 import { formatDate } from '@lib/utils'
 
 interface WindowsEvent {
@@ -64,7 +66,7 @@ export function WindowsEventsPage() {
 
   const filterString = JSON.stringify(filters)
 
-  const { data: eventsResponse, isLoading, error, refetch } = useQuery<EventListResponse, Error>({
+  const { data: eventsResponse, isLoading, error, fetchStatus, refetch } = useQuery<EventListResponse, Error>({
     queryKey: ['windows-events', 'list', page.toString(), pageSize.toString(), sort, order, filterString, search],
     queryFn: async () => {
       const params = new URLSearchParams({
@@ -81,7 +83,6 @@ export function WindowsEventsPage() {
       const response = await api.get<EventListResponse>(`/api/v1/telemetry/events?${params.toString()}`)
       return response.data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
     refetchInterval: 60_000,
   })
 
@@ -116,6 +117,24 @@ export function WindowsEventsPage() {
       default:
         return <Badge variant="outline">{level}</Badge>
     }
+  }
+
+  // WP-07 (SW-007): paused queries (inactive window / offline) have no data and no
+  // error; without this branch the table renders as a successful empty result.
+  if (isQueryPaused({ data: eventsResponse, fetchStatus })) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Windows Events</h1>
+          <p className="text-muted-foreground">Search and analyze Windows Event Logs across endpoints</p>
+        </div>
+        <Card>
+          <CardContent className="py-6">
+            <ApiPendingState resource="Windows events" onRetry={() => refetch()} />
+          </CardContent>
+        </Card>
+      </div>
+    )
   }
 
   if (isLoading) {
@@ -176,11 +195,8 @@ export function WindowsEventsPage() {
           </div>
         </div>
         <Card>
-          <CardContent className="text-center py-8">
-            <AlertCircle className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Failed to load events</h2>
-            <p className="mt-2 text-muted-foreground">{error.message || 'Unknown error'}</p>
-            <Button className="mt-4" onClick={() => refetch()}>Retry</Button>
+          <CardContent className="py-6">
+            <ApiErrorState error={error} resource="Windows events" onRetry={() => refetch()} />
           </CardContent>
         </Card>
       </div>

@@ -4,7 +4,12 @@ import { BrowserRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Toaster } from 'sonner'
 import App from './App'
+import { installGlobalErrorHandlers } from './lib/errorReporter'
 import './index.css'
+
+// WP-09: failures outside React's render tree (event handlers, timers, rejected
+// promises) are otherwise invisible to the console an analyst reads.
+installGlobalErrorHandlers()
 
 // Create QueryClient with default settings
 const queryClient = new QueryClient({

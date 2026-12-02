@@ -1,0 +1,18 @@
+{
+  "scenario": "E-recovery-service-detail-reload",
+  "records": [
+    {
+      "routeId": "service-detail",
+      "route": "/service/:id",
+      "scenario": "E-recovery(live reload after 500)",
+      "at": "2026-11-30T01:27:38.027Z",
+      "urlPath": "/service/ee50e7a5-2471-4168-9a45-14aca046a919",
+      "heading": "",
+      "roleAlerts": [],
+      "tableRows": 0,
+      "text": "",
+      "rootChildren": 0,
+      "crashed": true
+    }
+  ]
+}

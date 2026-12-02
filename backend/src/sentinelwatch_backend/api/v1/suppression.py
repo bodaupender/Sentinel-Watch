@@ -15,8 +15,53 @@ from sqlalchemy import func, desc
 
 from ...database import get_db
 from ...models import Organization, SuppressionRule, User
+from ...models.suppression import SuppressionType
+from ...detection_rules.condition_evaluator import ConditionEvaluationError, validate_condition
 from ..deps import get_current_user, get_current_organization_admin
 from ...logging import get_logger
+
+logger = get_logger(__name__)
+
+VALID_SUPPRESSION_SEVERITIES = ("critical", "high", "medium", "low", "info")
+
+
+def _validate_rule_type(value: str) -> SuppressionType:
+    try:
+        return SuppressionType(str(value).strip().lower())
+    except ValueError as exc:
+        allowed = [member.value for member in SuppressionType]
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid rule_type {value!r}. Must be one of: {allowed}",
+        ) from exc
+
+
+def _validate_condition(condition: str) -> str:
+    """An unparseable suppression condition can never match; reject it early."""
+
+    value = (condition or "").strip()
+    if value:
+        try:
+            validate_condition(value)
+        except ConditionEvaluationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Suppression condition is invalid: {exc}",
+            ) from exc
+    return value
+
+
+def _validate_severity(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    severity = str(value).strip().lower()
+    if severity not in VALID_SUPPRESSION_SEVERITIES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid severity {value!r}. Must be one of: {list(VALID_SUPPRESSION_SEVERITIES)}",
+        )
+    return severity
+
 
 router = APIRouter(prefix="/suppressions", tags=["suppressions"])
 
@@ -61,10 +106,7 @@ class SuppressionRuleUpdate(BaseModel):
     expires_at: Optional[datetime] = None
 
 
-router = APIRouter(prefix="/suppressions", tags=["suppressions"])
-
-
-@router.get("", response_model=list)
+@router.get("", response_model=List[SuppressionRuleResponse])
 async def list_suppressions(
     is_active: Optional[bool] = Query(None, description="Filter by active status"),
     rule_type: Optional[str] = Query(None, description="Filter by rule type"),
@@ -80,7 +122,8 @@ async def list_suppressions(
     if is_active is not None:
         query = query.where(SuppressionRule.is_active == is_active)
     if rule_type:
-        query = query.where(SuppressionRule.rule_type == rule_type)
+        # The column stores the enum member, not the raw string.
+        query = query.where(SuppressionRule.rule_type == _validate_rule_type(rule_type))
 
     result = await db.execute(query.order_by(SuppressionRule.created_at.desc()).offset(skip).limit(limit))
     return result.scalars().all()
@@ -94,15 +137,28 @@ async def create_suppression(
     organization: Organization = Depends(get_current_organization_admin),
 ):
     """Create a new suppression rule."""
+    suppression_type = _validate_rule_type(rule_data.rule_type)
+    condition = _validate_condition(rule_data.condition)
+    severity = _validate_severity(rule_data.severity)
+
+    if suppression_type in (SuppressionType.RULE, SuppressionType.AGENT) and not rule_data.target_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"A {suppression_type.value}-scoped suppression requires target_id, "
+                "otherwise it can never match an alert"
+            ),
+        )
+
     rule = SuppressionRule(
         organization_id=organization.id,
         name=rule_data.name,
         description=rule_data.description,
-        rule_type=rule_data.rule_type,
+        rule_type=suppression_type,
         target_id=rule_data.target_id,
         target_type=rule_data.target_type,
-        condition=rule_data.condition,
-        severity=rule_data.severity,
+        condition=condition,
+        severity=severity,
         is_active=rule_data.is_active,
         expires_at=rule_data.expires_at,
         created_by=current_user.username,
@@ -114,7 +170,12 @@ async def create_suppression(
 
     logger.info("suppression_created", rule_id=rule.id, name=rule.name, created_by=current_user.username)
 
-    return {"id": rule.id, "name": rule.name, "message": "Suppression rule created"}
+    return {
+        "id": rule.id,
+        "name": rule.name,
+        "rule_type": suppression_type.value,
+        "message": "Suppression rule created",
+    }
 
 
 @router.get("/{suppression_id}", response_model=dict)
@@ -173,9 +234,9 @@ async def update_suppression(
     if update_data.description is not None:
         rule.description = update_data.description
     if update_data.condition is not None:
-        rule.condition = update_data.condition
+        rule.condition = _validate_condition(update_data.condition)
     if update_data.severity is not None:
-        rule.severity = update_data.severity
+        rule.severity = _validate_severity(update_data.severity)
     if update_data.is_active is not None:
         rule.is_active = update_data.is_active
     if update_data.expires_at is not None:

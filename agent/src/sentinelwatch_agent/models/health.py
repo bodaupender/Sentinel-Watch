@@ -130,11 +130,42 @@ class AgentHealth(BaseModel):
     collectors: Dict[str, CollectorStats] = Field(default_factory=dict)
 
     # Queue metrics
-    queue_depth: int = Field(0, description="Current queue depth (unsent batches)")
-    batches_sent: int = Field(0, description="Total batches sent")
-    batches_failed: int = Field(0, description="Total batches failed")
-    events_sent: int = Field(0, description="Total events sent")
-    events_rejected: int = Field(0, description="Total events rejected by backend")
+    queue_depth: int = Field(0, ge=0, description="Current buffered telemetry records")
+    queue_bytes: int = Field(0, ge=0, description="Approximate buffered payload bytes")
+    records_dropped: int = Field(
+        0, ge=0, description="Records evicted by the bounded buffer during this session"
+    )
+    # Session counters: process-local and reset when the agent restarts.
+    # Lifetime totals are reported separately in the heartbeat's
+    # ``health_metrics`` block and persisted by ``metrics_store``.
+    batches_created: int = Field(0, ge=0, description="Batches created this session")
+    batches_attempted: int = Field(0, ge=0, description="Total batch upload attempts")
+    batches_sent: int = Field(0, ge=0, description="Batches accepted by the backend")
+    batches_failed: int = Field(0, ge=0, description="Batches the backend did not accept")
+    batches_retried: int = Field(0, ge=0, description="Failed batches requeued for retry")
+    events_sent: int = Field(0, ge=0, description="Records newly persisted by the backend")
+    events_rejected: int = Field(
+        0,
+        ge=0,
+        description=(
+            "DEPRECATED aggregate: records in failed upload attempts + records rejected "
+            "by backend validation + records evicted by a full buffer. Use the specific counters."
+        ),
+    )
+    records_acknowledged: int = Field(
+        0, ge=0, description="Unique records the backend confirmed as stored (accepted + duplicates)"
+    )
+    records_generated: int = Field(
+        0, ge=0, description="Records produced and accepted into the bounded buffers"
+    )
+    records_attempt_failed: int = Field(
+        0,
+        ge=0,
+        description="Attempt-level count of records in failed uploads; a record can recur across retries",
+    )
+    records_rejected_validation: int = Field(
+        0, ge=0, description="Records permanently rejected by backend validation"
+    )
 
     # Communication
     last_heartbeat_at: Optional[datetime] = Field(None, description="Last successful heartbeat")
@@ -205,12 +236,17 @@ class CircuitBreakerState(BaseModel):
     opened_at: Optional[datetime] = Field(None, description="When circuit was opened")
 
     def record_success(self) -> None:
-        """Record a successful request."""
+        """Record a successful request.
+
+        A success while the circuit is open *is* the half-open probe result, so
+        it closes the circuit immediately. Requiring five consecutive successes
+        kept the breaker open (and the flush loop gated) for four extra probe
+        windows after the backend had already recovered.
+        """
         self.success_count += 1
         self.failure_count = 0
         self.last_success_at = datetime.now(timezone.utc)
-        if self.success_count >= 5 and self.is_open:
-            # Close circuit after 5 consecutive successes
+        if self.is_open:
             self.is_open = False
             self.opened_at = None
 
@@ -219,8 +255,12 @@ class CircuitBreakerState(BaseModel):
         self.failure_count += 1
         self.success_count = 0
         self.last_failure_at = datetime.now(timezone.utc)
-        if self.failure_count >= threshold and not self.is_open:
+        if self.failure_count >= threshold:
             self.is_open = True
+            # Restart the probe window on every failure, including a failed
+            # half-open probe. Previously ``opened_at`` kept its original value
+            # once the reset timeout had elapsed, so ``can_request`` returned
+            # True forever and every flush iteration hit the dead backend.
             self.opened_at = datetime.now(timezone.utc)
 
     def can_request(self, reset_timeout_seconds: float = 60.0) -> bool:

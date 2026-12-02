@@ -73,16 +73,30 @@ Authenticate user and obtain tokens.
 ```json
 {
   "access_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...",
-  "refresh_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...",
   "token_type": "bearer",
   "expires_in": 900
 }
 ```
 
-#### POST /api/v1/auth/refresh
-Refresh access token using refresh token.
+The refresh token is **not** included in the response body. It is set as a
+`refresh_token` cookie with `HttpOnly`, `SameSite=Strict`, `Path=/api/v1/auth`,
+and `Secure` whenever the deployment is not in local debug mode. Browser clients
+use `credentials: 'include'` and never see the value. Non-browser clients that
+need to persist it must read the `Set-Cookie` response header.
 
-**Request:**
+Access tokens are `type: access`; refresh tokens are `type: refresh`. A refresh
+token is rejected on every data endpoint and an access token is rejected by
+`/auth/refresh`.
+
+#### POST /api/v1/auth/refresh
+Refresh access token using refresh token with rotation and revocation.
+
+The refresh token is taken from the `refresh_token` cookie. A body
+`{"refresh_token": "..."}` is still accepted for non-browser clients. The
+response has the same shape as login and rotates the cookie value; the previous
+refresh token is invalidated server-side.
+
+**Request (optional, non-browser clients):**
 ```json
 {
   "refresh_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9..."
@@ -269,19 +283,19 @@ Export audit logs as CSV.
 
 ### Agent Communication
 
-#### POST /api/v1/agent/v1/register
+#### POST /agent/v1/register
 Register new agent.
 
-#### POST /api/v1/agent/v1/heartbeat
+#### POST /agent/v1/heartbeat
 Agent heartbeat.
 
-#### POST /api/v1/agent/v1/telemetry
+#### POST /agent/v1/telemetry
 Submit telemetry batch.
 
-#### POST /api/v1/agent/v1/config/poll
+#### POST /agent/v1/config/poll
 Agent configuration polling.
 
-#### GET /api/v1/agent/v1/health
+#### GET /agent/v1/health
 Get agent health metrics.
 
 ## Data Models
@@ -549,7 +563,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 - Agent communication protocol
 # Agent credentials
 
-Agent registration returns a short-lived access token (15 minutes) and an opaque refresh token (90-day sliding lifetime). Agents call `POST /api/v1/agent/v1/token/refresh` with `{"refresh_token":"…"}` before retrying an API request after an access-token 401. Refresh tokens rotate on use; the prior value is invalidated, and only a hash is stored by the backend. Re-enrollment rotates the credential generation. Agent refresh tokens are independent from user login refresh tokens.
+Agent registration returns a short-lived access token (15 minutes) and an opaque refresh token (90-day sliding lifetime). Agents call `POST /agent/v1/token/refresh` with `{"refresh_token":"…"}` before retrying an API request after an access-token 401. Refresh tokens rotate on use; the prior value is invalidated, and only a hash is stored by the backend. Re-enrollment rotates the credential generation. Agent refresh tokens are independent from user login refresh tokens.
 
 On the endpoint, failed telemetry uploads are requeued in memory up to `batching.max_pending_records` (default 10,000). If full, the oldest records are dropped and logged. The queue does not persist across an agent process restart.
 

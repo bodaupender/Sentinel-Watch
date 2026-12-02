@@ -1,0 +1,462 @@
+{
+  "checks": [
+    {
+      "expected": "state file holds at least one attempted batch",
+      "name": "counters_persisted_before_hard_exit",
+      "observed": {
+        "attempted_in_memory": 2,
+        "attempted_on_disk": 1
+      },
+      "passed": true
+    },
+    {
+      "expected": "counter values identical after two further process starts",
+      "name": "lifetime_counters_survive_restart",
+      "observed": {
+        "after_restart_1": {
+          "batches_attempted": 1,
+          "batches_created": 0,
+          "batches_failed": 1,
+          "batches_retried": 1,
+          "batches_sent": 0,
+          "events_rejected": 100,
+          "events_sent": 0,
+          "records_acknowledged": 0,
+          "records_dropped": 0
+        },
+        "after_restart_2": {
+          "batches_attempted": 1,
+          "batches_created": 0,
+          "batches_failed": 1,
+          "batches_retried": 1,
+          "batches_sent": 0,
+          "events_rejected": 100,
+          "events_sent": 0,
+          "records_acknowledged": 0,
+          "records_dropped": 0
+        }
+      },
+      "passed": true
+    },
+    {
+      "expected": "restart_count increments 1 -> 2 -> 3",
+      "name": "restart_count_monotonic",
+      "observed": [
+        1,
+        2,
+        3
+      ],
+      "passed": true
+    },
+    {
+      "expected": "pending records before exit > 0 and 0 buffered after restart",
+      "name": "queue_not_persisted",
+      "observed": {
+        "after_restart": 0,
+        "before_exit": 2900
+      },
+      "passed": true
+    },
+    {
+      "expected": "no queue/buffer persistence artifact in the data directory",
+      "name": "no_queue_state_file",
+      "observed": [],
+      "passed": true
+    },
+    {
+      "expected": "version 1 document loaded without error",
+      "name": "state_file_parseable",
+      "observed": {
+        "load_error": null,
+        "version": 1
+      },
+      "passed": true
+    },
+    {
+      "expected": "lifetime state file <= 4096 bytes",
+      "name": "state_file_bounded",
+      "observed": 380,
+      "passed": true
+    }
+  ],
+  "config": {
+    "agent_id": "p8-07-stress-agent",
+    "backend": {
+      "api_prefix": "/agent/v1",
+      "circuit_reset_seconds": 15.0,
+      "flush_backoff_base_seconds": 5.0,
+      "flush_backoff_max_seconds": 15.0,
+      "flush_interval_seconds": 5.0,
+      "max_retries": 3,
+      "retry_base_delay": 1.0,
+      "retry_max_delay": 60.0,
+      "timeout": 30,
+      "url": "http://127.0.0.1:9"
+    },
+    "batching": {
+      "backpressure_threshold": 0.8,
+      "compress": true,
+      "compression_level": 3,
+      "max_interval": 5.0,
+      "max_pending_bytes": 33554432,
+      "max_pending_records": 10000,
+      "max_size": 100
+    },
+    "collection": {
+      "config": 300,
+      "eventlog": 10,
+      "health": 60,
+      "heartbeat": 30,
+      "process": 30,
+      "service": 60,
+      "startup": 3600
+    },
+    "data_dir": "C:\\Users\\lenovo\\Downloads\\CYBER SECURITY PROJECTS\\Project by Unified Mentor 3\\SentinelWatch\\docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T023652Z-e3cce92\\agent-data\\scenario-d-restart",
+    "health": {
+      "cpu_threshold": 80.0,
+      "disk_threshold_gb": 1.0,
+      "enabled": true,
+      "memory_threshold_mb": 500,
+      "queue_threshold": 1000
+    },
+    "logging": {
+      "backup_count": 5,
+      "file": "",
+      "format": "json",
+      "level": "CRITICAL",
+      "max_size_mb": 100,
+      "structured": true
+    },
+    "source": "config/agent.yaml.example (shipped defaults) + run overrides"
+  },
+  "environment": {
+    "cpu_count_logical": 12,
+    "cpu_count_physical": 8,
+    "machine": "AMD64",
+    "memory_total_bytes": 12595355648,
+    "memory_total_gib": 11.73,
+    "os_release": "11",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 151 Stepping 2, GenuineIntel",
+    "psutil_version": "7.2.2",
+    "python_implementation": "CPython",
+    "python_version": "3.12.10"
+  },
+  "finished_at": "2026-11-29T02:42:34.514653+00:00",
+  "limitations": [],
+  "measurements": {
+    "counters_after_restart_1": {
+      "batches_attempted": 1,
+      "batches_created": 0,
+      "batches_failed": 1,
+      "batches_retried": 1,
+      "batches_sent": 0,
+      "events_rejected": 100,
+      "events_sent": 0,
+      "records_acknowledged": 0,
+      "records_dropped": 0
+    },
+    "counters_after_restart_2": {
+      "batches_attempted": 1,
+      "batches_created": 0,
+      "batches_failed": 1,
+      "batches_retried": 1,
+      "batches_sent": 0,
+      "events_rejected": 100,
+      "events_sent": 0,
+      "records_acknowledged": 0,
+      "records_dropped": 0
+    },
+    "counters_on_disk_after_writer": {
+      "batches_attempted": 1,
+      "batches_created": 0,
+      "batches_failed": 1,
+      "batches_retried": 1,
+      "batches_sent": 0,
+      "events_rejected": 100,
+      "events_sent": 0,
+      "records_acknowledged": 0,
+      "records_dropped": 0
+    },
+    "data_dir_files_after_restart": [
+      "health_metrics.json"
+    ],
+    "memory_counters_before_hard_exit": {
+      "batches_attempted": 2,
+      "batches_created": 2,
+      "batches_failed": 1,
+      "batches_retried": 1,
+      "batches_sent": 0,
+      "events_rejected": 100,
+      "events_sent": 0,
+      "records_acknowledged": 0,
+      "records_dropped": 0
+    },
+    "queue_before_hard_exit": {
+      "per_type": {
+        "eventlog": {
+          "bytes": 0,
+          "dropped": 0,
+          "records": 0,
+          "saturation": 0.0
+        },
+        "process": {
+          "bytes": 3400693,
+          "dropped": 0,
+          "records": 2900,
+          "saturation": 0.29
+        },
+        "service": {
+          "bytes": 0,
+          "dropped": 0,
+          "records": 0,
+          "saturation": 0.0
+        },
+        "startup": {
+          "bytes": 0,
+          "dropped": 0,
+          "records": 0,
+          "saturation": 0.0
+        }
+      },
+      "saturation": 0.29,
+      "total_bytes": 3400693,
+      "total_dropped": 0,
+      "total_records": 2900
+    },
+    "queue_persisted_records_after_restart": 0,
+    "queue_persistence_artifacts": [],
+    "restart_counts": [
+      1,
+      2,
+      3
+    ],
+    "state_file_bytes": 380,
+    "state_file_load_error": null
+  },
+  "processes": {
+    "verify1_pid": 30188,
+    "verify1_returncode": 0,
+    "verify2_pid": 13576,
+    "verify2_returncode": 0,
+    "writer_pid": 32292,
+    "writer_returncode": 0
+  },
+  "record_size": {
+    "maximum_cmdline_bytes": 32000,
+    "maximum_serialized_record_bytes": 32647,
+    "typical_cmdline_bytes": 512,
+    "typical_serialized_record_bytes": 1159
+  },
+  "scenario": "D-restart",
+  "started_at": "2026-11-29T02:42:07.522350+00:00",
+  "status": "EXECUTED",
+  "verify1": {
+    "data_dir_files": [
+      "health_metrics.json"
+    ],
+    "metrics": {
+      "lifetime": {
+        "batches_attempted": 1,
+        "batches_created": 0,
+        "batches_failed": 1,
+        "batches_retried": 1,
+        "batches_sent": 0,
+        "events_rejected": 100,
+        "events_sent": 0,
+        "records_acknowledged": 0,
+        "records_dropped": 0
+      },
+      "session": {
+        "batches_attempted": 0,
+        "batches_created": 0,
+        "batches_failed": 0,
+        "batches_retried": 0,
+        "batches_sent": 0,
+        "events_rejected": 0,
+        "events_sent": 0,
+        "records_acknowledged": 0,
+        "records_dropped": 0
+      },
+      "store": {
+        "counters": {
+          "batches_attempted": 1,
+          "batches_created": 0,
+          "batches_failed": 1,
+          "batches_retried": 1,
+          "batches_sent": 0,
+          "events_rejected": 100,
+          "events_sent": 0,
+          "records_acknowledged": 0,
+          "records_dropped": 0
+        },
+        "first_started_at": "2026-11-29T02:42:08.301043+00:00",
+        "last_started_at": "2026-11-29T02:42:32.996663+00:00",
+        "restart_count": 2,
+        "updated_at": "2026-11-29T02:42:32.996663+00:00",
+        "version": 1
+      }
+    },
+    "pid": 30188,
+    "queue_persisted_records": 0,
+    "started_at": "2026-11-29T02:42:32.956176+00:00",
+    "state_file_bytes": 380
+  },
+  "verify2": {
+    "data_dir_files": [
+      "health_metrics.json"
+    ],
+    "metrics": {
+      "lifetime": {
+        "batches_attempted": 1,
+        "batches_created": 0,
+        "batches_failed": 1,
+        "batches_retried": 1,
+        "batches_sent": 0,
+        "events_rejected": 100,
+        "events_sent": 0,
+        "records_acknowledged": 0,
+        "records_dropped": 0
+      },
+      "session": {
+        "batches_attempted": 0,
+        "batches_created": 0,
+        "batches_failed": 0,
+        "batches_retried": 0,
+        "batches_sent": 0,
+        "events_rejected": 0,
+        "events_sent": 0,
+        "records_acknowledged": 0,
+        "records_dropped": 0
+      },
+      "store": {
+        "counters": {
+          "batches_attempted": 1,
+          "batches_created": 0,
+          "batches_failed": 1,
+          "batches_retried": 1,
+          "batches_sent": 0,
+          "events_rejected": 100,
+          "events_sent": 0,
+          "records_acknowledged": 0,
+          "records_dropped": 0
+        },
+        "first_started_at": "2026-11-29T02:42:08.301043+00:00",
+        "last_started_at": "2026-11-29T02:42:34.233853+00:00",
+        "restart_count": 3,
+        "updated_at": "2026-11-29T02:42:34.233853+00:00",
+        "version": 1
+      }
+    },
+    "pid": 13576,
+    "queue_persisted_records": 0,
+    "started_at": "2026-11-29T02:42:34.193972+00:00",
+    "state_file_bytes": 380
+  },
+  "writer": {
+    "data_dir": "C:\\Users\\lenovo\\Downloads\\CYBER SECURITY PROJECTS\\Project by Unified Mentor 3\\SentinelWatch\\docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T023652Z-e3cce92\\agent-data\\scenario-d-restart",
+    "data_dir_files": [
+      "health_metrics.json"
+    ],
+    "hard_exit": true,
+    "memory_counters": {
+      "lifetime": {
+        "batches_attempted": 2,
+        "batches_created": 2,
+        "batches_failed": 1,
+        "batches_retried": 1,
+        "batches_sent": 0,
+        "events_rejected": 100,
+        "events_sent": 0,
+        "records_acknowledged": 0,
+        "records_dropped": 0
+      },
+      "session": {
+        "batches_attempted": 2,
+        "batches_created": 2,
+        "batches_failed": 1,
+        "batches_retried": 1,
+        "batches_sent": 0,
+        "events_rejected": 100,
+        "events_sent": 0,
+        "records_acknowledged": 0,
+        "records_dropped": 0
+      },
+      "store": {
+        "counters": {
+          "batches_attempted": 2,
+          "batches_created": 2,
+          "batches_failed": 1,
+          "batches_retried": 1,
+          "batches_sent": 0,
+          "events_rejected": 100,
+          "events_sent": 0,
+          "records_acknowledged": 0,
+          "records_dropped": 0
+        },
+        "first_started_at": "2026-11-29T02:42:08.301043+00:00",
+        "last_started_at": "2026-11-29T02:42:08.301043+00:00",
+        "restart_count": 1,
+        "updated_at": "2026-11-29T02:42:30.240106+00:00",
+        "version": 1
+      }
+    },
+    "metrics_path": "C:\\Users\\lenovo\\Downloads\\CYBER SECURITY PROJECTS\\Project by Unified Mentor 3\\SentinelWatch\\docs\\phase8\\p8-07-stress-evidence\\runs\\20261129T023652Z-e3cce92\\agent-data\\scenario-d-restart\\health_metrics.json",
+    "pid": 32292,
+    "queue_before_exit": {
+      "per_type": {
+        "eventlog": {
+          "bytes": 0,
+          "dropped": 0,
+          "records": 0,
+          "saturation": 0.0
+        },
+        "process": {
+          "bytes": 3400693,
+          "dropped": 0,
+          "records": 2900,
+          "saturation": 0.29
+        },
+        "service": {
+          "bytes": 0,
+          "dropped": 0,
+          "records": 0,
+          "saturation": 0.0
+        },
+        "startup": {
+          "bytes": 0,
+          "dropped": 0,
+          "records": 0,
+          "saturation": 0.0
+        }
+      },
+      "saturation": 0.29,
+      "total_bytes": 3400693,
+      "total_dropped": 0,
+      "total_records": 2900
+    },
+    "started_at": "2026-11-29T02:42:08.278275+00:00",
+    "state_file_bytes": 380,
+    "state_file_on_disk": {
+      "load_error": null,
+      "snapshot": {
+        "counters": {
+          "batches_attempted": 1,
+          "batches_created": 0,
+          "batches_failed": 1,
+          "batches_retried": 1,
+          "batches_sent": 0,
+          "events_rejected": 100,
+          "events_sent": 0,
+          "records_acknowledged": 0,
+          "records_dropped": 0
+        },
+        "first_started_at": "2026-11-29T02:42:08.301043+00:00",
+        "last_started_at": "2026-11-29T02:42:08.301043+00:00",
+        "restart_count": 1,
+        "updated_at": "2026-11-29T02:42:30.240106+00:00",
+        "version": 1
+      }
+    }
+  }
+}

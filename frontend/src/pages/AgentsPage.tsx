@@ -12,6 +12,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
 import { Skeleton } from '@components/ui/skeleton'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
 import { formatRelativeTime } from '@lib/utils'
 import { toast } from 'sonner'
 import { EnrollAgentHelp } from '@components/EnrollAgentHelp'
@@ -62,7 +63,6 @@ export function AgentsPage() {
       const response = await api.get<AgentListResponse>(`/api/v1/agents?${params.toString()}`)
       return response.data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
     refetchInterval: 30_000,
   })
 
@@ -165,18 +165,27 @@ export function AgentsPage() {
           </div>
         </div>
         <Card>
-          <CardContent className="text-center py-8">
-            <Server className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Failed to load agents</h2>
-            <p className="mt-2 text-muted-foreground">{error.message || 'Unknown error'}</p>
-            <Button className="mt-4" onClick={() => refetch()}>Retry</Button>
+          <CardContent className="py-6">
+            <ApiErrorState error={error} resource="agents" onRetry={() => refetch()} />
           </CardContent>
         </Card>
       </div>
     )
   }
 
-  const agentsData = agentsResponse as AgentListResponse
+  // No data and no error: the query is paused (unfocused window / offline) or its
+  // first attempt has not resolved. Never fall through to the table with undefined data.
+  if (!agentsResponse) {
+    return (
+      <Card>
+        <CardContent className="py-6">
+          <ApiPendingState resource="agents" onRetry={() => refetch()} />
+        </CardContent>
+      </Card>
+    )
+  }
+
+  const agentsData = agentsResponse
 
   return (
     <div className="space-y-6">

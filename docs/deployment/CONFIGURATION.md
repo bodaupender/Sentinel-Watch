@@ -364,8 +364,10 @@ agent_config:
   batching:
     max_size: 100
     max_interval: 5.0
-    compress: true
-    compression_level: 3
+    # Wire compression is NOT implemented (WP-08): the agent sends uncompressed
+    # JSON with no Content-Encoding and the backend has no request decompression.
+    # `compress: true` is rejected at startup; `compression_level` is reserved.
+    compress: false
   eventlog_channels:
     - "Security"
     - "System"

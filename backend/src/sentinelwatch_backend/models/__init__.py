@@ -9,7 +9,7 @@ from .agent import Agent
 from .agent_credential import AgentCredential
 from .alert import Alert, Evidence
 from .audit import AuditLog
-from .user import User
+from .user import ApiKey, User
 from .role import Role, Permission, RolePermission
 from .telemetry import (
     ProcessTelemetry,
@@ -38,6 +38,7 @@ __all__ = [
     "StartupInventory",
     "EventLogEntry",
     "User",
+    "ApiKey",
     "SuppressionRule",
     "SuppressionType",
     "Rule",

@@ -7,16 +7,22 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text, JSON
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..models.base import Base
+from .custom_types import UTCDateTime
 
 
 class RuleStatus(str, enum.Enum):
     """Rule lifecycle status."""
     ACTIVE = "active"
+    # ``staging`` is the state between draft and active: a rule that has been
+    # reviewed but is deliberately not evaluating yet. The rules API has always
+    # demoted to it and the UI has always offered it, so the enum must contain
+    # it, otherwise reading such a row raises LookupError.
+    STAGING = "staging"
     DRAFT = "draft"
     DISABLED = "disabled"
     DEPRECATED = "deprecated"
@@ -66,28 +72,28 @@ class Rule(Base):
         Enum(RuleStatus), default=RuleStatus.DRAFT, nullable=False, index=True
     )
 
-    mitre_techniques: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
-    mitre_tactics: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
-    tags: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    mitre_techniques: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
+    mitre_tactics: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
+    tags: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
 
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     previous_version_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
-    promoted_from_staging_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    promoted_from_staging_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     promoted_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     author: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     owner: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
-    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True, index=True)
 
     __table_args__ = (
         Index("uq_rules_organization_name", "organization_id", "name", unique=True),

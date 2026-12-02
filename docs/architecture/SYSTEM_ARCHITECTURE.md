@@ -260,7 +260,7 @@ graph TB
 | **Health Collector** | CPU, memory, disk, network, queue depth |
 | **HTTP Client** | Async httpx with connection pooling |
 | **mTLS Context** | Certificate validation, mutual auth |
-| **Batching** | Configurable size/interval, compression |
+| **Batching** | Configurable size/interval, bounded buffers, uncompressed JSON transport |
 
 ### 5. API Communication
 

@@ -7,11 +7,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, String, func
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, String, func, JSON
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.mutable import MutableList
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import Base
+from .custom_types import UTCDateTime
 
 
 class UserRole(str, enum.Enum):
@@ -48,38 +50,44 @@ class User(Base):
 
     # Authentication
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    password_changed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    password_changed_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     failed_login_attempts: Mapped[int] = mapped_column(default=0, nullable=False)
-    locked_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    locked_until: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     # MFA
     mfa_enabled: Mapped[bool] = mapped_column(default=False, nullable=False)
     mfa_secret: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)  # TOTP secret
-    mfa_backup_codes: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    mfa_backup_codes: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
 
     # Role and permissions
     role: Mapped[UserRole] = mapped_column(Enum(UserRole), default=UserRole.VIEWER, nullable=False, index=True)
-    permissions: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)  # Additional granular permissions
+    permissions: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)  # Additional granular permissions
 
     # Status
     status: Mapped[UserStatus] = mapped_column(Enum(UserStatus), default=UserStatus.PENDING, nullable=False, index=True)
-    last_login: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_login: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     last_login_ip: Mapped[Optional[str]] = mapped_column(String(45), nullable=True)
 
-    # Session management
-    refresh_tokens: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)  # Active refresh token hashes
+    # Session management.
+    # MutableList is required: login, rotation and logout append/remove in
+    # place, and a plain JSON column does not detect in-place mutation, so the
+    # stored list kept only the value present at the first assignment and every
+    # later refresh token was rejected as revoked.
+    refresh_tokens: Mapped[Optional[list]] = mapped_column(
+        MutableList.as_mutable(JSONB().with_variant(JSON, "sqlite")), nullable=True
+    )  # Active refresh token hashes
 
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
-    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True, index=True)
 
     organization_memberships = relationship(
         "OrganizationMembership", back_populates="user", cascade="all, delete-orphan"
@@ -137,8 +145,12 @@ class ApiKey(Base):
     key_hash: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
     key_prefix: Mapped[str] = mapped_column(String(20), nullable=False)  # First 8 chars for identification
 
-    # Scopes
-    scopes: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    # Scopes. SQLite has no JSONB type; without the variant the column is
+    # declared as JSONB on SQLite while every other JSON column is declared as
+    # JSON, so a migrated database and one created from the models disagreed.
+    scopes: Mapped[list] = mapped_column(
+        JSONB().with_variant(JSON, "sqlite"), nullable=False, default=list
+    )
 
     # Ownership
     user_id: Mapped[str] = mapped_column(
@@ -147,15 +159,15 @@ class ApiKey(Base):
 
     # Status
     active: Mapped[bool] = mapped_column(default=True, nullable=False)
-    last_used: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     last_used_ip: Mapped[Optional[str]] = mapped_column(String(45), nullable=True)
-    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False
     )
-    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True, index=True)
 
     user = relationship("User")
 

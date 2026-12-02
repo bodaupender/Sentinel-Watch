@@ -7,6 +7,7 @@ per-agent bearer credentials, token refresh, retries, and circuit breaking.
 
 import asyncio
 import json
+import random
 import ssl
 import time
 from datetime import datetime, timezone
@@ -20,14 +21,6 @@ from ..logging import get_logger
 from ..models import TelemetryBatch, ProcessTelemetry, ServiceTelemetry, StartupTelemetry, WindowsEventTelemetry
 from ..models.health import RetryPolicy, CircuitBreakerState, CollectionError
 
-# Optional zstd compression
-try:
-    import zstandard as zstd
-    ZSTD_AVAILABLE = True
-except ImportError:
-    zstd = None
-    ZSTD_AVAILABLE = False
-
 
 class HTTPClientConfig:
     """Configuration for HTTP client."""
@@ -35,11 +28,12 @@ class HTTPClientConfig:
     def __init__(
         self,
         base_url: str = "https://api.sentinelwatch.local",
-        api_prefix: str = "/api/v1",
+        api_prefix: str = "/agent/v1",
         timeout: int = 30,
         max_retries: int = 3,
         retry_base_delay: float = 1.0,
         retry_max_delay: float = 60.0,
+        circuit_reset_seconds: float = 15.0,
         verify_ssl: bool = True,
         ca_cert_path: Optional[str] = None,
         client_cert_path: Optional[str] = None,
@@ -51,6 +45,7 @@ class HTTPClientConfig:
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
         self.retry_max_delay = retry_max_delay
+        self.circuit_reset_seconds = circuit_reset_seconds
         self.verify_ssl = verify_ssl
         self.ca_cert_path = ca_cert_path
         self.client_cert_path = client_cert_path
@@ -66,6 +61,7 @@ class HTTPClientConfig:
             max_retries=config.backend.max_retries,
             retry_base_delay=config.backend.retry_base_delay,
             retry_max_delay=config.backend.retry_max_delay,
+            circuit_reset_seconds=config.backend.circuit_reset_seconds,
             verify_ssl=True,
             ca_cert_path=config.tls.ca_file or None,
             client_cert_path=config.tls.cert_file or None,
@@ -85,6 +81,10 @@ class HTTPClient:
         self._agent_token: Optional[str] = None
         self._agent_refresh_token: Optional[str] = None
         self._credential_refresh_callback = None
+        # Set whenever a backend request succeeds. While the telemetry circuit
+        # is open the flush loop waits on this instead of a stale backoff, so a
+        # heartbeat or config-poll success also unblocks telemetry quickly.
+        self._recovery_event = asyncio.Event()
 
     def set_agent_token(self, token: str) -> None:
         """Set the short-lived signed credential returned during enrollment."""
@@ -105,7 +105,7 @@ class HTTPClient:
         if not self._agent_refresh_token:
             return False
         session = await self._get_session()
-        url = f"{self.config.base_url}{self.config.api_prefix}/agent/v1/token/refresh"
+        url = f"{self.config.base_url}{self.config.api_prefix}/token/refresh"
         try:
             async with session.post(url, json={"refresh_token": self._agent_refresh_token}) as response:
                 if response.status != 200:
@@ -191,12 +191,55 @@ class HTTPClient:
             self._circuit_breakers[endpoint] = CircuitBreakerState(endpoint=endpoint)
         return self._circuit_breakers[endpoint]
 
+    def telemetry_available(self) -> bool:
+        """Whether the telemetry circuit breaker currently allows a request.
+
+        The flush loop consults this before flushing anything, so an open
+        circuit cannot lead to a retry storm or to building payloads that are
+        immediately requeued.
+        """
+
+        url = f"{self.config.base_url}{self.config.api_prefix}/telemetry"
+        return self._get_circuit_breaker(url).can_request(
+            self.config.circuit_reset_seconds
+        )
+
+    def recovery_probe_delay(self) -> float:
+        """Bounded wait before the next circuit probe.
+
+        The delay is never shorter than the configured reset interval (so an
+        open circuit still rate-limits probes) and at most 10% longer, which
+        de-synchronises agents that share an outage without letting one agent
+        poll more often than configured.
+        """
+        reset = float(self.config.circuit_reset_seconds)
+        return reset * random.uniform(1.0, 1.1)
+
+    async def wait_for_recovery(self, timeout: float) -> bool:
+        """Wait for a successful backend request or for the probe deadline.
+
+        Returns True when a recovery signal arrived (another endpoint proved the
+        backend reachable) and False on timeout. A stale signal is discarded so
+        an earlier success cannot cause a premature probe storm.
+        """
+        self._recovery_event.clear()
+        if self.telemetry_available():
+            return True
+        try:
+            await asyncio.wait_for(self._recovery_event.wait(), timeout=max(0.1, float(timeout)))
+            return True
+        except asyncio.TimeoutError:
+            return False
+
     async def _request_with_retry(
         self,
         method: str,
         url: str,
         json_data: Optional[Dict[str, Any]] = None,
         data: Optional[bytes] = None,
+        raw_body: Optional[bytes] = None,
+        content_type: Optional[str] = None,
+        content_encoding: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[CollectionError]]:
         """Make HTTP request with retry logic and circuit breaker."""
@@ -204,7 +247,7 @@ class HTTPClient:
         circuit_breaker = self._get_circuit_breaker(endpoint)
 
         # Check circuit breaker
-        if not circuit_breaker.can_request():
+        if not circuit_breaker.can_request(self.config.circuit_reset_seconds):
             return None, CollectionError(
                 collector_name="http_client",
                 error_type="CircuitBreakerOpen",
@@ -221,21 +264,34 @@ class HTTPClient:
                 request_headers = dict(headers or {})
                 if self._agent_token and not url.endswith(("/register", "/token/refresh")):
                     request_headers["Authorization"] = f"Bearer {self._agent_token}"
-                if data is not None:
-                    request_headers["Content-Type"] = "application/octet-stream"
-                    request_headers["Content-Encoding"] = "zstd"
+                body = raw_body if raw_body is not None else data
+                if body is not None:
+                    request_headers["Content-Type"] = (
+                        content_type or "application/octet-stream"
+                    )
+                    # WP-08 (SW-008): only advertise an encoding that was actually
+                    # applied. This used to claim "zstd" for any non-raw body
+                    # without compressing anything, which no backend can decode.
+                    if content_encoding:
+                        request_headers["Content-Encoding"] = content_encoding
 
                 async with session.request(
                     method,
                     url,
                     json=json_data,
-                    data=data,
+                    data=body,
                     headers=request_headers,
                 ) as response:
                     response_text = await response.text()
 
                     if 200 <= response.status < 300:
+                        was_open = circuit_breaker.is_open
                         circuit_breaker.record_success()
+                        self._recovery_event.set()
+                        if was_open:
+                            self.logger.info(
+                                "circuit_closed", endpoint=endpoint
+                            )
                         if response_text:
                             try:
                                 return json.loads(response_text), None
@@ -245,7 +301,10 @@ class HTTPClient:
 
                     elif response.status == 429:
                         # Rate limited
-                        retry_after = int(response.headers.get("Retry-After", "1"))
+                        retry_after = min(
+                            int(response.headers.get("Retry-After", "1")),
+                            self.config.retry_max_delay,
+                        )
                         error = CollectionError(
                             collector_name="http_client",
                             error_type="RateLimited",
@@ -317,6 +376,9 @@ class HTTPClient:
                     self.config.retry_base_delay * (2 ** attempt),
                     self.config.retry_max_delay,
                 )
+                # Jitter avoids every endpoint retrying in lockstep when a
+                # backend restarts after a fleet-wide outage.
+                delay *= random.uniform(0.5, 1.5)
                 await asyncio.sleep(delay)
 
         # All retries exhausted
@@ -331,19 +393,39 @@ class HTTPClient:
     async def send_telemetry_batch(
         self,
         batch: TelemetryBatch,
-        compress: bool = True,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[CollectionError]]:
-        """Send one JSON telemetry batch to the authenticated agent endpoint."""
-        url = f"{self.config.base_url}{self.config.api_prefix}/agent/v1/telemetry"
+        """Send one uncompressed JSON telemetry batch to the agent endpoint.
+
+        WP-08 (SW-008): this transport has no compression path. It sends UTF-8
+        JSON with ``Content-Type: application/json`` and no ``Content-Encoding``,
+        and the payload keeps ``compressed: false`` so backend compatibility and
+        idempotency are unchanged. A previous ``compress`` argument was accepted
+        and ignored; it was removed rather than left as a false control.
+        """
+        url = f"{self.config.base_url}{self.config.api_prefix}/telemetry"
         records_json = [record.model_dump(mode="json") for record in batch.records]
         payload = {
             "agent_id": batch.agent_id,
             "telemetry_type": batch.telemetry_type,
             "batch": records_json,
+            # The backend contract accepts plain JSON; the flag must stay false
+            # because the body is never compressed.
             "compressed": False,
             "sequence": min((record.sequence for record in batch.records), default=0),
         }
-        return await self._request_with_retry("POST", url, json_data=payload)
+        # Serialise exactly once. Passing ``json=`` to aiohttp re-encodes the
+        # whole document again, which doubled peak memory for large batches
+        # during an outage. Drop the intermediate copies before awaiting the
+        # request so only the encoded body stays live across retries.
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        del payload, records_json
+        return await self._request_with_retry(
+            "POST",
+            url,
+            raw_body=body,
+            content_type="application/json",
+            # No content_encoding: the body is not compressed.
+        )
 
     async def send_heartbeat(
         self,
@@ -352,7 +434,7 @@ class HTTPClient:
         version: str = "0.1.0",
     ) -> Tuple[Optional[Dict[str, Any]], Optional[CollectionError]]:
         """Send agent heartbeat to backend."""
-        url = f"{self.config.base_url}{self.config.api_prefix}/agent/v1/heartbeat"
+        url = f"{self.config.base_url}{self.config.api_prefix}/heartbeat"
 
         payload = {
             "agent_id": agent_id,
@@ -373,7 +455,7 @@ class HTTPClient:
         csr_pem: str,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[CollectionError]]:
         """Register agent with backend."""
-        url = f"{self.config.base_url}{self.config.api_prefix}/agent/v1/register"
+        url = f"{self.config.base_url}{self.config.api_prefix}/register"
 
         payload = {
             "enrollment_token": enrollment_token,
@@ -392,7 +474,7 @@ class HTTPClient:
         current_config_version: int = 0,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[CollectionError]]:
         """Poll for configuration updates using the agent credential."""
-        url = f"{self.config.base_url}{self.config.api_prefix}/agent/v1/config/poll"
+        url = f"{self.config.base_url}{self.config.api_prefix}/config/poll"
         return await self._request_with_retry(
             "POST", url, json_data={
                 "agent_id": agent_id,

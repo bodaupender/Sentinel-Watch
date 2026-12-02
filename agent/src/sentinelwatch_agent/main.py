@@ -7,6 +7,7 @@ and sends it to the backend API.
 
 import argparse
 import asyncio
+import random
 import signal
 import sys
 import os
@@ -17,6 +18,7 @@ from typing import Optional
 from .config import AgentConfig, get_config, merge_collection_config, set_config
 from .health import HealthMonitor, get_system_info, CollectorStatus
 from .logging import get_logger, log_shutdown, log_startup, setup_logging
+from .metrics_store import MetricsStore
 from .models import AgentHealth
 from .collectors import (
     ProcessCollector,
@@ -33,6 +35,7 @@ from .crypto.certificates import (
     generate_key_pair,
     create_csr,
     csr_to_pem,
+    pem_to_private_key,
     private_key_to_pem,
 )
 from .identity import EndpointIdentity, create_identity_manager
@@ -41,12 +44,27 @@ from .identity import EndpointIdentity, create_identity_manager
 logger = get_logger(__name__)
 
 
+def build_csr_pem(private_key_pem: str) -> str:
+    """Build a PEM-encoded CSR from a PEM-encoded private key.
+
+    ``create_csr`` signs with a private *key object*; the registration path used
+    to hand it the PEM string stored in the identity file, so every enrollment
+    failed with "Key must be an rsa, dsa, ec, ed25519 ... private key".
+    """
+    return csr_to_pem(create_csr(pem_to_private_key(private_key_pem)))
+
+
 class SentinelWatchAgent:
     """Main agent application."""
 
     def __init__(self, config: AgentConfig):
         self.config = config
-        self.health_monitor = HealthMonitor(config)
+        data_dir = config.get_data_dir()
+
+        # Lifetime counters live in a small crash-safe JSON document; session
+        # counters stay in memory inside HealthMonitor.
+        self.metrics_store = MetricsStore(data_dir / "health_metrics.json")
+        self.health_monitor = HealthMonitor(config, metrics_store=self.metrics_store)
         self.agent_health = AgentHealth(
             agent_id=config.agent.id or "unknown",
             version="0.1.0",
@@ -56,9 +74,13 @@ class SentinelWatchAgent:
         self._collector_tasks: list[asyncio.Task] = []
         self._config_version = 0
         self._config_poll_event = asyncio.Event()
+        # Set by ``stop()`` so bounded sleeps (flush interval, probe wait) end
+        # immediately instead of holding the event loop open for up to a probe
+        # interval during shutdown.
+        self._stop_event = asyncio.Event()
+        self._last_batches_created = 0
 
         # Initialize identity manager
-        data_dir = config.get_data_dir()
         self.identity_manager = create_identity_manager(data_dir)
 
         # Initialize collectors
@@ -183,8 +205,7 @@ class SentinelWatchAgent:
                 identity["private_key_pem"] = private_key_pem
 
             # Create CSR
-            csr = create_csr(private_key_pem)
-            csr_pem = csr_to_pem(csr)
+            csr_pem = build_csr_pem(private_key_pem)
 
             # Get system info
             import platform
@@ -270,10 +291,28 @@ class SentinelWatchAgent:
         collector_stats = self.agent_health.get_collector(collector_name)
         self.agent_health.collectors[collector_name] = collector_stats
 
-        # Forward records to batcher
+        # Forward records to batcher. When a bounded buffer is saturated the
+        # callback deliberately sleeps: the collector's run loop awaits this
+        # callback, so collection slows down instead of piling records into a
+        # queue that cannot drain. This is the upstream backpressure signal.
         if self._multi_batcher and result.records:
+            # Every record handed to a bounded buffer is "generated" for the
+            # accounting identity; its terminal outcome is recorded later.
+            self.health_monitor.record_records_generated(len(result.records))
+            dropped_total = 0
             for record in result.records:
-                await self._multi_batcher.add_record(collector_name, record)
+                dropped_total += await self._multi_batcher.add_record(
+                    collector_name, record
+                )
+            if dropped_total:
+                self.health_monitor.record_queue_overflow(dropped_total)
+
+            is_saturated = getattr(self._multi_batcher, "is_saturated", None)
+            if callable(is_saturated) and is_saturated():
+                saturation = getattr(
+                    self._multi_batcher, "saturation", lambda: 1.0
+                )()
+                await asyncio.sleep(min(2.0, 0.2 + max(0.0, saturation)))
 
         # Log collection summary
         if result.record_count > 0 or result.errors:
@@ -302,12 +341,27 @@ class SentinelWatchAgent:
 
         # Register signal handlers
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        # SIGBREAK is the Windows equivalent of an interactive interrupt for
+        # processes started in their own console process group.
+        shutdown_signals = [signal.SIGTERM, signal.SIGINT]
+        if hasattr(signal, "SIGBREAK"):
+            shutdown_signals.append(signal.SIGBREAK)
+        for sig in shutdown_signals:
             try:
                 loop.add_signal_handler(sig, self._signal_handler, sig)
-            except NotImplementedError:
-                # Windows doesn't support add_signal_handler for all signals
-                pass
+            except (NotImplementedError, RuntimeError):
+                # Windows does not implement add_signal_handler for these
+                # signals. Swallowing the error left the agent with no handler
+                # at all: Ctrl+C raised KeyboardInterrupt and the batcher was
+                # torn down without flushing buffered telemetry. Fall back to a
+                # plain signal handler registered on the main thread.
+                try:
+                    signal.signal(
+                        sig,
+                        lambda signum, _frame, s=sig: self._signal_handler(s),
+                    )
+                except (ValueError, OSError):
+                    logger.warning("signal_handler_unavailable", signal=sig.name)
 
         # Start background tasks
         self._tasks = [
@@ -328,6 +382,7 @@ class SentinelWatchAgent:
             await asyncio.gather(*self._collector_tasks, return_exceptions=True)
             if self._multi_batcher:
                 await self._multi_batcher.stop()
+            self.metrics_store.flush(force=True)
             logger.info("agent_stopped")
 
     def _signal_handler(self, sig: signal.Signals) -> None:
@@ -339,6 +394,12 @@ class SentinelWatchAgent:
         """Stop the agent gracefully."""
         logger.info("agent_stopping")
         self._running = False
+        self._stop_event.set()
+        # Persist lifetime counters even if the process is being interrupted.
+        try:
+            self.metrics_store.flush(force=True)
+        except Exception:  # pragma: no cover - shutdown must not raise
+            pass
 
         # Stop collectors
         for collector in self._collectors.values():
@@ -367,11 +428,7 @@ class SentinelWatchAgent:
                 self.agent_health.disk_usage_bytes = int((100 - metrics.disk_free_gb / metrics.disk_total_gb * 100) * 1024 * 1024 * 1024)
                 self.agent_health.disk_usage_percent = 100 - metrics.disk_free_gb / metrics.disk_total_gb * 100 if metrics.disk_total_gb > 0 else 0
                 self.agent_health.uptime_seconds = metrics.uptime_seconds
-                self.agent_health.queue_depth = metrics.queue_depth
-                self.agent_health.batches_sent = metrics.batches_sent
-                self.agent_health.batches_failed = metrics.batches_failed
-                self.agent_health.events_sent = metrics.events_sent
-                self.agent_health.events_rejected = metrics.events_rejected
+                self._sync_transport_counters()
                 self.agent_health.last_heartbeat_at = metrics.last_heartbeat
                 self.agent_health.last_config_poll_at = metrics.last_config_poll
 
@@ -464,82 +521,236 @@ class SentinelWatchAgent:
             collection_intervals=updated.model_dump(),
         )
 
-    async def _flush_loop(self) -> None:
-        """Periodically flush telemetry batches to backend."""
-        flush_interval = 5.0  # seconds
+    def _batches_created(self) -> int:
+        """Total batches produced by every batcher in this process."""
+        if not self._multi_batcher:
+            return 0
+        return sum(stats.batches_created for stats in self._multi_batcher.get_all_stats().values())
 
+    def _sync_transport_counters(self) -> None:
+        """Refresh health counters from the transport counter owner."""
+        created = self._batches_created()
+        if created > self._last_batches_created:
+            # Mirror the delta into the lifetime store exactly once.
+            self.health_monitor.record_batch_created(created - self._last_batches_created)
+            self._last_batches_created = created
+        self.agent_health.batches_created = created
+        for name, value in self.health_monitor.get_transport_counters().items():
+            setattr(self.agent_health, name, value)
+        if self._multi_batcher:
+            depth = self._multi_batcher.total_buffered_records()
+            buffered_bytes = getattr(
+                self._multi_batcher, "total_buffered_bytes", lambda: 0
+            )()
+            self.health_monitor.update_queue(depth, buffered_bytes)
+            self.agent_health.queue_depth = depth
+            self.agent_health.queue_bytes = buffered_bytes
+
+    @staticmethod
+    def _batch_ack_key(telemetry_type: str, batch) -> Optional[str]:
+        """Stable identity for one batch, so a repeated ack cannot double count."""
+
+        records = getattr(batch, "records", None) or []
+        sequences = [
+            sequence
+            for sequence in (getattr(record, "sequence", None) for record in records)
+            if sequence is not None
+        ]
+        if not sequences:
+            return None
+        return f"{telemetry_type}:{min(sequences)}-{max(sequences)}"
+
+    async def _send_batch(self, telemetry_type: str, batch) -> bool:
+        """Upload one batch and record its real outcome.
+
+        ``batches_sent`` is incremented only after the backend returned a 2xx
+        response. A failed upload is requeued and counted as an attempt failure
+        (never as permanent rejection); the backend's own accepted, duplicate
+        and rejected counts drive the record counters.
+        """
+        if not self._http_client or not self._multi_batcher:
+            return False
+
+        self.health_monitor.record_batch_attempt()
+        response, error = await self._http_client.send_telemetry_batch(batch)
+
+        if error:
+            logger.error(
+                "batch_send_failed",
+                telemetry_type=telemetry_type,
+                error=error.error_message,
+                records=len(batch.records),
+            )
+            dropped = await self._multi_batcher.requeue(telemetry_type, batch)
+            self.health_monitor.record_batch_failed(len(batch.records), retry=True)
+            if dropped:
+                logger.error(
+                    "telemetry_queue_overflow_dropped",
+                    telemetry_type=telemetry_type,
+                    dropped_records=dropped,
+                )
+                self.health_monitor.record_queue_overflow(dropped)
+            self._sync_transport_counters()
+            return False
+
+        accepted = int(response.get("accepted", len(batch.records))) if response else len(batch.records)
+        rejected = int(response.get("rejected", 0)) if response else 0
+        duplicates = int(response.get("duplicates", 0)) if response else 0
+        # Duplicates are records this agent already delivered but whose first
+        # acknowledgement was lost. They count as acknowledged once; they are
+        # not new ingestions, so ``events_sent`` stays at ``accepted``.
+        self.health_monitor.record_batch_sent(
+            accepted,
+            rejected_count=rejected,
+            duplicate_count=duplicates,
+            ack_key=self._batch_ack_key(telemetry_type, batch),
+        )
+        logger.info(
+            "batch_sent",
+            telemetry_type=telemetry_type,
+            records=len(batch.records),
+            accepted=accepted,
+            rejected=rejected,
+            duplicates=duplicates,
+        )
+        self.agent_health.last_heartbeat_at = datetime.now(timezone.utc)
+        self._sync_transport_counters()
+        return True
+
+    def _flush_delay(self, consecutive_failures: int, drained: bool) -> float:
+        """Next flush-loop wait, bounded by configuration.
+
+        * circuit open -> one probe per configured reset interval (never faster)
+        * drained -> keep draining a backlog at most 1 s apart
+        * failing but not yet open -> bounded exponential backoff with jitter
+        """
+        backend = self.config.backend
+        if self._http_client and not self._http_client.telemetry_available():
+            return self._http_client.recovery_probe_delay()
+        if drained:
+            if self._multi_batcher and self._multi_batcher.total_buffered_records() > 0:
+                return min(1.0, backend.flush_interval_seconds)
+            return backend.flush_interval_seconds
+        if consecutive_failures <= 0:
+            return backend.flush_interval_seconds
+        exponent = min(consecutive_failures - 1, 8)
+        delay = backend.flush_backoff_base_seconds * (2 ** exponent)
+        delay = min(backend.flush_backoff_max_seconds, delay)
+        delay *= random.uniform(0.8, 1.2)
+        return min(backend.flush_backoff_max_seconds, delay)
+
+    async def _wait_for_probe(self) -> None:
+        """Wait for the circuit probe deadline or a backend recovery signal."""
+        probe_delay = 15.0
+        waiter = None
+        if self._http_client:
+            try:
+                probe_delay = self._http_client.recovery_probe_delay()
+                waiter = self._http_client.wait_for_recovery
+            except Exception:  # pragma: no cover - defensive for fakes
+                waiter = None
+        try:
+            if waiter is not None:
+                await waiter(probe_delay)
+            else:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=probe_delay)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("recovery_wait_failed", error=str(e))
+            await asyncio.sleep(min(probe_delay, 5.0))
+
+    async def _flush_loop(self) -> None:
+        """Drain bounded buffers with backoff; never build one giant payload.
+
+        * Each batcher is flushed in chunks of ``max_batch_size`` (so a backlog
+          of 10,000 records is not serialised into a single request).
+        * When the transport circuit is open the loop does not build payloads.
+          It waits for the configured probe deadline or for a recovery signal
+          produced by any successful backend call, then re-checks the breaker.
+        * A successful drain shortens the next interval so a backlog drains in
+          seconds instead of one batch interval per chunk.
+        """
+        consecutive_failures = 0
         while self._running:
+            drained = False
             try:
                 if self._multi_batcher and self._http_client:
-                    batches = await self._multi_batcher.flush_all()
-
-                    for telemetry_type, batch in batches.items():
-                        if batch and batch.records:
-                            response, error = await self._http_client.send_telemetry_batch(
-                                batch,
-                                compress=self.config.batching.compress,
-                            )
-
-                            if error:
-                                logger.error(
-                                    "batch_send_failed",
-                                    telemetry_type=telemetry_type,
-                                    error=error.error_message,
-                                    records=len(batch.records),
-                                )
-                                self.agent_health.batches_failed += 1
-                                dropped = await self._multi_batcher.requeue(telemetry_type, batch)
-                                if dropped:
-                                    self.agent_health.events_rejected += dropped
-                                self.agent_health.queue_depth = self._multi_batcher.total_buffered_records()
-                            else:
-                                logger.info(
-                                    "batch_sent",
-                                    telemetry_type=telemetry_type,
-                                    records=len(batch.records),
-                                    accepted=response.get("accepted") if response else None,
-                                    rejected=response.get("rejected") if response else None,
-                                )
-                                self.agent_health.batches_sent += 1
-                                self.agent_health.events_sent += (
-                                    response.get("accepted", len(batch.records)) if response else len(batch.records)
-                                )
-                                self.agent_health.events_rejected += (
-                                    response.get("rejected", 0) if response else 0
-                                )
-                                self.agent_health.last_heartbeat_at = datetime.now(timezone.utc)
-
-                    self.agent_health.queue_depth = self._multi_batcher.total_buffered_records()
+                    if self._http_client.telemetry_available():
+                        batches = await self._multi_batcher.flush_all(
+                            max_batches_per_type=2
+                        )
+                        for telemetry_type, chunks in batches.items():
+                            for batch in chunks:
+                                if not batch or not batch.records:
+                                    continue
+                                if await self._send_batch(telemetry_type, batch):
+                                    drained = True
+                                else:
+                                    consecutive_failures += 1
+                    self._sync_transport_counters()
 
             except Exception as e:
                 logger.error("flush_loop_error", error=str(e))
+                consecutive_failures += 1
+
+            if drained:
+                consecutive_failures = 0
+
+            # Circuit open: waiting here (rather than sleeping a stale backoff)
+            # is what bounds post-outage recovery to one probe interval.
+            if self._http_client and not self._http_client.telemetry_available():
+                await self._wait_for_probe()
+                continue
 
             try:
-                await asyncio.sleep(5.0)
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self._flush_delay(consecutive_failures, drained),
+                )
+                break  # stop() asked the loop to finish
+            except asyncio.TimeoutError:
+                continue
             except asyncio.CancelledError:
                 break
+
+    def _heartbeat_payload(self) -> dict:
+        """Build the heartbeat health payload, including real batch counters."""
+        self._sync_transport_counters()
+        return {
+            "cpu_percent": self.agent_health.cpu_percent,
+            "memory_mb": self.agent_health.memory_bytes / (1024 * 1024),
+            "memory_percent": self.agent_health.memory_percent,
+            "disk_usage_percent": self.agent_health.disk_usage_percent,
+            "queue_depth": self.agent_health.queue_depth,
+            "queue_bytes": self.agent_health.queue_bytes,
+            "records_dropped": self.agent_health.records_dropped,
+            # Explicit session/lifetime split: the server must not treat the
+            # session block as durable totals (and vice versa).
+            "health_metrics": self.health_monitor.get_health_metrics_payload(),
+            "batches_created": self.agent_health.batches_created,
+            "batches_attempted": self.agent_health.batches_attempted,
+            "batches_sent": self.agent_health.batches_sent,
+            "batches_failed": self.agent_health.batches_failed,
+            "batches_retried": self.agent_health.batches_retried,
+            "events_sent": self.agent_health.events_sent,
+            "events_rejected": self.agent_health.events_rejected,
+            "records_acknowledged": self.agent_health.records_acknowledged,
+            "config_version": self._config_version,
+            "collectors": {
+                name: stats.model_dump(mode="json")
+                for name, stats in self.agent_health.collectors.items()
+            },
+        }
 
     async def _heartbeat_loop(self) -> None:
         """Send periodic heartbeats to backend."""
         while self._running:
             try:
                 if self._http_client and self.config.agent.id:
-                    health_data = {
-                        "cpu_percent": self.agent_health.cpu_percent,
-                        "memory_mb": self.agent_health.memory_bytes / (1024 * 1024),
-                        "memory_percent": self.agent_health.memory_percent,
-                        "disk_usage_percent": self.agent_health.disk_usage_percent,
-                        "queue_depth": self.agent_health.queue_depth,
-                        "config_version": self._config_version,
-                        "collectors": {
-                            name: stats.model_dump(mode="json")
-                            for name, stats in self.agent_health.collectors.items()
-                        },
-                    }
-
                     response, error = await self._http_client.send_heartbeat(
                         agent_id=self.config.agent.id,
-                        health_data=health_data,
+                        health_data=self._heartbeat_payload(),
                         version="0.1.0",
                     )
 

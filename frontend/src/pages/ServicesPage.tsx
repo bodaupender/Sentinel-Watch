@@ -12,6 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Skeleton } from '@components/ui/skeleton'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@components/ui/dropdown-menu'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
 
 interface ServiceTelemetry {
   id: string
@@ -72,8 +73,14 @@ export function ServicesPage() {
       const response = await api.get<ServiceListResponse>(`/api/v1/telemetry/services?${params.toString()}`)
       return response.data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
     refetchInterval: 60_000,
+  })
+
+  // Declared with every other hook, above the loading/error returns: this query used to
+  // live below them, so the success render called one more hook than the loading render.
+  const { data: agentResponse } = useQuery<{ data: { id: string; hostname: string; status: string }[] }>({
+    queryKey: ['agents', 'service-filter'],
+    queryFn: async () => (await api.get('/api/v1/agents?limit=100')).data,
   })
 
   const handleSort = (column: typeof sort) => {
@@ -174,22 +181,27 @@ export function ServicesPage() {
           </div>
         </div>
         <Card>
-          <CardContent className="text-center py-8">
-            <ServerCog className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Failed to load services</h2>
-            <p className="mt-2 text-muted-foreground">{error.message || 'Unknown error'}</p>
-            <Button className="mt-4" onClick={() => refetch()}>Retry</Button>
+          <CardContent className="py-6">
+            <ApiErrorState error={error} resource="services" onRetry={() => refetch()} />
           </CardContent>
         </Card>
       </div>
     )
   }
 
-  const servicesData = servicesResponse as ServiceListResponse
-  const { data: agentResponse } = useQuery<{ data: { id: string; hostname: string; status: string }[] }>({
-    queryKey: ['agents', 'service-filter'],
-    queryFn: async () => (await api.get('/api/v1/agents?limit=100')).data,
-  })
+  // No data and no error: the query is paused (unfocused window / offline) or its first
+  // attempt has not resolved. Rendering the table here would dereference undefined.
+  if (!servicesResponse) {
+    return (
+      <Card>
+        <CardContent className="py-6">
+          <ApiPendingState resource="services" onRetry={() => refetch()} />
+        </CardContent>
+      </Card>
+    )
+  }
+
+  const servicesData = servicesResponse
 
   return (
     <div className="space-y-6">

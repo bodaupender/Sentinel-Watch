@@ -7,11 +7,12 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text, func, JSON
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from sentinelwatch_backend.models.base import Base
+from .custom_types import UTCDateTime
 
 
 class AlertSeverity(str, enum.Enum):
@@ -54,8 +55,8 @@ class Alert(Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
 
     # MITRE ATT&CK mapping
-    mitre_techniques: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
-    mitre_tactics: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    mitre_techniques: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
+    mitre_tactics: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
 
     # Correlation
     correlation_key: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
@@ -76,25 +77,25 @@ class Alert(Base):
     # Triage
     assignee: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     triage_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    triaged_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    triaged_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     # Resolution
     resolution: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)  # true_positive, false_positive, etc.
     resolution_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     resolved_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False, index=True
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
-    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True, index=True)
 
     # Relationships
     agent = relationship("Agent", back_populates="alerts")
@@ -126,17 +127,17 @@ class Evidence(Base):
     telemetry_type: Mapped[str] = mapped_column(String(50), nullable=False)  # process, service, startup, eventlog
 
     # Raw telemetry records (JSON array)
-    raw_records: Mapped[list] = mapped_column(JSONB, nullable=False)
+    raw_records: Mapped[list] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=False)
 
     # Enrichment data
-    process_tree: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
-    network_connections: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
-    file_hashes: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
-    threat_intel: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    process_tree: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
+    network_connections: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
+    file_hashes: Mapped[Optional[dict]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
+    threat_intel: Mapped[Optional[dict]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
 
     # Metadata
     collected_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False
     )
     size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 

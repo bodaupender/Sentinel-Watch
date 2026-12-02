@@ -6,11 +6,12 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, func
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, func, JSON
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from sentinelwatch_backend.models.base import Base
+from .custom_types import UTCDateTime
 
 
 class ProcessTelemetry(Base):
@@ -27,9 +28,12 @@ class ProcessTelemetry(Base):
 
     # Collection metadata
     collected_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False, index=True
     )
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Stable fingerprint of the logical event, scoped per agent. The unique
+    # constraint is what makes ingestion idempotent under concurrent retries.
+    dedup_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
 
     # Process information
     pid: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -38,10 +42,10 @@ class ProcessTelemetry(Base):
     cmdline: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     exe: Mapped[Optional[str]] = mapped_column(String(4096), nullable=True)
     username: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    create_time: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    observed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    terminated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    ingested_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, default=lambda: datetime.now(timezone.utc))
+    create_time: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    observed_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    terminated_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    ingested_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True, default=lambda: datetime.now(timezone.utc))
 
     # Resource usage
     cpu_percent: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -52,7 +56,7 @@ class ProcessTelemetry(Base):
     status: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
 
     # Network connections (JSON array)
-    connections: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    connections: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
 
     # File hash
     exe_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
@@ -71,6 +75,7 @@ class ProcessTelemetry(Base):
     __table_args__ = (
         Index("ix_process_telemetry_agent_collected", "agent_id", "collected_at"),
         Index("ix_process_telemetry_name_collected", "name", "collected_at"),
+        Index("uq_process_telemetry_agent_dedup", "agent_id", "dedup_key", unique=True),
     )
 
     def __repr__(self) -> str:
@@ -90,8 +95,9 @@ class ServiceTelemetry(Base):
     )
 
     collected_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    dedup_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
 
     name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     display_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
@@ -101,7 +107,7 @@ class ServiceTelemetry(Base):
     pid: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     binary_path: Mapped[Optional[str]] = mapped_column(String(4096), nullable=True)
     service_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
-    dependencies: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    dependencies: Mapped[Optional[list]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
     account: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     exe_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
 
@@ -110,6 +116,7 @@ class ServiceTelemetry(Base):
     __table_args__ = (
         Index("ix_service_telemetry_agent_collected", "agent_id", "collected_at"),
         Index("ix_service_telemetry_name_status", "name", "status"),
+        Index("uq_service_telemetry_agent_dedup", "agent_id", "dedup_key", unique=True),
     )
 
     def __repr__(self) -> str:
@@ -127,8 +134,9 @@ class StartupInventory(Base):
     agent_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
     collected_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    dedup_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
 
     source: Mapped[str] = mapped_column(String(50), nullable=False, index=True)  # registry, task, folder, wmi
     name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -141,6 +149,7 @@ class StartupInventory(Base):
 
     __table_args__ = (
         Index("ix_startup_inventory_agent_collected", "agent_id", "collected_at"),
+        Index("uq_startup_inventory_agent_dedup", "agent_id", "dedup_key", unique=True),
     )
 
     def __repr__(self) -> str:
@@ -158,8 +167,9 @@ class EventLogEntry(Base):
     agent_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
     collected_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+        UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    dedup_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
 
     event_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     record_id: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -170,16 +180,17 @@ class EventLogEntry(Base):
     raw_xml: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # Full XML for important events
 
     # Extracted fields (for common event IDs)
-    extracted: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    extracted: Mapped[Optional[dict]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
 
     # Original timestamp from event log
-    event_timestamp: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    event_timestamp: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True, index=True)
 
     agent = relationship("Agent", back_populates="event_log_entries")
 
     __table_args__ = (
         Index("ix_event_log_agent_collected", "agent_id", "collected_at"),
         Index("ix_event_log_source_level", "source", "level"),
+        Index("uq_event_log_entries_agent_dedup", "agent_id", "dedup_key", unique=True),
     )
 
     def __repr__(self) -> str:

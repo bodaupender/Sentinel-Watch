@@ -14,6 +14,12 @@ from sqlalchemy import func, desc, asc, or_
 
 from ...database import get_db
 from ...models import Agent, Organization, ProcessTelemetry, ServiceTelemetry, StartupInventory, EventLogEntry, User
+from ...models.agent_status import (
+    AgentStatus,
+    ONLINE_THRESHOLD_SECONDS,
+    STALE_THRESHOLD_SECONDS,
+    normalize_agent_status,
+)
 from ...config import get_config
 from ...logging import get_logger
 from ..deps import get_current_user, get_current_analyst, get_current_organization, get_current_organization_admin
@@ -102,20 +108,26 @@ class AgentConfigResponse(BaseModel):
 
 
 def _reported_status(agent: Agent) -> str:
+    """Presence derived from heartbeat freshness, never from the raw spelling.
+
+    A row written by an older build may still contain ``ONLINE``; the stored
+    value is normalised first so presence reporting cannot be disabled by the
+    historical enum-name/value mismatch.
+    """
+    stored_status = normalize_agent_status(getattr(agent, "status", None))
     heartbeat = agent.last_heartbeat or agent.last_seen
     if not heartbeat:
-        stored_status = getattr(agent.status, "value", agent.status)
-        if stored_status == "unregistered":
-            return "unregistered"
-        return "offline"
+        if stored_status == AgentStatus.UNREGISTERED.value:
+            return AgentStatus.UNREGISTERED.value
+        return AgentStatus.OFFLINE.value
     if heartbeat.tzinfo is None:
         heartbeat = heartbeat.replace(tzinfo=timezone.utc)
     age_seconds = (datetime.now(timezone.utc) - heartbeat).total_seconds()
-    if age_seconds <= 180:
-        return "online"
-    if age_seconds <= 900:
-        return "stale"
-    return "offline"
+    if age_seconds <= ONLINE_THRESHOLD_SECONDS:
+        return AgentStatus.ONLINE.value
+    if age_seconds <= STALE_THRESHOLD_SECONDS:
+        return AgentStatus.STALE.value
+    return AgentStatus.OFFLINE.value
 
 
 def _effective_agent_config(agent: Agent) -> tuple[dict, int]:
@@ -201,17 +213,22 @@ async def list_agents(
 
     selected_status = (status_filter or status or "").lower()
     now = datetime.now(timezone.utc)
-    online_cutoff = now - timedelta(seconds=180)
-    stale_cutoff = now - timedelta(seconds=900)
-    if selected_status == "online":
-        filters.append(func.lower(Agent.status) == "online")
+    online_cutoff = now - timedelta(seconds=ONLINE_THRESHOLD_SECONDS)
+    stale_cutoff = now - timedelta(seconds=STALE_THRESHOLD_SECONDS)
+    # TRIM+LOWER keeps the filter correct against pre-migration rows that may
+    # still hold `` ONLINE `` or ``ONLINE`` while the migration is rolling out.
+    normalised_status = func.lower(func.trim(Agent.status))
+    if selected_status == AgentStatus.ONLINE.value:
+        filters.append(normalised_status == AgentStatus.ONLINE.value)
         filters.append(or_(Agent.last_heartbeat >= online_cutoff,
                            Agent.last_heartbeat.is_(None) & (Agent.last_seen >= online_cutoff)))
-    elif selected_status == "stale":
-        filters.extend([func.lower(Agent.status) == "online", Agent.last_heartbeat < online_cutoff,
+    elif selected_status == AgentStatus.STALE.value:
+        filters.extend([normalised_status == AgentStatus.ONLINE.value,
+                        Agent.last_heartbeat < online_cutoff,
                         Agent.last_heartbeat >= stale_cutoff])
-    elif selected_status == "offline":
-        filters.append(or_(func.lower(Agent.status) != "online", Agent.last_heartbeat.is_(None),
+    elif selected_status == AgentStatus.OFFLINE.value:
+        filters.append(or_(normalised_status != AgentStatus.ONLINE.value,
+                           Agent.last_heartbeat.is_(None),
                            Agent.last_heartbeat < stale_cutoff))
 
     if search:
@@ -220,7 +237,9 @@ async def list_agents(
     total = await db.scalar(select(func.count(Agent.id)).where(*filters)) or 0
     offset = skip if skip is not None else (page - 1) * limit
     sort_column = getattr(Agent, sort)
-    sort_order = desc(sort_column) if order == "desc" else asc(sort_column)
+    # Null ordering differs between SQLite and PostgreSQL (they order NULLs on
+    # opposite ends). Pin it so pagination is stable across both engines.
+    sort_order = (desc(sort_column) if order == "desc" else asc(sort_column)).nulls_last()
     result = await db.execute(
         select(Agent).where(*filters).order_by(sort_order).offset(offset).limit(limit)
     )

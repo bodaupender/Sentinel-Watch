@@ -15,16 +15,18 @@ import json
 import os
 import re
 import secrets
-import uuid as uuid_mod
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status, Header
 from pydantic import BaseModel, Field
-from sqlalchemy import func, desc, update, case, or_
+from sqlalchemy import DateTime, func, desc, update, case, or_
 
 from ...database import get_db
 from ...models import Agent, AgentCredential, EnrollmentToken, EnrollmentTokenStatus, ProcessTelemetry, ServiceTelemetry, StartupInventory, EventLogEntry, AgentHealth, User
+from ...models.agent_status import AgentStatus, normalize_agent_status
 from ...config import get_config
 from ...auth import decode_token, create_access_token
+from ...auth.jwt import AGENT_TOKEN_TYPE
 from ...logging import get_logger
 from ...realtime import publish_organization_update
 from ...security.config_signing import sign_config as _sign_config
@@ -35,6 +37,37 @@ router = APIRouter(prefix="/agent/v1", tags=["agent-communication"])
 
 AGENT_ACCESS_TOKEN_TTL = timedelta(minutes=15)
 AGENT_REFRESH_TOKEN_TTL = timedelta(days=90)
+
+TELEMETRY_MODELS = {
+    "process": ProcessTelemetry,
+    "service": ServiceTelemetry,
+    "startup": StartupInventory,
+    "eventlog": EventLogEntry,
+}
+
+
+def _coerce_datetime_fields(record: Dict[str, Any], model) -> Dict[str, Any]:
+    """Parse ISO-8601 strings for every ``DateTime`` column of *model*.
+
+    The agent sends datetimes as ISO-8601 strings over JSON. Only three field
+    names were converted, so any other timestamp a collector emits (notably
+    ``observed_at`` on process records) reached the ORM as a string and every
+    process/startup batch failed with "SQLite DateTime type only accepts Python
+    datetime and date objects as input". Driving the conversion from the model
+    metadata covers every timestamp column, including ones added later.
+    """
+    if model is None:
+        return record
+    for column in model.__table__.columns:
+        value = record.get(column.name)
+        if isinstance(value, str) and isinstance(column.type, DateTime):
+            try:
+                record[column.name] = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                # Leave the record to be rejected with a validation error rather
+                # than storing a value that cannot be interpreted.
+                record.pop(column.name, None)
+    return record
 
 
 def _sign_config_for_agent(config_data: dict, version: int) -> str:
@@ -54,12 +87,20 @@ def _effective_agent_config(agent: Agent) -> tuple[dict, int]:
 logger = get_logger(__name__)
 
 
-def _record_to_telemetry_dict(record, telemetry_type: str) -> Optional[Dict[str, Any]]:
+def _record_to_telemetry_dict(
+    record, telemetry_type: str, extras: Optional[Dict[str, Any]] = None
+) -> Optional[Dict[str, Any]]:
     """Convert a DB-orm record to a flat telemetry dict for rule evaluation.
 
     Normalises collector field names into canonical rule-facing names and
     redacts command-line content so credentials are never stored in alerts.
+
+    ``extras`` carries collector-only fields that have no column in the storage
+    model (process signature, service config audit, scheduled-task text) but are
+    required by the detection rules that reason about them. Dropping them made
+    those rules permanently unevaluable.
     """
+    extras = extras or {}
     if record is None:
         return None
 
@@ -86,6 +127,10 @@ def _record_to_telemetry_dict(record, telemetry_type: str) -> Optional[Dict[str,
             "is_signed": base.get("is_signed") or False,
             "sequence": base.get("sequence"),
         }
+        signature = extras.get("signature")
+        if isinstance(signature, dict):
+            canon["signature"] = signature
+            canon["is_signed"] = bool(signature.get("is_signed", False))
         cmdline = base.get("cmdline")
         # Redact common credential tokens from command lines before storing
         if cmdline:
@@ -113,6 +158,9 @@ def _record_to_telemetry_dict(record, telemetry_type: str) -> Optional[Dict[str,
             canon["file_hash_sha256"] = base["exe_sha256"]
         bp = base.get("binary_path") or ""
         canon.setdefault("service_binary_directory", os.path.dirname(str(bp)))
+        config_audit = extras.get("config_audit")
+        if isinstance(config_audit, dict):
+            canon["config_audit"] = config_audit
 
     elif telemetry_type == "startup":
         canon = {
@@ -121,10 +169,14 @@ def _record_to_telemetry_dict(record, telemetry_type: str) -> Optional[Dict[str,
             "startup_name": base.get("name"),
             "startup_command": base.get("command"),
             "startup_entry": base.get("name"),
-            "startup_executable_path": base.get("exe"),
+            "startup_executable_path": extras.get("executable_path") or base.get("exe"),
             "startup_user_context": base.get("user_context"),
             "sequence": base.get("sequence"),
         }
+        for optional in ("task_actions", "task_triggers", "task_conditions", "task_settings"):
+            value = extras.get(optional)
+            if value:
+                canon[optional] = value
         if base.get("exe_sha256"):
             canon["file_hash_sha256"] = base["exe_sha256"]
 
@@ -144,9 +196,17 @@ def _record_to_telemetry_dict(record, telemetry_type: str) -> Optional[Dict[str,
     else:
         canon = {"source": telemetry_type, **base}
 
-    canon["collected_at"] = base.get("collected_at")
-    canon["observed_at"] = base.get("observed_at")
+    # This dict is stored verbatim as alert evidence in a JSON column, so every
+    # value must be JSON-serialisable. Datetimes are emitted as ISO-8601 strings
+    # rather than handed to the JSON encoder, which raised TypeError and turned
+    # every alert-producing batch into HTTP 500.
+    for timestamp_field in ("collected_at", "observed_at"):
+        value = base.get(timestamp_field)
+        canon[timestamp_field] = value.isoformat() if isinstance(value, datetime) else value
     canon["agent_id"] = base.get("agent_id")
+    # Evidence rows display "Type"; carrying the telemetry contract type on
+    # every raw record keeps that label truthful for all collectors.
+    canon["telemetry_type"] = telemetry_type
     return canon
 
 
@@ -218,10 +278,21 @@ class TelemetryBatchRequest(BaseModel):
 
 
 class TelemetryBatchResponse(BaseModel):
+    """Ingestion result.
+
+    ``accepted`` counts records newly persisted, ``duplicates`` counts records
+    already stored for this agent (a safe retry), and ``rejected`` counts
+    records that violated the telemetry contract. The added fields default to
+    zero so older agents that only read ``accepted``/``rejected`` keep working.
+    """
+
     accepted: int
     rejected: int
     alerts_created: int
     next_sequence: int
+    received: int = 0
+    duplicates: int = 0
+    rejected_details: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class ConfigPollRequest(BaseModel):
@@ -246,10 +317,14 @@ class AgentHealthResponse(BaseModel):
     network_bytes_sent: int
     network_bytes_recv: int
     queue_depth: int
+    batches_created: int = 0
+    batches_attempted: int = 0
     batches_sent: int
     batches_failed: int
+    batches_retried: int = 0
     events_sent: int
     events_rejected: int
+    records_acknowledged: int = 0
 
 
 class ReEnrollmentRequest(BaseModel):
@@ -277,9 +352,10 @@ class ReEnrollmentResponse(BaseModel):
 async def get_agent_from_token(db: AsyncSession, token: str) -> Optional[Agent]:
     """Extract agent from authorization token."""
     try:
-        payload = decode_token(token)
+        # A user access or refresh token must never authenticate an agent.
+        payload = decode_token(token, expected_type=AGENT_TOKEN_TYPE)
         agent_id = payload.get("sub")
-        if not agent_id or payload.get("type") != "agent":
+        if not agent_id:
             return None
         result = await db.execute(select(Agent).where(Agent.id == agent_id, Agent.deleted_at.is_(None)))
         agent = result.scalar_one_or_none()
@@ -302,10 +378,10 @@ def _make_agent_access_token(agent: Agent) -> str:
         {
             "sub": agent.id,
             "role": "agent",
-            "type": "agent",
             "credential_version": agent.credential_version,
         },
         expires_delta=AGENT_ACCESS_TOKEN_TTL,
+        token_type=AGENT_TOKEN_TYPE,
     )
 
 
@@ -387,6 +463,12 @@ async def refresh_agent_token(
             expires_at=now + AGENT_REFRESH_TOKEN_TTL,
             rotated_at=now,
         )
+        # The row was already loaded and validated above. Letting SQLAlchemy
+        # re-evaluate `expires_at > now` in Python fails on SQLite, whose
+        # DATETIME columns come back naive and cannot be compared with the
+        # timezone-aware `now`. The WHERE clause still runs in SQL, so the
+        # rotation remains conditional and single-use.
+        .execution_options(synchronize_session=False)
     )
     if update_result.rowcount != 1:
         await db.rollback()
@@ -503,7 +585,7 @@ async def register_agent(
         existing.last_seen = datetime.now(timezone.utc)
         existing.last_heartbeat = datetime.now(timezone.utc)
         existing.enrolled_at = datetime.now(timezone.utc)
-        existing.status = "online"
+        existing.status = AgentStatus.ONLINE.value
         refresh_token = await _rotate_agent_refresh_token(db, existing)
         if enrollment:
             await _consume_enrollment_token(db, enrollment, existing.id)
@@ -546,7 +628,7 @@ async def register_agent(
         enrollment_token=None,
         enrolled_at=datetime.now(timezone.utc),
         tags=request.tags,
-        status="online",
+        status=AgentStatus.ONLINE.value,
         last_seen=datetime.now(timezone.utc),
         last_heartbeat=datetime.now(timezone.utc),
     )
@@ -602,10 +684,14 @@ async def agent_heartbeat(
             detail="Invalid or expired agent token"
         )
 
-    # Update agent status
+    # Update agent status. The heartbeat is the authoritative liveness signal,
+    # so it always writes the canonical lowercase value.
     agent.last_seen = datetime.now(timezone.utc)
     agent.last_heartbeat = datetime.now(timezone.utc)
-    agent.status = "online"
+    agent.status = AgentStatus.ONLINE.value
+    # ``health`` already carries both metric blocks (``health_metrics.session``
+    # and ``health_metrics.lifetime``). Store the payload verbatim: the server
+    # must never derive lifetime totals from session counters.
     agent.health_data = request.health
     agent.health_alerts = []
 
@@ -664,7 +750,9 @@ async def submit_telemetry(
             import zstandard as zstd
             dctx = zstd.ZstdDecompressor()
             decompressed = dctx.decompress(batch)
-            import json
+            # NB: no local ``import json`` here. A function-local import makes
+            # ``json`` local for the *whole* function, which broke evidence
+            # serialisation further down with "cannot access free variable".
             batch = json.loads(decompressed)
         except ImportError:
             raise HTTPException(
@@ -672,20 +760,73 @@ async def submit_telemetry(
                 detail="zstd not available for decompression"
             )
 
+    from ...telemetry_validation import (
+        MAX_BATCH_RECORDS,
+        compute_dedup_key,
+        validate_record,
+    )
+
+    if len(batch) > MAX_BATCH_RECORDS:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Batch exceeds the maximum of {MAX_BATCH_RECORDS} records",
+        )
+
     # Insert telemetry records
+    received = len(batch)
     accepted = 0
     rejected = 0
+    duplicates = 0
     alerts_created = 0
+    rejected_details: List[Dict[str, Any]] = []
+    accepted_sequences: List[int] = []
+    # Collector-only fields consumed by detection rules but not stored in the
+    # telemetry tables, keyed by the sequence number of the accepted record.
+    detection_extras: Dict[int, Dict[str, Any]] = {}
+    # (ORM object, extras, dedup_key)
+    pending: List[tuple[Any, Dict[str, Any], str]] = []
 
-    for record in batch:
+    for index, raw_record in enumerate(batch):
+        if not isinstance(raw_record, dict):
+            rejected += 1
+            rejected_details.append({"index": index, "error": "invalid_record"})
+            continue
+
+        record = dict(raw_record)
+        extras: Dict[str, Any] = {}
+        for collector_field in (
+            "signature",
+            "config_audit",
+            "executable_path",
+            "task_actions",
+            "task_triggers",
+            "task_conditions",
+            "task_settings",
+        ):
+            if record.get(collector_field) is not None:
+                extras[collector_field] = record[collector_field]
+
+        record["agent_id"] = request.agent_id
+        record.setdefault("collected_at", datetime.now(timezone.utc))
+        record.setdefault("sequence", request.sequence + index)
+
+        # Reject malformed telemetry before it can reach the ORM, the database
+        # or the detection engine. A record such as pid="abc" is not stored.
+        record, validation_error = validate_record(request.telemetry_type, record)
+        if validation_error is not None:
+            rejected += 1
+            rejected_details.append(
+                {
+                    "index": index,
+                    "error": validation_error.code,
+                    "detail": validation_error.message,
+                }
+            )
+            continue
+
         try:
-            record["agent_id"] = request.agent_id
-            record.setdefault("collected_at", datetime.now(timezone.utc))
-            record.setdefault("sequence", request.sequence + accepted)
-            for datetime_field in ("collected_at", "create_time", "event_timestamp"):
-                value = record.get(datetime_field)
-                if isinstance(value, str):
-                    record[datetime_field] = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            dedup_key = compute_dedup_key(request.telemetry_type, request.agent_id, record)
+            record["dedup_key"] = dedup_key
 
             if request.telemetry_type == "process":
                 hashes = record.pop("hashes", None)
@@ -701,7 +842,7 @@ async def submit_telemetry(
                     record["parent_name"] = record.pop("parent_process_name")
                 if "parent_exe" not in record and "parent_process_exe" in record:
                     record["parent_exe"] = record.pop("parent_process_exe")
-                record = ProcessTelemetry(**record)
+                orm_record = ProcessTelemetry(**record)
             elif request.telemetry_type == "service":
                 account = record.pop("service_account", None)
                 if account is not None:
@@ -714,7 +855,7 @@ async def submit_telemetry(
                     "signature", "config_audit", "collection_error", "is_complete",
                 ):
                     record.pop(collector_only_field, None)
-                record = ServiceTelemetry(**record)
+                orm_record = ServiceTelemetry(**record)
             elif request.telemetry_type == "startup":
                 hashes = record.pop("hashes", None)
                 if isinstance(hashes, dict):
@@ -729,7 +870,7 @@ async def submit_telemetry(
                     "collection_error", "is_complete",
                 ):
                     record.pop(collector_only_field, None)
-                record = StartupInventory(**record)
+                orm_record = StartupInventory(**record)
             elif request.telemetry_type == "eventlog":
                 record["source"] = record.pop("channel", record.get("source", "unknown"))
                 extra_fields = (
@@ -750,15 +891,57 @@ async def submit_telemetry(
                     if value is not None:
                         extracted[field] = value
                 record["extracted"] = extracted
-                record = EventLogEntry(**record)
-
-            db.add(record)
-            accepted += 1
-        except Exception as e:
-            # Validation errors can include the rejected input value, such as a
-            # command line containing a credential. Keep raw telemetry out of logs.
-            logger.warning("telemetry_record_rejected", error_type=type(e).__name__)
+                orm_record = EventLogEntry(**record)
+            else:  # pragma: no cover - guarded by the type check above
+                raise ValueError("unsupported telemetry type")
+        except Exception as exc:
+            # Keep rejected input values (which may contain credentials) out of logs.
+            logger.warning("telemetry_record_rejected", error_type=type(exc).__name__)
             rejected += 1
+            rejected_details.append({"index": index, "error": "invalid_record"})
+            continue
+
+        pending.append((orm_record, extras, dedup_key))
+
+    # One indexed lookup removes records this agent already submitted. The
+    # database unique constraint remains the authority for concurrent retries.
+    existing_keys: set[str] = set()
+    if pending:
+        model = TELEMETRY_MODELS[request.telemetry_type]
+        keys = [key for _, _, key in pending]
+        existing_keys = set(
+            (
+                await db.execute(
+                    select(model.dedup_key).where(
+                        model.agent_id == request.agent_id,
+                        model.dedup_key.in_(keys),
+                    )
+                )
+            ).scalars().all()
+        )
+
+    from sqlalchemy.exc import IntegrityError
+
+    for orm_record, extras, dedup_key in pending:
+        if dedup_key in existing_keys:
+            duplicates += 1
+            continue
+        try:
+            # Savepoint per record: a concurrent insert that wins the unique
+            # constraint rolls back only this record, not the accepted batch.
+            async with db.begin_nested():
+                db.add(orm_record)
+                await db.flush()
+            accepted += 1
+            accepted_sequences.append(orm_record.sequence)
+            if extras:
+                detection_extras[orm_record.sequence] = extras
+        except IntegrityError:
+            duplicates += 1
+            try:
+                db.expunge(orm_record)
+            except Exception:
+                pass
 
     # Run detection engine on accepted records
     if accepted > 0:
@@ -766,23 +949,35 @@ async def submit_telemetry(
         await db.flush()
 
         from ...detection_rules import DetectionEngine, ALL_RULES
+        from ...detection_rules.baseline import get_baseline_store
+        from ...detection_rules.db_rules import load_active_db_rules
+        from ...detection_rules.suppression import (
+            evaluate_suppressions,
+            load_active_suppressions,
+        )
         from ...models.alert import Alert, Evidence
+        from ...models.audit import AuditActorType, AuditLog
 
-        engine = DetectionEngine(ALL_RULES)
+        # Built-in rules ship with the product; database rules belong to the
+        # organisation that owns the reporting agent. Without the second set a
+        # rule created through the API was stored, listed and editable but never
+        # evaluated, so its alerts could never be generated.
+        db_rules = await load_active_db_rules(db, agent.organization_id)
+        engine = DetectionEngine(ALL_RULES + db_rules, baseline=get_baseline_store())
 
-        # Re-fetch the accepted records to run detection.
-        # Query by sequence range so the window is exact and not order-dependent.
-        seq_start = request.sequence
-        seq_end = request.sequence + accepted - 1
+        # Suppression is tenant scoped and loaded once for the whole batch.
+        suppressions = await load_active_suppressions(db, agent.organization_id)
 
+        # Re-fetch exactly the records accepted by this request. Querying the
+        # sequences (rather than a numeric range) stays correct when duplicate
+        # or rejected records leave gaps in the agent's sequence stream.
         if request.telemetry_type == "process":
             from ...models.telemetry import ProcessTelemetry
             stmt = (
                 select(ProcessTelemetry)
                 .where(
                     ProcessTelemetry.agent_id == request.agent_id,
-                    ProcessTelemetry.sequence >= seq_start,
-                    ProcessTelemetry.sequence <= seq_end,
+                    ProcessTelemetry.sequence.in_(accepted_sequences),
                 )
                 .order_by(ProcessTelemetry.sequence.asc())
             )
@@ -793,8 +988,7 @@ async def submit_telemetry(
                 select(ServiceTelemetry)
                 .where(
                     ServiceTelemetry.agent_id == request.agent_id,
-                    ServiceTelemetry.sequence >= seq_start,
-                    ServiceTelemetry.sequence <= seq_end,
+                    ServiceTelemetry.sequence.in_(accepted_sequences),
                 )
                 .order_by(ServiceTelemetry.sequence.asc())
             )
@@ -805,8 +999,7 @@ async def submit_telemetry(
                 select(StartupInventory)
                 .where(
                     StartupInventory.agent_id == request.agent_id,
-                    StartupInventory.sequence >= seq_start,
-                    StartupInventory.sequence <= seq_end,
+                    StartupInventory.sequence.in_(accepted_sequences),
                 )
                 .order_by(StartupInventory.sequence.asc())
             )
@@ -817,8 +1010,7 @@ async def submit_telemetry(
                 select(EventLogEntry)
                 .where(
                     EventLogEntry.agent_id == request.agent_id,
-                    EventLogEntry.sequence >= seq_start,
-                    EventLogEntry.sequence <= seq_end,
+                    EventLogEntry.sequence.in_(accepted_sequences),
                 )
                 .order_by(EventLogEntry.sequence.asc())
             )
@@ -826,13 +1018,25 @@ async def submit_telemetry(
         else:
             telemetry_records = []
 
-        # Run detection on each record
+        # Run detection over the whole snapshot. The baseline must observe every
+        # record of the batch before any record is judged "new", otherwise the
+        # second process of a snapshot looks familiar only because it followed
+        # the first.
         alerts_created = 0
+        telemetry_dicts = []
         for record in telemetry_records:
-            telemetry_dict = _record_to_telemetry_dict(record, request.telemetry_type)
+            telemetry_dict = _record_to_telemetry_dict(
+                record,
+                request.telemetry_type,
+                detection_extras.get(getattr(record, "sequence", None), {}),
+            )
             if not telemetry_dict:
                 continue
+            telemetry_dicts.append(telemetry_dict)
 
+        telemetry_dicts = engine.annotate_baseline(telemetry_dicts, request.agent_id)
+
+        for telemetry_dict in telemetry_dicts:
             results = engine.evaluate(telemetry_dict)
 
             for result in results:
@@ -877,6 +1081,18 @@ async def submit_telemetry(
                     )
                     continue
 
+                # A suppression applies to this specific finding, so it is decided
+                # from the matched rule, the reporting agent, the severity and the
+                # telemetry the rule matched — never from the agent's claim alone.
+                suppression = evaluate_suppressions(
+                    suppressions,
+                    rule_id=result.rule_id,
+                    rule_name=result.rule_name,
+                    severity=result.severity,
+                    agent_id=request.agent_id,
+                    telemetry=telemetry_dict,
+                )
+
                 # Deterministic alert ID from stable inputs; not dependent on wall-clock.
                 alert_id = hashlib.sha256(
                     f"{dedup_key_raw}|{now_utc.isoformat(timespec='seconds')}|v1".encode()
@@ -891,7 +1107,19 @@ async def submit_telemetry(
                     rule_id=result.rule_id,
                     rule_name=result.rule_name,
                     severity=result.severity,
-                    status="new",
+                    status="suppressed" if suppression else "new",
+                    resolution="suppressed" if suppression else None,
+                    resolution_notes=(
+                        f"Suppressed at creation: {suppression.reason}"
+                        if suppression
+                        else None
+                    ),
+                    triage_notes=(
+                        f"Suppressed at creation by \"{suppression.name}"
+                        f" ({suppression.suppression_id})"
+                        if suppression
+                        else None
+                    ),
                     mitre_techniques=result.mitre_technique and [result.mitre_technique] or [],
                     mitre_tactics=rule.mitre_tactics or [],
                     correlation_key=correlation_id,
@@ -916,7 +1144,33 @@ async def submit_telemetry(
                 alert.evidence_id = evidence.id
                 await db.flush()
 
-                alerts_created += 1
+                if suppression is not None:
+                    # Suppression removes the alert from the "new alert" count; it
+                    # never discards the finding, its evidence or its audit trail.
+                    db.add(AuditLog.create(
+                        action="alert.suppressed",
+                        organization_id=agent.organization_id,
+                        actor_type=AuditActorType.SYSTEM,
+                        actor_id="detection-engine",
+                        actor_name="detection-engine",
+                        resource_type="alert",
+                        resource_id=alert.id,
+                        details={
+                            **suppression.to_details(),
+                            "rule_id": result.rule_id,
+                            "rule_name": result.rule_name,
+                            "severity": result.severity,
+                            "agent_id": request.agent_id,
+                        },
+                    ))
+                    logger.info(
+                        "alert_suppressed",
+                        alert_id=alert.id,
+                        rule_id=result.rule_id,
+                        suppression_rule_id=suppression.suppression_id,
+                    )
+                else:
+                    alerts_created += 1
 
     try:
         await db.commit()
@@ -931,7 +1185,10 @@ async def submit_telemetry(
         accepted=accepted,
         rejected=rejected,
         alerts_created=alerts_created,
-        next_sequence=request.sequence + accepted,
+        next_sequence=(max([request.sequence, *accepted_sequences]) + 1),
+        received=received,
+        duplicates=duplicates,
+        rejected_details=rejected_details,
     )
 
 
@@ -1007,10 +1264,14 @@ async def get_agent_health(
         network_bytes_sent=health.get("network_bytes_sent", 0),
         network_bytes_recv=health.get("network_bytes_recv", 0),
         queue_depth=health.get("queue_depth", 0),
+        batches_created=health.get("batches_created", 0),
+        batches_attempted=health.get("batches_attempted", 0),
         batches_sent=health.get("batches_sent", 0),
         batches_failed=health.get("batches_failed", 0),
+        batches_retried=health.get("batches_retried", 0),
         events_sent=health.get("events_sent", 0),
         events_rejected=health.get("events_rejected", 0),
+        records_acknowledged=health.get("records_acknowledged", 0),
     )
 
 
@@ -1057,7 +1318,7 @@ async def re_enroll_agent(
     existing.agent_version = request.agent_version
     existing.last_seen = datetime.now(timezone.utc)
     existing.last_heartbeat = datetime.now(timezone.utc)
-    existing.status = "online"
+    existing.status = AgentStatus.ONLINE.value
     existing.enrolled_at = datetime.now(timezone.utc)
     existing.credential_version += 1
     refresh_token = await _rotate_agent_refresh_token(db, existing)

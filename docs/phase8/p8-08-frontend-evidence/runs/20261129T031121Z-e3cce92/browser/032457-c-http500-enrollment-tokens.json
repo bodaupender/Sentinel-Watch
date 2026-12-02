@@ -1,0 +1,20 @@
+{
+  "scenario": "C-http500-enrollment-tokens",
+  "records": [
+    {
+      "routeId": "enrollment-tokens",
+      "route": "/enrollment-tokens",
+      "scenario": "C-http500",
+      "urlPath": "/enrollment-tokens",
+      "heading": "",
+      "roleAlerts": [],
+      "retryLabel": null,
+      "tableRows": 0,
+      "text": "",
+      "requests": [],
+      "consoleErrors": [],
+      "rootChildren": 0,
+      "at": "2026-11-29T03:24:57.466Z"
+    }
+  ]
+}

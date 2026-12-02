@@ -53,7 +53,7 @@ def _complete_without_io(coroutine):
 
 
 def test_401_rotates_credentials_persists_them_and_retries():
-    client = HTTPClient(HTTPClientConfig(base_url="https://sentinel.example", api_prefix="/api/v1"))
+    client = HTTPClient(HTTPClientConfig(base_url="https://sentinel.example", api_prefix="/agent/v1"))
     session = FakeSession()
     async def get_session():
         return session
@@ -62,7 +62,7 @@ def test_401_rotates_credentials_persists_them_and_retries():
     client.set_agent_credentials("old-access", "old-refresh", lambda access, refresh: persisted.append((access, refresh)))
 
     response, error = _complete_without_io(client._request_with_retry(
-        "GET", "https://sentinel.example/api/v1/agent/v1/health"
+        "GET", "https://sentinel.example/agent/v1/health"
     ))
 
     assert error is None
@@ -74,7 +74,7 @@ def test_401_rotates_credentials_persists_them_and_retries():
 
 
 def test_refresh_failure_returns_authentication_error():
-    client = HTTPClient(HTTPClientConfig(base_url="https://sentinel.example", api_prefix="/api/v1"))
+    client = HTTPClient(HTTPClientConfig(base_url="https://sentinel.example", api_prefix="/agent/v1"))
 
     class ExpiredSession:
         def request(self, *_args, **_kwargs):
@@ -88,7 +88,7 @@ def test_refresh_failure_returns_authentication_error():
     client._get_session = get_session
     client.set_agent_credentials("old-access", "expired-refresh")
     response, error = _complete_without_io(
-        client._request_with_retry("GET", "https://sentinel.example/api/v1/agent/v1/health")
+        client._request_with_retry("GET", "https://sentinel.example/agent/v1/health")
     )
 
     assert response is None

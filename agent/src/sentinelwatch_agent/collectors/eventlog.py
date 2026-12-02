@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -42,7 +43,11 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
     ):
         super().__init__("eventlog", config, retry_policy)
         self._bookmarks: Dict[str, int] = {}  # channel -> last record_id
-        self._seen_records: Set[Tuple[str, int]] = set()  # (channel, record_id)
+        # Bounded LRU of recently emitted (channel, record_id) pairs. An
+        # unbounded set grew by one entry per event for the lifetime of the
+        # process, which is a slow but real memory leak on busy endpoints.
+        self._max_seen_records = 50_000
+        self._seen_records: "OrderedDict[Tuple[str, int], None]" = OrderedDict()
         self._bookmark_file: Optional[Path] = None
         self._load_bookmarks()
 
@@ -65,8 +70,19 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
                 except Exception as e:
                     self.logger.warning("bookmark_load_failed", error=str(e))
 
+    def _remember_event(self, record_key: Tuple[str, int]) -> bool:
+        """Return True when the event is new, keeping the de-duplication set bounded."""
+
+        if record_key in self._seen_records:
+            self._seen_records.move_to_end(record_key)
+            return False
+        self._seen_records[record_key] = None
+        while len(self._seen_records) > self._max_seen_records:
+            self._seen_records.popitem(last=False)
+        return True
+
     def _save_bookmarks(self) -> None:
-        """Save bookmarks to persistent storage."""
+        """Save bookmarks atomically so a crash cannot corrupt the file."""
         if not self._bookmark_file:
             return
 
@@ -76,8 +92,18 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
                 "bookmarks": self._bookmarks,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
-            with open(self._bookmark_file, "w") as f:
+            tmp_path = self._bookmark_file.with_name(
+                f".{self._bookmark_file.name}.{os.getpid()}.tmp"
+            )
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, self._bookmark_file)
         except Exception as e:
             self.logger.warning("bookmark_save_failed", error=str(e))
 
@@ -216,10 +242,9 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
                                     last_record_id,
                                 )
                                 if record:
-                                    # Check for duplicates
+                                    # Check for duplicates (bounded LRU set)
                                     record_key = (channel_name, record.record_id)
-                                    if record_key not in self._seen_records:
-                                        self._seen_records.add(record_key)
+                                    if self._remember_event(record_key):
                                         records.append(record)
                                         events_read += 1
 

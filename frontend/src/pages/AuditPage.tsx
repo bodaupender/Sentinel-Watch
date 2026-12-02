@@ -11,6 +11,7 @@ import { Button } from '@components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
 import { Skeleton } from '@components/ui/skeleton'
 import api from '@lib/api'
+import { ApiErrorState, ApiPendingState } from '@components/ApiState'
 import { formatDate } from '@lib/utils'
 
 interface AuditLog {
@@ -69,7 +70,6 @@ export function AuditPage() {
       const response = await api.get<AuditListResponse>(`/api/v1/audit?${params.toString()}`)
       return response.data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
     refetchInterval: 30_000,
   })
 
@@ -146,18 +146,27 @@ export function AuditPage() {
           </div>
         </div>
         <Card>
-          <CardContent className="text-center py-8">
-            <AlertCircle className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Failed to load audit log</h2>
-            <p className="mt-2 text-muted-foreground">{error.message || 'Unknown error'}</p>
-            <Button className="mt-4" onClick={() => refetch()}>Retry</Button>
+          <CardContent className="py-6">
+            <ApiErrorState error={error} resource="the audit log" onRetry={() => refetch()} />
           </CardContent>
         </Card>
       </div>
     )
   }
 
-  const auditData = auditResponse as AuditListResponse
+  // No data and no error: the query is paused (unfocused window / offline) or its
+  // first attempt has not resolved. Never fall through to the table with undefined data.
+  if (!auditResponse) {
+    return (
+      <Card>
+        <CardContent className="py-6">
+          <ApiPendingState resource="the audit log" onRetry={() => refetch()} />
+        </CardContent>
+      </Card>
+    )
+  }
+
+  const auditData = auditResponse
 
   return (
     <div className="space-y-6">
