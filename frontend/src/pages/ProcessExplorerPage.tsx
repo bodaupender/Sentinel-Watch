@@ -1,33 +1,20 @@
-import { useState, useMemo } from 'react'
-import { Cpu, Search, Filter, ChevronLeft, ChevronRight, FilterX, Download, Eye, ChevronDown, ChevronUp, Globe, Hash, Shield, MoreHorizontal, GitBranch, X, Server, Network, FileText, Database } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import { ChevronDown, ChevronUp, Copy, Download, FilterX, GitBranch, Search, X } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from '@components/ui/card'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@components/ui/table'
+import { toast } from 'sonner'
+import api from '@lib/api'
+import { downloadApiFile } from '@lib/download'
+import { asArray, formatDate, formatRelative, getApiError } from '@lib/api-contracts'
+import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@components/ui/table'
 import { Input } from '@components/ui/input'
 import { Badge } from '@components/ui/badge'
 import { Button } from '@components/ui/button'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, DropdownMenuSeparator } from '@components/ui/dropdown-menu'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@components/ui/tabs'
-import { ScrollArea } from '@components/ui/scroll-area'
-import { Label } from '@components/ui/label'
-import { Skeleton } from '@components/ui/skeleton'
-import { Separator } from '@components/ui/separator'
-import { cn } from '@lib/utils'
-import api from '@lib/api'
-import { formatDate, formatRelativeTime } from '@lib/utils'
+import { PageHeader } from '@components/PageHeader'
+import { EmptyState, ErrorState, LoadingState, StaleBanner } from '@components/ui/states'
 
 interface ProcessTelemetry {
   id: string
@@ -50,17 +37,10 @@ interface ProcessTelemetry {
   num_threads: number | null
   num_handles: number | null
   memory_rss_mb: number | null
-  connections: Array<{
-    local_address: string
-    remote_address: string
-    status: string
-    family: string
-    type: string
-    protocol?: string
-  }> | null
+  connections: Array<Record<string, string>> | null
   exe_sha256: string | null
   integrity_level: string | null
-  status?: string
+  status?: string | null
 }
 
 interface ProcessListResponse {
@@ -75,627 +55,458 @@ interface ProcessListResponse {
   stale_agents?: number
 }
 
-interface ProcessDetailResponse {
-  process: ProcessTelemetry
-  process_tree: Array<{
-    pid: number
-    ppid: number
-    name: string
-    cmdline: string
-    username: string
-    exe: string
-    children: number[]
-  }>
-  network_connections: Array<{
-    local_address: string
-    remote_address: string
-    status: string
-    protocol: string
-  }>
-  file_hashes: Record<string, string>
-  signature_info: {
-    is_signed: boolean
-    signer_name: string
-    issuer_name: string
-    timestamp: string
-    is_trusted: boolean
-  }
-  parent_process: {
-    pid: number
-    name: string
-    cmdline: string
-    exe: string
-    username: string
-  } | null
-  child_processes: Array<{
-    pid: number
-    name: string
-    cmdline: string
-    exe: string
-    username: string
-  }>
-}
+type SortKey = 'collected_at' | 'pid' | 'name' | 'cpu_percent' | 'memory_percent'
 
 export function ProcessExplorerPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
   const [search, setSearch] = useState('')
+  const [username, setUsername] = useState('')
+  const [agentId, setAgentId] = useState(searchParams.get('agent_id') ?? 'all')
+  const [sort, setSort] = useState<SortKey>('name')
+  const [order, setOrder] = useState<'asc' | 'desc'>('asc')
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(50)
-  const [sort, setSort] = useState<string>('collected_at')
-  const [order, setOrder] = useState<'asc' | 'desc'>('desc')
-  const [selectedProcess, setSelectedProcess] = useState<ProcessTelemetry | null>(null)
-  const [detailView, setDetailView] = useState<string>('details')
-  const [filters, setFilters] = useState({
-    agent_id: '',
-    name: '',
-    username: '',
-    status: '',
-  })
+  const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('process'))
+  const pageSize = 100
 
-  const { data: processesResponse, isLoading, error } = useQuery<ProcessListResponse>({
-    queryKey: ['processes', 'list', page, pageSize, sort, order, filters],
+  const listQuery = useQuery<ProcessListResponse>({
+    queryKey: ['process-explorer', 'list', page, pageSize, sort, order, agentId, username, search.trim()],
     queryFn: async () => {
-      const params = new URLSearchParams({
-        page: page.toString(),
-        limit: pageSize.toString(),
-        sort,
-        order,
-        ...(filters.agent_id && { agent_id: filters.agent_id }),
-        ...(filters.name && { name: filters.name }),
-        ...(filters.username && { username: filters.username }),
-        ...(filters.status && { status: filters.status }),
-      })
-      const response = await api.get<ProcessListResponse>(`/api/v1/telemetry/processes?${params.toString()}`)
-      return response.data
+      const params = new URLSearchParams({ page: String(page), limit: String(pageSize), sort, order })
+      if (agentId !== 'all') params.set('agent_id', agentId)
+      if (username.trim()) params.set('username', username.trim())
+      if (search.trim()) params.set('search', search.trim())
+      return (await api.get(`/api/v1/telemetry/processes?${params.toString()}`)).data
     },
-    placeholderData: { data: [], total: 0, page: 1, page_size: 50, total_pages: 1 },
-    refetchInterval: 60_000,
+    placeholderData: (previous) => previous,
+    refetchInterval: 30_000,
   })
 
-  const { data: processDetail, isLoading: detailLoading } = useQuery<ProcessDetailResponse>({
-    queryKey: ['process', 'detail', selectedProcess?.id],
-    queryFn: async () => {
-      const response = await api.get(`/api/v1/telemetry/processes/${selectedProcess?.id}`)
-      return response.data
-    },
-    enabled: !!selectedProcess,
-    refetchInterval: 60_000,
+  const agentsQuery = useQuery({
+    queryKey: ['agents', 'explorer-filter'],
+    queryFn: async () => asArray<{ id: string; hostname: string; status: string }>((await api.get('/api/v1/agents?limit=200&sort=hostname&order=asc')).data),
+    staleTime: 60_000,
   })
 
-  const filteredProcesses = useMemo(() => {
-    let filtered = processesResponse?.data || []
-    if (filters.name) {
-      filtered = filtered.filter(p => p.name.toLowerCase().includes(filters.name!.toLowerCase()))
-    }
-    if (filters.username) {
-      filtered = filtered.filter(p => p.username?.toLowerCase().includes(filters.username!.toLowerCase()))
-    }
-    return filtered
-  }, [processesResponse?.data, filters])
+  const selectedQuery = useQuery<ProcessTelemetry>({
+    queryKey: ['process', 'detail', selectedId],
+    queryFn: async () => (await api.get(`/api/v1/telemetry/processes/${selectedId}`)).data,
+    enabled: Boolean(selectedId),
+    retry: 1,
+  })
 
-  const handleSort = (column: typeof sort) => {
-    if (sort === column) {
-      setOrder(order === 'asc' ? 'desc' : 'asc')
-    } else {
+  const processes = useMemo(() => listQuery.data?.data ?? [], [listQuery.data])
+  const selected = selectedQuery.data ?? processes.find((process) => process.id === selectedId) ?? null
+
+  useEffect(() => {
+    const next = new URLSearchParams()
+    if (selectedId) next.set('process', selectedId)
+    if (agentId !== 'all') next.set('agent_id', agentId)
+    setSearchParams(next, { replace: true })
+  }, [selectedId, agentId, setSearchParams])
+
+  useEffect(() => setPage(1), [agentId, username, search, sort, order])
+
+  // Parent and child candidates come from the same current snapshot.
+  const parent = useMemo(
+    () => (selected ? processes.find((process) => process.agent_id === selected.agent_id && process.pid === selected.ppid) ?? null : null),
+    [processes, selected],
+  )
+  const children = useMemo(
+    () => (selected ? processes.filter((process) => process.agent_id === selected.agent_id && process.ppid === selected.pid && process.id !== selected.id) : []),
+    [processes, selected],
+  )
+  const sameName = useMemo(
+    () => (selected ? processes.filter((process) => process.name === selected.name && process.id !== selected.id) : []),
+    [processes, selected],
+  )
+
+  const handleSort = (column: SortKey) => {
+    if (sort === column) setOrder((current) => (current === 'asc' ? 'desc' : 'asc'))
+    else {
       setSort(column)
-      setOrder('asc')
+      setOrder(column === 'name' ? 'asc' : 'desc')
     }
   }
 
-  const clearFilters = () => {
-    setFilters({ agent_id: '', name: '', username: '', status: '' })
-  }
-
-  const handleRowClick = (process: ProcessTelemetry) => {
-    setSelectedProcess(process)
-    setDetailView('details')
-  }
-
-  const getStatusBadge = (status: string) => {
-    switch (status) {
-      case 'RUNNING':
-        return <Badge className="badge-success">Running</Badge>
-      case 'STOPPED':
-        return <Badge className="badge-offline">Stopped</Badge>
-      case 'PAUSED':
-        return <Badge className="badge-stale">Paused</Badge>
-      default:
-        return <Badge>{status}</Badge>
+  const handleExport = async () => {
+    try {
+      await downloadApiFile('/api/v1/telemetry/processes/export', 'sentinelwatch-processes.csv')
+      toast.success('Process export downloaded')
+    } catch (error) {
+      toast.error(getApiError(error))
     }
   }
 
-  if (isLoading) {
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div>
-            <h1 className="text-3xl font-bold tracking-tight">Process Explorer</h1>
-            <p className="text-muted-foreground">Search and analyze running processes across endpoints</p>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" onClick={() => setSelectedProcess(null)}>
-              <X className="mr-2 h-4 w-4" />
-              Clear Selection
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => window.open('/api/v1/telemetry/processes/export', '_blank')}>
-              <Download className="mr-2 h-4 w-4" />
-              Export CSV
-            </Button>
-          </div>
-        </div>
-        <Card className="mb-4">
-          <CardContent className="pt-4">
-            <Skeleton className="h-10 w-full" />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent>
-            <div className="table-container">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>PID</TableHead>
-                    <TableHead>Name</TableHead>
-                    <TableHead>CPU %</TableHead>
-                    <TableHead>Memory %</TableHead>
-                    <TableHead>User</TableHead>
-                    <TableHead>Status</TableHead>
-                    <TableHead className="w-48">Command Line</TableHead>
-                    <TableHead className="w-32">Actions</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {[...Array(5)].map((_, i) => (
-                    <TableRow key={i}>
-                      <TableCell><Skeleton className="h-4 w-16" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-24" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-16" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-20" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-24" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-16" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-48" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-12" /></TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-    )
-  }
-
-  if (error) {
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div>
-            <h1 className="text-3xl font-bold tracking-tight">Process Explorer</h1>
-            <p className="text-muted-foreground">Search and analyze running processes across endpoints</p>
-          </div>
-        </div>
-        <Card>
-          <CardContent className="text-center py-8">
-            <Cpu className="mx-auto h-12 w-12 text-destructive" />
-            <h2 className="mt-4 text-xl font-semibold">Failed to load processes</h2>
-            <p className="mt-2 text-muted-foreground">{error.message || 'Unknown error'}</p>
-          </CardContent>
-        </Card>
-      </div>
-    )
-  }
+  const result = listQuery.data
+  const sortIcon = (column: SortKey) =>
+    sort === column ? (
+      order === 'asc' ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />
+    ) : null
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">Process Explorer</h1>
-          <p className="text-muted-foreground">Search and analyze running processes across endpoints</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setSelectedProcess(null)}>
-            <X className="mr-2 h-4 w-4" />
-            Clear Selection
+    <div>
+      <PageHeader
+        title="Process Explorer"
+        description="Inspect process execution context and parent/child relationships within the current telemetry snapshot."
+        meta={
+          <>
+            <span>{result?.snapshot_at ? `Snapshot ${formatRelative(result.snapshot_at)}` : 'No snapshot timestamp'}</span>
+            <span aria-hidden="true">·</span>
+            <span>{result ? `${result.total} current processes` : 'Loading'}</span>
+          </>
+        }
+        actions={
+          <Button variant="outline" size="sm" onClick={() => void handleExport()}>
+            <Download className="mr-2 h-4 w-4" /> Export CSV
           </Button>
-          <Button variant="outline" size="sm" onClick={() => window.open('/api/v1/telemetry/processes/export', '_blank')}>
-            <Download className="mr-2 h-4 w-4" />
-            Export CSV
-          </Button>
-        </div>
-      </div>
+        }
+      />
 
-      {/* Filters */}
       <Card className="mb-4">
-        <CardContent className="pt-4">
-          <div className="flex flex-col sm:flex-row gap-4">
-            <div className="relative flex-1 max-w-md">
-              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                placeholder="Search processes..."
-                value={filters.name}
-                onChange={(e) => setFilters({ ...filters, name: e.target.value })}
-                className="pl-10"
-              />
+        <CardContent className="pt-6">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input aria-label="Search processes" placeholder="Search name, executable or command line…" value={search} onChange={(event) => setSearch(event.target.value)} className="pl-9" />
             </div>
-            <div className="relative w-64">
-              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                placeholder="Filter by user..."
-                value={filters.username}
-                onChange={(e) => setFilters({ ...filters, username: e.target.value })}
-                className="pl-10"
-              />
-            </div>
-            <div className="relative w-48">
-              <Select value={filters.status} onValueChange={(v) => setFilters({ ...filters, status: v })}>
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="All Status" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="">All Status</SelectItem>
-                  <SelectItem value="RUNNING">Running</SelectItem>
-                  <SelectItem value="STOPPED">Stopped</SelectItem>
-                  <SelectItem value="PAUSED">Paused</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <Button variant="outline" size="sm" onClick={clearFilters}>
-              <FilterX className="mr-2 h-4 w-4" />
-              Clear Filters
+            <Input aria-label="Filter by username" placeholder="Filter by user…" value={username} onChange={(event) => setUsername(event.target.value)} className="lg:w-52" />
+            <Select value={agentId} onValueChange={setAgentId}>
+              <SelectTrigger className="lg:w-56" aria-label="Filter by endpoint">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All endpoints</SelectItem>
+                {(agentsQuery.data ?? []).map((agent) => (
+                  <SelectItem key={agent.id} value={agent.id}>
+                    {agent.hostname} ({agent.status})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setSearch('')
+                setUsername('')
+                setAgentId('all')
+              }}
+            >
+              <FilterX className="mr-2 h-4 w-4" /> Clear
             </Button>
           </div>
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <CardTitle>Processes ({processesResponse?.total || 0})</CardTitle>
-            <div className="flex items-center gap-2">
-              <div className="relative w-64">
-                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  placeholder="Search processes..."
-                  value={filters.name}
-                  onChange={(e) => setFilters({ ...filters, name: e.target.value })}
-                  className="pl-10"
-                />
-              </div>
-              <Select value={sort} onValueChange={setSort}>
-                <SelectTrigger className="w-40">
-                  <SelectValue placeholder="Sort by" />
+      <div className="grid gap-4 xl:grid-cols-5">
+        <Card className="xl:col-span-2">
+          <CardHeader>
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle className="text-base">Process list</CardTitle>
+              <Select value={sort} onValueChange={(value) => setSort(value as SortKey)}>
+                <SelectTrigger className="w-36" aria-label="Sort processes">
+                  <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="collected_at">Collection Time</SelectItem>
+                  <SelectItem value="name">Name</SelectItem>
                   <SelectItem value="pid">PID</SelectItem>
-                  <SelectItem value="name">Process Name</SelectItem>
-                  <SelectItem value="cpu_percent">CPU %</SelectItem>
-                  <SelectItem value="memory_percent">Memory %</SelectItem>
+                  <SelectItem value="cpu_percent">CPU</SelectItem>
+                  <SelectItem value="memory_percent">Memory</SelectItem>
+                  <SelectItem value="collected_at">Collected</SelectItem>
                 </SelectContent>
               </Select>
-              <Button variant="outline" size="icon" onClick={() => setOrder(order === 'asc' ? 'desc' : 'asc')}>
-                {order === 'asc' ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-              </Button>
             </div>
-          </div>
-        </CardHeader>
-        <CardContent>
-          {(processesResponse?.is_stale || (processesResponse?.stale_agents ?? 0) > 0) && <div className="mb-4 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
-            {processesResponse?.is_stale
-              ? 'No recent process telemetry is available.'
-              : `${processesResponse?.stale_agents} endpoint${processesResponse?.stale_agents === 1 ? '' : 's'} have stale process telemetry.`} Start or reconnect the SentinelWatch agent, then wait for its next collection and upload.
-          </div>}
-          <div className="table-container">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead onClick={() => handleSort('pid')} className="cursor-pointer select-none">PID</TableHead>
-                  <TableHead onClick={() => handleSort('name')} className="cursor-pointer select-none">Name</TableHead>
-                  <TableHead onClick={() => handleSort('cpu_percent')} className="cursor-pointer select-none">CPU %</TableHead>
-                  <TableHead onClick={() => handleSort('memory_percent')} className="cursor-pointer select-none">Memory %</TableHead>
-                  <TableHead>User</TableHead>
-                  <TableHead>Threads</TableHead>
-                  <TableHead>Handles</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead className="w-48">Command Line</TableHead>
-                  <TableHead className="w-32">Actions</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {filteredProcesses.length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={10} className="text-center py-8 text-muted-foreground">
-                      {processesResponse?.is_stale ? 'Process data is stale or unavailable.' : 'No processes match the current filters.'}
-                    </TableCell>
-                  </TableRow>
-                )}
-                {filteredProcesses.map((proc) => (
-                  <TableRow
-                    key={proc.id}
-                    className={cn(
-                      'cursor-pointer transition-colors hover:bg-muted/50',
-                      selectedProcess?.id === proc.id && 'bg-primary/10'
-                    )}
-                    onClick={() => handleRowClick(proc)}
-                  >
-                    <TableCell className="font-mono">{proc.pid}</TableCell>
-                    <TableCell className="font-medium">{proc.name}</TableCell>
-                    <TableCell>{proc.cpu_percent?.toFixed(1) || '0'}%</TableCell>
-                    <TableCell>{proc.memory_percent?.toFixed(1) || '0'}%</TableCell>
-                    <TableCell>{proc.username || 'N/A'}</TableCell>
-                    <TableCell>{proc.num_threads ?? '—'}</TableCell>
-                    <TableCell>{proc.num_handles ?? '—'}</TableCell>
-                    <TableCell>{getStatusBadge(proc.status || 'UNKNOWN')}</TableCell>
-                    <TableCell>
-                      <code className="text-xs text-muted-foreground max-w-[300px] truncate block">{proc.cmdline || 'N/A'}</code>
-                    </TableCell>
-                    <TableCell>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon" className="h-8 w-8">
-                            <MoreHorizontal className="h-4 w-4" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          <DropdownMenuItem onClick={() => { setSelectedProcess(proc); setDetailView('details'); }}>
-                            <Eye className="mr-2 h-4 w-4" />
-                            View Details
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => { setSelectedProcess(proc); setDetailView('tree'); }}>
-                            <GitBranch className="mr-2 h-4 w-4" />
-                            Process Tree
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => { setSelectedProcess(proc); setDetailView('network'); }}>
-                            <Globe className="mr-2 h-4 w-4" />
-                            Network Connections
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => { setSelectedProcess(proc); setDetailView('hashes'); }}>
-                            <Hash className="mr-2 h-4 w-4" />
-                            File Hashes
-                          </DropdownMenuItem>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem onClick={() => { setSelectedProcess(proc); setDetailView('signature'); }}>
-                            <Shield className="mr-2 h-4 w-4" />
-                            Signature Info
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-          <div className="flex items-center justify-between mt-4">
-            <p className="text-sm text-muted-foreground">
-              Showing {(processesResponse?.total || 0) === 0 ? 0 : (page - 1) * pageSize + 1} to {Math.min(page * pageSize, processesResponse?.total || 0)} of {processesResponse?.total || 0} results
-            </p>
-            <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page === 1}>
-                <ChevronLeft className="h-4 w-4" />
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => setPage(p => p + 1)} disabled={page >= (processesResponse?.total_pages || 1)}>
-                <ChevronRight className="h-4 w-4" />
-              </Button>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      {selectedProcess && (
-        <div className="fixed inset-0 z-50 bg-background/95 backdrop-blur-sm" onClick={() => setSelectedProcess(null)}>
-          <div className="max-w-4xl mx-auto my-8 bg-card rounded-lg shadow-xl max-h-[90vh] overflow-hidden flex flex-col">
-            <div className="flex items-center justify-between p-4 border-b">
-              <div>
-                <h2 className="text-xl font-bold">{selectedProcess.name}</h2>
-                <p className="text-sm text-muted-foreground">PID: {selectedProcess.pid} | PPID: {selectedProcess.ppid}</p>
-              </div>
-              <Button variant="ghost" size="icon" onClick={() => setSelectedProcess(null)}>
-                <X className="h-5 w-5" />
-              </Button>
-            </div>
-            <Tabs value={detailView} onValueChange={setDetailView} className="border-b">
-              <TabsList className="grid w-full grid-cols-6">
-                <TabsTrigger value="details">Details</TabsTrigger>
-                <TabsTrigger value="tree">Process Tree</TabsTrigger>
-                <TabsTrigger value="network">Network</TabsTrigger>
-                <TabsTrigger value="hashes">Hashes</TabsTrigger>
-                <TabsTrigger value="signature">Signature</TabsTrigger>
-              </TabsList>
-
-              <TabsContent value="details" className="p-4 overflow-auto flex-1">
-                <div className="grid gap-4 md:grid-cols-2">
-                  <div className="space-y-3">
-                    <div>
-                      <Label>Process Name</Label>
-                      <p className="font-medium">{selectedProcess.name}</p>
-                    </div>
-                    <div>
-                      <Label>PID</Label>
-                      <p className="font-mono">{selectedProcess.pid}</p>
-                    </div>
-                    <div>
-                      <Label>Parent PID</Label>
-                      <p className="font-mono">{selectedProcess.ppid}</p>
-                    </div>
-                    <div>
-                      <Label>Executable Path</Label>
-                      <p className="font-mono text-sm truncate">{selectedProcess.exe || 'N/A'}</p>
-                    </div>
-                    <div>
-                      <Label>Command Line</Label>
-                      <p className="font-mono text-xs text-muted-foreground break-all">{selectedProcess.cmdline || 'N/A'}</p>
-                    </div>
-                    <div>
-                      <Label>User</Label>
-                      <p>{selectedProcess.username || 'N/A'}</p>
-                    </div>
-                    <div>
-                      <Label>Start Time</Label>
-                      <p>{selectedProcess.create_time ? formatDate(selectedProcess.create_time) : 'N/A'}</p>
-                    </div>
-                    <div>
-                      <Label>Observed At</Label>
-                      <p>{selectedProcess.observed_at ? formatDate(selectedProcess.observed_at) : 'N/A'}</p>
-                    </div>
-                    <div>
-                      <Label>Terminated At</Label>
-                      <p>{selectedProcess.terminated_at ? formatDate(selectedProcess.terminated_at) : 'N/A'}</p>
-                    </div>
-                    <div>
-                      <Label>Ingested At</Label>
-                      <p>{selectedProcess.ingested_at ? formatDate(selectedProcess.ingested_at) : 'N/A'}</p>
-                    </div>
-                    <div>
-                      <Label>CPU Usage</Label>
-                      <p>{selectedProcess.cpu_percent?.toFixed(1) || '0'}%</p>
-                    </div>
-                    <div>
-                      <Label>Memory</Label>
-                      <p>{selectedProcess.memory_rss_mb?.toFixed(1) || '0'} MB ({selectedProcess.memory_percent?.toFixed(1) || '0'}%)</p>
-                    </div>
-                    <div>
-                      <Label>Integrity Level</Label>
-                      <p>{selectedProcess.integrity_level || 'Unknown'}</p>
-                    </div>
-                  </div>
-                  <div className="space-y-3">
-                    <div>
-                      <Label>Command Line</Label>
-                      <pre className="text-xs text-muted-foreground bg-muted p-3 rounded overflow-auto max-h-40">{selectedProcess.cmdline || 'N/A'}</pre>
-                    </div>
-                    {selectedProcess.connections && selectedProcess.connections.length > 0 && (
-                      <div>
-                        <Label>Network Connections</Label>
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead>Local</TableHead>
-                              <TableHead>Remote</TableHead>
-                              <TableHead>Status</TableHead>
-                              <TableHead>Protocol</TableHead>
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {selectedProcess.connections.map((conn, i) => (
-                              <TableRow key={i}>
-                                <TableCell className="font-mono text-xs">{conn.local_address}</TableCell>
-                                <TableCell className="font-mono text-xs">{conn.remote_address}</TableCell>
-                                <TableCell><Badge variant="outline">{conn.status}</Badge></TableCell>
-                                <TableCell>{conn.protocol}</TableCell>
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </TabsContent>
-
-              <TabsContent value="tree" className="p-4 overflow-auto flex-1">
-                {detailLoading ? (
-                  <div className="flex items-center justify-center h-64">
-                    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
-                  </div>
+          </CardHeader>
+          <CardContent>
+            {listQuery.isLoading ? (
+              <LoadingState label="Loading processes…" />
+            ) : listQuery.isError ? (
+              <ErrorState message={getApiError(listQuery.error)} onRetry={() => void listQuery.refetch()} />
+            ) : (
+              <>
+                <StaleBanner isStale={result?.is_stale} staleAgents={result?.stale_agents} snapshotAt={result?.snapshot_at} label="process" />
+                {processes.length === 0 ? (
+                  <EmptyState title="No processes found" description="Adjust the filters or wait for fresh telemetry." />
                 ) : (
-                  <ScrollArea className="h-[400px]">
-                    <pre className="text-xs font-mono whitespace-pre-wrap">{JSON.stringify(processDetail?.process_tree || [], null, 2)}</pre>
-                  </ScrollArea>
-                )}
-              </TabsContent>
-
-              <TabsContent value="network" className="p-4 overflow-auto flex-1">
-                {detailLoading ? (
-                  <div className="flex items-center justify-center h-64">
-                    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
-                  </div>
-                ) : processDetail?.network_connections && processDetail.network_connections.length > 0 ? (
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Local</TableHead>
-                        <TableHead>Remote</TableHead>
-                        <TableHead>Status</TableHead>
-                        <TableHead>Protocol</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {processDetail.network_connections.map((conn, i) => (
-                        <TableRow key={i}>
-                          <TableCell className="font-mono text-xs">{conn.local_address}</TableCell>
-                          <TableCell className="font-mono text-xs">{conn.remote_address}</TableCell>
-                          <TableCell><Badge variant="outline">{conn.status}</Badge></TableCell>
-                          <TableCell>{conn.protocol}</TableCell>
+                  <div className="max-h-[640px] overflow-y-auto scrollbar-thin">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>
+                            <button type="button" className="inline-flex items-center gap-1" onClick={() => handleSort('pid')}>
+                              PID {sortIcon('pid')}
+                            </button>
+                          </TableHead>
+                          <TableHead>
+                            <button type="button" className="inline-flex items-center gap-1" onClick={() => handleSort('name')}>
+                              Name {sortIcon('name')}
+                            </button>
+                          </TableHead>
+                          <TableHead>User</TableHead>
+                          <TableHead className="text-right">
+                            <button type="button" className="inline-flex items-center gap-1" onClick={() => handleSort('cpu_percent')}>
+                              CPU {sortIcon('cpu_percent')}
+                            </button>
+                          </TableHead>
                         </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                ) : (
-                  <p className="text-muted-foreground text-center py-8">No network connection data available</p>
-                )}
-              </TabsContent>
-
-              <TabsContent value="hashes" className="p-4 overflow-auto flex-1">
-                {detailLoading ? (
-                  <div className="flex items-center justify-center h-64">
-                    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+                      </TableHeader>
+                      <TableBody>
+                        {processes.map((process) => (
+                          <TableRow
+                            key={process.id}
+                            className={`cursor-pointer ${selectedId === process.id ? 'bg-primary/10' : ''}`}
+                            onClick={() => setSelectedId(process.id)}
+                          >
+                            <TableCell className="font-mono text-xs">{process.pid}</TableCell>
+                            <TableCell>
+                              <span className="block max-w-[180px] truncate font-medium">{process.name}</span>
+                              <span className="block max-w-[180px] truncate text-[11px] text-muted-foreground">
+                                {process.agent_hostname ?? process.agent_id.slice(0, 8)}
+                              </span>
+                            </TableCell>
+                            <TableCell className="max-w-[110px] truncate text-xs text-muted-foreground" title={process.username ?? undefined}>
+                              {process.username ?? '—'}
+                            </TableCell>
+                            <TableCell className="text-right text-xs">{process.cpu_percent !== null ? `${process.cpu_percent.toFixed(1)}%` : '—'}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
                   </div>
-                ) : processDetail?.file_hashes && Object.keys(processDetail.file_hashes).length > 0 ? (
-                  <div className="grid gap-2 md:grid-cols-2">
-                    {Object.entries(processDetail.file_hashes).map(([algo, hash]) => (
-                      <div key={algo} className="flex items-center gap-3 p-3 bg-muted/50 rounded-lg">
-                        <Badge variant="outline" className="font-mono text-xs">{algo.toUpperCase()}</Badge>
-                        <code className="font-mono text-xs text-muted-foreground flex-1 break-all">{hash}</code>
-                        <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => navigator.clipboard.writeText(hash)}>
-                          <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3" /></svg>
-                        </Button>
+                )}
+                {processes.length > 0 && (
+                  <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground">
+                    <span>
+                      Page {page} of {result?.total_pages ?? 1}
+                    </span>
+                    <div className="flex gap-1">
+                      <Button variant="outline" size="sm" onClick={() => setPage((value) => Math.max(1, value - 1))} disabled={page === 1}>
+                        Previous
+                      </Button>
+                      <Button variant="outline" size="sm" onClick={() => setPage((value) => value + 1)} disabled={page >= (result?.total_pages ?? 1)}>
+                        Next
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card className="xl:col-span-3">
+          <CardHeader>
+            <CardTitle className="flex items-center justify-between text-base">
+              <span>Process detail</span>
+              {selected && (
+                <Button variant="ghost" size="icon" aria-label="Clear selection" onClick={() => setSelectedId(null)}>
+                  <X className="h-4 w-4" />
+                </Button>
+              )}
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            {!selectedId ? (
+              <EmptyState
+                icon={<GitBranch className="h-10 w-10" />}
+                title="Select a process"
+                description="Choose a process from the current snapshot to inspect its execution context, parent, children, network connections and hash."
+              />
+            ) : selectedQuery.isLoading && !selected ? (
+              <LoadingState label="Loading process detail…" />
+            ) : selectedQuery.isError && !selected ? (
+              <ErrorState message={getApiError(selectedQuery.error)} onRetry={() => void selectedQuery.refetch()} />
+            ) : !selected ? (
+              <EmptyState title="Process not found" description="This process telemetry record is no longer available." />
+            ) : (
+              <Tabs defaultValue="context">
+                <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1">
+                  <TabsTrigger value="context">Context</TabsTrigger>
+                  <TabsTrigger value="relationships">Relationships</TabsTrigger>
+                  <TabsTrigger value="network">Network</TabsTrigger>
+                  <TabsTrigger value="hashes">Hashes</TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="context" className="space-y-4 pt-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-semibold">{selected.name}</h3>
+                    <Badge className="badge-info">PID {selected.pid}</Badge>
+                    {selected.status && <Badge className="badge-info">{selected.status}</Badge>}
+                    {selected.integrity_level && <Badge className="badge-info">{selected.integrity_level}</Badge>}
+                  </div>
+                  <dl className="grid gap-4 sm:grid-cols-2">
+                    <Detail label="Endpoint">{selected.agent_hostname ?? selected.agent_id}</Detail>
+                    <Detail label="Parent PID">{selected.ppid}</Detail>
+                    <Detail label="Username">{selected.username ?? 'Not reported'}</Detail>
+                    <Detail label="Process start">{formatDate(selected.create_time)}</Detail>
+                    <Detail label="First observed">{formatDate(selected.observed_at)}</Detail>
+                    <Detail label="Last collected">{formatDate(selected.collected_at)}</Detail>
+                    <Detail label="CPU / memory">
+                      {selected.cpu_percent !== null ? `${selected.cpu_percent.toFixed(1)}%` : '—'} /{' '}
+                      {selected.memory_rss_mb !== null ? `${selected.memory_rss_mb.toFixed(1)} MB` : '—'}
+                      {selected.memory_percent !== null ? ` (${selected.memory_percent.toFixed(1)}%)` : ''}
+                    </Detail>
+                    <Detail label="Threads / handles">
+                      {selected.num_threads ?? '—'} / {selected.num_handles ?? '—'}
+                    </Detail>
+                    <Detail label="Executable path" wide>
+                      <code className="break-all rounded bg-muted px-2 py-1 font-mono text-xs">{selected.exe ?? 'Not reported'}</code>
+                    </Detail>
+                    <Detail label="Command line" wide>
+                      <code className="block max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono text-xs">
+                        {selected.cmdline ?? 'Not reported'}
+                      </code>
+                    </Detail>
+                    <Detail label="SHA-256" wide>
+                      <code className="break-all font-mono text-xs">{selected.exe_sha256 ?? 'Not collected'}</code>
+                    </Detail>
+                  </dl>
+                  <div className="rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
+                    Process telemetry is observational. An unusual name, path or parent is not by itself evidence of malicious behaviour.
+                    Confirm with detection alerts, file signature data and endpoint context.
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="relationships" className="space-y-4 pt-4">
+                  <div>
+                    <h4 className="mb-2 text-sm font-semibold">Parent process</h4>
+                    {parent ? (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedId(parent.id)}
+                        className="flex w-full items-center gap-3 rounded-md border p-3 text-left transition-colors hover:bg-accent"
+                      >
+                        <Badge className="badge-info">PID {parent.pid}</Badge>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-medium">{parent.name}</span>
+                          <span className="block truncate text-xs text-muted-foreground">{parent.exe ?? 'No executable path'}</span>
+                        </span>
+                      </button>
+                    ) : (
+                      <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
+                        Parent PID {selected.ppid} is not present in this snapshot. It may have exited, or it may belong to a process outside the
+                        current collection window.
+                      </p>
+                    )}
+                  </div>
+
+                  <div>
+                    <h4 className="mb-2 text-sm font-semibold">Child processes ({children.length})</h4>
+                    {children.length === 0 ? (
+                      <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">No direct children in the current snapshot.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {children.map((child) => (
+                          <button
+                            key={child.id}
+                            type="button"
+                            onClick={() => setSelectedId(child.id)}
+                            className="flex w-full items-center gap-3 rounded-md border p-3 text-left transition-colors hover:bg-accent"
+                          >
+                            <Badge className="badge-info">PID {child.pid}</Badge>
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-sm font-medium">{child.name}</span>
+                              <span className="block truncate text-xs text-muted-foreground">{child.cmdline ?? child.exe ?? '—'}</span>
+                            </span>
+                          </button>
+                        ))}
                       </div>
-                    ))}
+                    )}
                   </div>
-                ) : (
-                  <p className="text-muted-foreground text-center py-8">No file hashes available</p>
-                )}
-              </TabsContent>
 
-              <TabsContent value="signature" className="p-4 overflow-auto flex-1">
-                {detailLoading ? (
-                  <div className="flex items-center justify-center h-64">
-                    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+                  <div>
+                    <h4 className="mb-2 text-sm font-semibold">Other instances of {selected.name}</h4>
+                    {sameName.length === 0 ? (
+                      <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">No other instance in the current snapshot.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {sameName.slice(0, 20).map((process) => (
+                          <Button key={process.id} variant="outline" size="sm" onClick={() => setSelectedId(process.id)}>
+                            PID {process.pid} · {process.agent_hostname ?? 'endpoint'}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                ) : (
-                  <div className="grid gap-4 md:grid-cols-2">
-                    <div className="space-y-2">
-                      <Label>Signed</Label>
-                      <Badge className={processDetail?.signature_info?.is_signed ? 'badge-success' : 'badge-destructive'}>
-                        {processDetail?.signature_info?.is_signed ? 'Yes' : 'No'}
-                      </Badge>
+
+                  <p className="text-xs text-muted-foreground">
+                    Relationships are matched on PPID within the same endpoint's current snapshot. The backend's process-tree endpoint does not
+                    return hierarchy records, so no historical tree is implied.
+                  </p>
+                </TabsContent>
+
+                <TabsContent value="network" className="pt-4">
+                  {selected.connections && selected.connections.length > 0 ? (
+                    <div className="table-container">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Local</TableHead>
+                            <TableHead>Remote</TableHead>
+                            <TableHead>Status</TableHead>
+                            <TableHead>Protocol</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {selected.connections.map((connection, index) => (
+                            <TableRow key={index}>
+                              <TableCell className="font-mono text-xs">{connection.local_address ?? '—'}</TableCell>
+                              <TableCell className="font-mono text-xs">{connection.remote_address ?? '—'}</TableCell>
+                              <TableCell>
+                                <Badge className="badge-info">{connection.status ?? 'UNKNOWN'}</Badge>
+                              </TableCell>
+                              <TableCell className="text-xs">{connection.protocol ?? connection.type ?? '—'}</TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
                     </div>
-                    <div className="space-y-2">
-                      <Label>Trusted</Label>
-                      <Badge className={processDetail?.signature_info?.is_trusted ? 'badge-success' : 'badge-destructive'}>
-                        {processDetail?.signature_info?.is_trusted ? 'Yes' : 'No'}
-                      </Badge>
+                  ) : (
+                    <EmptyState title="No network connections captured" description="This process had no connection records in the collected telemetry." />
+                  )}
+                </TabsContent>
+
+                <TabsContent value="hashes" className="space-y-3 pt-4">
+                  {selected.exe_sha256 ? (
+                    <div className="flex items-start gap-3 rounded-md border p-3">
+                      <Badge className="badge-info">SHA-256</Badge>
+                      <code className="min-w-0 flex-1 break-all font-mono text-xs">{selected.exe_sha256}</code>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7"
+                        aria-label="Copy SHA-256"
+                        onClick={() => {
+                          void navigator.clipboard
+                            .writeText(selected.exe_sha256!)
+                            .then(() => toast.success('Hash copied'))
+                            .catch(() => toast.error('Clipboard access is unavailable'))
+                        }}
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </Button>
                     </div>
-                    <div className="space-y-2">
-                      <Label>Signer</Label>
-                      <p className="text-sm">{processDetail?.signature_info?.signer_name || 'N/A'}</p>
-                    </div>
-                    <div className="space-y-2">
-                      <Label>Issuer</Label>
-                      <p className="text-sm">{processDetail?.signature_info?.issuer_name || 'N/A'}</p>
-                    </div>
-                    <div className="space-y-2">
-                      <Label>Timestamp</Label>
-                      <p className="text-sm">{processDetail?.signature_info?.timestamp ? formatDate(processDetail.signature_info.timestamp) : 'N/A'}</p>
-                    </div>
+                  ) : (
+                    <EmptyState title="No file hash collected" description="The agent did not report a SHA-256 hash for this executable." />
+                  )}
+                  <div className="rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
+                    The telemetry API does not include Authenticode signer information for processes. Signature status is intentionally not shown as
+                    a known value.
                   </div>
-                )}
-              </TabsContent>
-            </Tabs>
-          </div>
-        </div>
-      )}
+                </TabsContent>
+              </Tabs>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  )
+}
+
+function Detail({ label, children, wide }: { label: string; children: React.ReactNode; wide?: boolean }) {
+  return (
+    <div className={wide ? 'sm:col-span-2' : undefined}>
+      <dt className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</dt>
+      <dd className="mt-1 break-words text-sm">{children}</dd>
     </div>
   )
 }
