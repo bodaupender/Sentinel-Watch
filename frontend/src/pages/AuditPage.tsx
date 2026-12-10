@@ -1,33 +1,37 @@
-"use client"
-
-import { useState } from 'react'
-import { Search, Download, ChevronLeft, ChevronRight, AlertCircle } from 'lucide-react'
-import { useQuery } from '@tanstack/react-query'
+import { useEffect, useState } from 'react'
+import { ChevronLeft, ChevronRight, Download, ScrollText, Search } from 'lucide-react'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { toast } from 'sonner'
+import api from '@lib/api'
+import { formatDateTime, formatNumber, getApiError, isRecord } from '@lib/api-contracts'
+import { downloadApiFile } from '@lib/download'
 import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@components/ui/table'
 import { Input } from '@components/ui/input'
 import { Badge } from '@components/ui/badge'
 import { Button } from '@components/ui/button'
+import { Label } from '@components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
-import { Skeleton } from '@components/ui/skeleton'
-import api from '@lib/api'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@components/ui/dialog'
+import { PageHeader } from '@components/PageHeader'
+import { EmptyState, LoadingState } from '@components/ui/states'
 import { ApiErrorState, ApiPendingState } from '@components/ApiState'
-import { formatDate } from '@lib/utils'
+import { isQueryPaused } from '@lib/queryState'
 
 interface AuditLog {
   id: string
   timestamp: string
-  actor_type: 'user' | 'agent' | 'system'
+  actor_type: string
   actor_id: string
   actor_name: string | null
   action: string
   resource_type: string | null
   resource_id: string | null
-  details: Record<string, any> | null
+  details: Record<string, unknown> | null
   ip_address: string | null
   user_agent: string | null
   request_id: string | null
-  result: 'success' | 'failure' | 'denied'
+  result: string
   error_message: string | null
 }
 
@@ -39,249 +43,265 @@ interface AuditListResponse {
   total_pages: number
 }
 
+const PAGE_SIZE = 50
+
+function resultBadge(result: string) {
+  if (result === 'success') return <Badge className="badge-success">Success</Badge>
+  if (result === 'failure') return <Badge className="badge-critical">Failure</Badge>
+  if (result === 'denied') return <Badge className="badge-high">Denied</Badge>
+  return <Badge className="badge-info">{result || 'Unknown'}</Badge>
+}
+
 export function AuditPage() {
-  const downloadAudit = async () => {
-    const response = await api.get('/api/v1/audit/export/csv', { responseType: 'blob' })
-    const url = URL.createObjectURL(response.data)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = 'sentinelwatch-audit.csv'
-    link.click()
-    URL.revokeObjectURL(url)
-  }
   const [search, setSearch] = useState('')
-  const [page, setPage] = useState(1)
-  const [pageSize] = useState(50)
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [actionFilter, setActionFilter] = useState('all')
   const [resultFilter, setResultFilter] = useState('all')
   const [actorTypeFilter, setActorTypeFilter] = useState('all')
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+  const [page, setPage] = useState(1)
+  const [selected, setSelected] = useState<AuditLog | null>(null)
+  const [exporting, setExporting] = useState(false)
 
-  const { data: auditResponse, isLoading, error, refetch } = useQuery<AuditListResponse, Error>({
-    queryKey: ['audit', 'list', page.toString(), '50', search, actionFilter, resultFilter, actorTypeFilter],
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim())
+      setPage(1)
+    }, 350)
+    return () => window.clearTimeout(timer)
+  }, [search])
+
+  const updateFilter = (setter: (value: string) => void, value: string) => {
+    setter(value)
+    setPage(1)
+  }
+
+  const auditQuery = useQuery({
+    queryKey: ['audit', 'list', page, debouncedSearch, actionFilter, resultFilter, actorTypeFilter, from, to],
     queryFn: async () => {
-      const params = new URLSearchParams({
-        page: page.toString(),
-        limit: '50',
-        ...(search && { search }),
-        ...(actionFilter !== 'all' && { action: actionFilter }),
-        ...(resultFilter !== 'all' && { result: resultFilter }),
-        ...(actorTypeFilter !== 'all' && { actor_type: actorTypeFilter }),
-      })
-      const response = await api.get<AuditListResponse>(`/api/v1/audit?${params.toString()}`)
-      return response.data
+      const params = new URLSearchParams({ page: String(page), limit: String(PAGE_SIZE) })
+      if (debouncedSearch) params.set('search', debouncedSearch)
+      if (actionFilter !== 'all') params.set('action', actionFilter)
+      if (resultFilter !== 'all') params.set('result', resultFilter)
+      if (actorTypeFilter !== 'all') params.set('actor_type', actorTypeFilter)
+      if (from) params.set('start_time', new Date(`${from}T00:00:00`).toISOString())
+      if (to) params.set('end_time', new Date(`${to}T23:59:59.999`).toISOString())
+      const payload = (await api.get('/api/v1/audit?' + params.toString())).data
+      if (payload === null) return null
+      if (!isRecord(payload) || !Array.isArray(payload.data) || typeof payload.total !== 'number') {
+        throw new Error('Unexpected audit response')
+      }
+      return payload as unknown as AuditListResponse
     },
+    placeholderData: keepPreviousData,
     refetchInterval: 30_000,
   })
 
-  const getResultBadge = (result: string) => {
-    switch (result) {
-      case 'success':
-        return <Badge className="badge-success">Success</Badge>
-      case 'failure':
-        return <Badge className="badge-critical">Failure</Badge>
-      case 'denied':
-        return <Badge className="badge-high">Denied</Badge>
-      default:
-        return <Badge>{result}</Badge>
+  const logs = auditQuery.data?.data ?? []
+  const total = auditQuery.data?.total ?? 0
+  const totalPages = auditQuery.data?.total_pages ?? 1
+
+  const exportAudit = async () => {
+    setExporting(true)
+    try {
+      const params = new URLSearchParams()
+      if (from) params.set('start_time', new Date(`${from}T00:00:00`).toISOString())
+      if (to) params.set('end_time', new Date(`${to}T23:59:59.999`).toISOString())
+      await downloadApiFile(`/api/v1/audit/export/csv?${params.toString()}`, 'sentinelwatch-audit.csv')
+      toast.success('Audit export downloaded')
+    } catch (error) {
+      toast.error(getApiError(error))
+    } finally {
+      setExporting(false)
     }
   }
 
-  if (isLoading) {
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div>
-            <h1 className="text-3xl font-bold tracking-tight">Audit Log</h1>
-            <p className="text-muted-foreground">Review administrative and system actions</p>
-          </div>
-          <Button variant="outline" size="sm" onClick={downloadAudit}>
+  return (
+    <div>
+      <PageHeader
+        title="Audit Log"
+        description="Organisation-scoped administrative, authentication and system activity."
+        meta={
+          <>
+            <span>Analyst role or above required</span>
+            <span aria-hidden="true">·</span>
+            <span>Auto-refreshes every 30 seconds</span>
+            <span aria-hidden="true">·</span>
+            <span>Exports capped at 10,000 entries by the backend</span>
+          </>
+        }
+        actions={
+          <Button variant="outline" onClick={() => void exportAudit()} disabled={exporting}>
             <Download className="mr-2 h-4 w-4" />
-            Export
+            {exporting ? 'Exporting…' : 'Export CSV'}
           </Button>
-        </div>
-        <Card>
-          <CardHeader>
-            <CardTitle>Audit Entries (loading...)</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="table-container">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Timestamp</TableHead>
-                    <TableHead>Actor</TableHead>
-                    <TableHead>Action</TableHead>
-                    <TableHead>Resource</TableHead>
-                    <TableHead>Result</TableHead>
-                    <TableHead>IP Address</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {[...Array(5)].map((_, i) => (
-                    <TableRow key={i}>
-                      <TableCell><Skeleton className="h-4 w-28" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-24" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-20" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-20" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-20" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-24" /></TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
+        }
+      />
+
+      <Card className="mb-4">
+        <CardContent className="pt-6">
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-6">
+            <div className="relative md:col-span-2">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input aria-label="Search audit log" placeholder="Search action, actor or resource…" value={search} onChange={(event) => setSearch(event.target.value)} className="pl-9" />
             </div>
-          </CardContent>
-        </Card>
-      </div>
-    )
-  }
-
-  if (error) {
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div>
-            <h1 className="text-3xl font-bold tracking-tight">Audit Log</h1>
-            <p className="text-muted-foreground">Review administrative and system actions</p>
+            <Select value={actionFilter} onValueChange={(value) => updateFilter(setActionFilter, value)}>
+              <SelectTrigger aria-label="Filter by action"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All actions</SelectItem>
+                <SelectItem value="alert.">Alert actions</SelectItem>
+                <SelectItem value="rule.">Rule actions</SelectItem>
+                <SelectItem value="agent.">Agent actions</SelectItem>
+                <SelectItem value="auth.">Authentication actions</SelectItem>
+                <SelectItem value="config.">Configuration actions</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select value={resultFilter} onValueChange={(value) => updateFilter(setResultFilter, value)}>
+              <SelectTrigger aria-label="Filter by result"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All results</SelectItem>
+                <SelectItem value="success">Success</SelectItem>
+                <SelectItem value="failure">Failure</SelectItem>
+                <SelectItem value="denied">Denied</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select value={actorTypeFilter} onValueChange={(value) => updateFilter(setActorTypeFilter, value)}>
+              <SelectTrigger aria-label="Filter by actor type"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All actors</SelectItem>
+                <SelectItem value="user">User</SelectItem>
+                <SelectItem value="agent">Agent</SelectItem>
+                <SelectItem value="system">System</SelectItem>
+              </SelectContent>
+            </Select>
+            <div className="grid grid-cols-2 gap-2">
+              <Input aria-label="From date" type="date" value={from} max={to || undefined} onChange={(event) => updateFilter(setFrom, event.target.value)} />
+              <Input aria-label="To date" type="date" value={to} min={from || undefined} onChange={(event) => updateFilter(setTo, event.target.value)} />
+            </div>
           </div>
-        </div>
-        <Card>
-          <CardContent className="py-6">
-            <ApiErrorState error={error} resource="the audit log" onRetry={() => refetch()} />
-          </CardContent>
-        </Card>
-      </div>
-    )
-  }
-
-  // No data and no error: the query is paused (unfocused window / offline) or its
-  // first attempt has not resolved. Never fall through to the table with undefined data.
-  if (!auditResponse) {
-    return (
-      <Card>
-        <CardContent className="py-6">
-          <ApiPendingState resource="the audit log" onRetry={() => refetch()} />
         </CardContent>
       </Card>
-    )
-  }
-
-  const auditData = auditResponse
-
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">Audit Log</h1>
-          <p className="text-muted-foreground">Review administrative and system actions</p>
-        </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={downloadAudit}>
-            <Download className="mr-2 h-4 w-4" />
-            Export
-          </Button>
-        </div>
-      </div>
 
       <Card>
         <CardHeader>
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <CardTitle>Audit Entries ({auditResponse?.total ?? 0})</CardTitle>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative w-64">
-                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                <Input placeholder="Search audit log..." value={search} onChange={(e) => setSearch(e.target.value)} className="pl-10" />
-              </div>
-              <Select value={actionFilter} onValueChange={setActionFilter}>
-                <SelectTrigger className="w-40">
-                  <SelectValue placeholder="All Actions" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Actions</SelectItem>
-                  <SelectItem value="alert.">Alert Actions</SelectItem>
-                  <SelectItem value="rule.">Rule Actions</SelectItem>
-                  <SelectItem value="agent.">Agent Actions</SelectItem>
-                  <SelectItem value="auth.">Auth Actions</SelectItem>
-                  <SelectItem value="config.">Config Actions</SelectItem>
-                </SelectContent>
-              </Select>
-              <Select value={resultFilter} onValueChange={setResultFilter}>
-                <SelectTrigger className="w-36">
-                  <SelectValue placeholder="All Results" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Results</SelectItem>
-                  <SelectItem value="success">Success</SelectItem>
-                  <SelectItem value="failure">Failure</SelectItem>
-                  <SelectItem value="denied">Denied</SelectItem>
-                </SelectContent>
-              </Select>
-              <Select value={actorTypeFilter} onValueChange={setActorTypeFilter}>
-                <SelectTrigger className="w-36">
-                  <SelectValue placeholder="All Actors" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Actors</SelectItem>
-                  <SelectItem value="user">User</SelectItem>
-                  <SelectItem value="agent">Agent</SelectItem>
-                  <SelectItem value="system">System</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
+          <CardTitle className="text-base">Audit entries {auditQuery.data ? `(${formatNumber(total)})` : ''}</CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="table-container">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Timestamp</TableHead>
-                  <TableHead>Actor</TableHead>
-                  <TableHead>Action</TableHead>
-                  <TableHead>Resource</TableHead>
-                  <TableHead>Result</TableHead>
-                  <TableHead>IP Address</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {auditData.data?.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={6} className="text-center py-8 text-muted-foreground">No audit entries found</TableCell>
-                  </TableRow>
-                ) : (
-                  auditData.data?.map((log) => (
-                    <TableRow key={log.id}>
-                      <TableCell className="font-mono text-sm">{formatDate(log.timestamp)}</TableCell>
-                      <TableCell className="font-medium">{log.actor_name || log.actor_id}</TableCell>
-                      <TableCell>
-                        <code className="text-xs">{log.action}</code>
-                      </TableCell>
-                      <TableCell>
-                        <code className="text-xs text-muted-foreground">{log.resource_id || log.resource_type || '—'}</code>
-                      </TableCell>
-                      <TableCell>{getResultBadge(log.result)}</TableCell>
-                      <TableCell>{log.ip_address || '—'}</TableCell>
+          {auditQuery.data === null || isQueryPaused({ data: auditQuery.data, fetchStatus: auditQuery.fetchStatus }) ? (
+            <ApiPendingState resource="audit log" onRetry={() => void auditQuery.refetch()} />
+          ) : auditQuery.isLoading ? (
+            <LoadingState label="Loading audit entries…" />
+          ) : auditQuery.isError ? (
+            <ApiErrorState error={auditQuery.error} resource="audit log" onRetry={() => void auditQuery.refetch()} />
+          ) : logs.length === 0 ? (
+            <EmptyState
+              icon={<ScrollText className="h-10 w-10" />}
+              title="No audit entries match"
+              description="Adjust the search, filters or date range. Audit records are generated as users, agents and backend workflows perform actions."
+            />
+          ) : (
+            <>
+              <div className="table-container">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Timestamp</TableHead>
+                      <TableHead>Actor</TableHead>
+                      <TableHead>Action</TableHead>
+                      <TableHead>Resource</TableHead>
+                      <TableHead>Result</TableHead>
+                      <TableHead>IP address</TableHead>
                     </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </div>
-          <div className="flex items-center justify-between mt-4">
-            <p className="text-sm text-muted-foreground">
-              Showing {(page - 1) * pageSize + 1} to {Math.min(page * pageSize, auditData.total || 0)} of {auditData.total || 0} results
-            </p>
-            <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page === 1 || isLoading}>
-                <ChevronLeft className="h-4 w-4" />
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => setPage(p => p + 1)} disabled={page >= (auditData.total_pages || 1) || isLoading}>
-                <ChevronRight className="h-4 w-4" />
-              </Button>
-            </div>
-          </div>
+                  </TableHeader>
+                  <TableBody>
+                    {logs.map((log) => (
+                      <TableRow key={log.id} className="cursor-pointer" onClick={() => setSelected(log)}>
+                        <TableCell className="whitespace-nowrap font-mono text-xs">{formatDateTime(log.timestamp)}</TableCell>
+                        <TableCell>
+                          <p className="text-sm font-medium">{log.actor_name || log.actor_id || 'Unknown'}</p>
+                          <p className="text-xs capitalize text-muted-foreground">{log.actor_type}</p>
+                        </TableCell>
+                        <TableCell>
+                          <code className="text-xs">{log.action}</code>
+                        </TableCell>
+                        <TableCell className="max-w-[220px]">
+                          <p className="truncate font-mono text-xs text-muted-foreground" title={log.resource_id ?? undefined}>
+                            {log.resource_type || '—'}
+                            {log.resource_id ? ` / ${log.resource_id}` : ''}
+                          </p>
+                        </TableCell>
+                        <TableCell>{resultBadge(log.result)}</TableCell>
+                        <TableCell className="font-mono text-xs">{log.ip_address || '—'}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+              <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-sm text-muted-foreground">
+                  Showing {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, total)} of {formatNumber(total)} entries
+                </p>
+                <div className="flex items-center gap-2">
+                  <Button variant="outline" size="sm" onClick={() => setPage((value) => Math.max(1, value - 1))} disabled={page <= 1 || auditQuery.isFetching}>
+                    <ChevronLeft className="mr-1 h-4 w-4" /> Previous
+                  </Button>
+                  <span className="text-sm text-muted-foreground">Page {page} of {totalPages}</span>
+                  <Button variant="outline" size="sm" onClick={() => setPage((value) => Math.min(totalPages, value + 1))} disabled={page >= totalPages || auditQuery.isFetching}>
+                    Next <ChevronRight className="ml-1 h-4 w-4" />
+                  </Button>
+                </div>
+              </div>
+            </>
+          )}
         </CardContent>
       </Card>
+
+      <Dialog open={Boolean(selected)} onOpenChange={(open) => !open && setSelected(null)}>
+        <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
+          {selected && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="font-mono text-base">{selected.action}</DialogTitle>
+                <DialogDescription>{formatDateTime(selected.timestamp)} · {selected.actor_name || selected.actor_id}</DialogDescription>
+              </DialogHeader>
+              <div className="space-y-4">
+                <div className="flex flex-wrap gap-2">
+                  {resultBadge(selected.result)}
+                  <Badge className="badge-info">{selected.actor_type}</Badge>
+                  {selected.resource_type && <Badge className="badge-info">{selected.resource_type}</Badge>}
+                </div>
+                <dl className="grid gap-3 text-sm sm:grid-cols-2">
+                  <Detail label="Actor ID" value={selected.actor_id} mono />
+                  <Detail label="Resource ID" value={selected.resource_id || '—'} mono />
+                  <Detail label="IP address" value={selected.ip_address || '—'} mono />
+                  <Detail label="Request ID" value={selected.request_id || '—'} mono />
+                  <Detail label="User agent" value={selected.user_agent || '—'} />
+                  <Detail label="Audit entry ID" value={selected.id} mono />
+                </dl>
+                {selected.error_message && (
+                  <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{selected.error_message}</div>
+                )}
+                <div>
+                  <Label className="text-xs uppercase tracking-wide text-muted-foreground">Details</Label>
+                  <pre className="mt-1.5 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-3 font-mono text-xs">
+                    {selected.details ? JSON.stringify(selected.details, null, 2) : 'No additional details recorded.'}
+                  </pre>
+                </div>
+              </div>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}
+
+function Detail({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
+  return (
+    <div>
+      <dt className="text-xs uppercase tracking-wide text-muted-foreground">{label}</dt>
+      <dd className={`mt-0.5 break-all ${mono ? 'font-mono text-xs' : 'text-sm'}`}>{value}</dd>
     </div>
   )
 }

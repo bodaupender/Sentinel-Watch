@@ -1,17 +1,21 @@
-import { useState } from 'react'
-import { Search, Filter, ChevronLeft, ChevronRight, Cpu, HardDrive, Download } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { ArrowDown, ArrowUp, ArrowUpDown, Cpu, Download, FilterX, Search } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
+import { toast } from 'sonner'
+import api from '@lib/api'
+import { downloadApiFile } from '@lib/download'
+import { asArray, formatDate, formatRelative, getApiError } from '@lib/api-contracts'
 import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@components/ui/table'
 import { Input } from '@components/ui/input'
 import { Button } from '@components/ui/button'
+import { Badge } from '@components/ui/badge'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
-import { Skeleton } from '@components/ui/skeleton'
-import { cn } from '@lib/utils'
-import api from '@lib/api'
+import { PageHeader } from '@components/PageHeader'
+import { EmptyState, LoadingState, StaleBanner } from '@components/ui/states'
 import { ApiErrorState, ApiPendingState } from '@components/ApiState'
 import { isQueryPaused } from '@lib/queryState'
-import { formatRelativeTime } from '@lib/utils'
 
 interface ProcessTelemetry {
   id: string
@@ -32,7 +36,10 @@ interface ProcessTelemetry {
   cpu_percent: number | null
   memory_percent: number | null
   memory_rss_mb: number | null
-  connections: any[] | null
+  num_threads: number | null
+  num_handles: number | null
+  status: string | null
+  connections: Array<Record<string, string>> | null
   exe_sha256: string | null
   integrity_level: string | null
 }
@@ -45,200 +52,143 @@ interface ProcessListResponse {
   total_pages: number
   snapshot_at?: string | null
   is_stale?: boolean
+  reporting_agents?: number
+  stale_agents?: number
 }
 
+type SortKey = 'collected_at' | 'pid' | 'name' | 'cpu_percent' | 'memory_percent'
+
 export function ProcessesPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(50)
-  const [sort, setSort] = useState<string>('collected_at')
-  const [order, setOrder] = useState<'asc' | 'desc'>('desc')
-  const [filters, setFilters] = useState({
-    agent_id: '',
-    name: '',
-    username: '',
-  })
+  const [sort, setSort] = useState<SortKey>('name')
+  const [order, setOrder] = useState<'asc' | 'desc'>('asc')
+  const [agentId, setAgentId] = useState(searchParams.get('agent_id') ?? 'all')
+  const [username, setUsername] = useState('')
+  const pageSize = 50
 
-  const { data: processesResponse, isLoading, error, fetchStatus, refetch } = useQuery<ProcessListResponse, Error>({
-    queryKey: ['processes', 'list', page, pageSize, sort, order, filters, search],
+  useEffect(() => {
+    const next = new URLSearchParams()
+    if (agentId !== 'all') next.set('agent_id', agentId)
+    setSearchParams(next, { replace: true })
+  }, [agentId, setSearchParams])
+
+  useEffect(() => setPage(1), [search, agentId, username, sort, order])
+
+  const processesQuery = useQuery<ProcessListResponse>({
+    queryKey: ['processes', 'list', page, pageSize, sort, order, agentId, username, search.trim()],
     queryFn: async () => {
       const params = new URLSearchParams({
-        page: page.toString(),
-        limit: pageSize.toString(),
+        page: String(page),
+        limit: String(pageSize),
         sort,
         order,
-        ...(filters.agent_id && { agent_id: filters.agent_id }),
-        ...(filters.name && { name: filters.name }),
-        ...(filters.username && { username: filters.username }),
-        ...(search && { search }),
       })
-      const response = await api.get<ProcessListResponse>(`/api/v1/telemetry/processes?${params.toString()}`)
-      return response.data
+      if (agentId !== 'all') params.set('agent_id', agentId)
+      if (username.trim()) params.set('username', username.trim())
+      if (search.trim()) params.set('search', search.trim())
+      return (await api.get(`/api/v1/telemetry/processes?${params.toString()}`)).data
     },
-    refetchInterval: 60_000,
+    placeholderData: (previous) => previous,
+    refetchInterval: 30_000,
   })
-  const { data: agentResponse } = useQuery<{ data: { id: string; hostname: string; status: string }[] }>({
+
+  const agentsQuery = useQuery({
     queryKey: ['agents', 'process-filter'],
-    queryFn: async () => (await api.get('/api/v1/agents?limit=100')).data,
+    queryFn: async () => asArray<{ id: string; hostname: string; status: string }>((await api.get('/api/v1/agents?limit=200&sort=hostname&order=asc')).data),
+    staleTime: 60_000,
   })
 
-  const filteredProcesses = processesResponse?.data ?? []
+  const result = processesQuery.data
+  const processes = useMemo(() => result?.data ?? [], [result])
 
-  const handleSort = (column: typeof sort) => {
-    if (sort === column) {
-      setOrder(order === 'asc' ? 'desc' : 'asc')
-    } else {
+  const handleSort = (column: SortKey) => {
+    if (sort === column) setOrder((current) => (current === 'asc' ? 'desc' : 'asc'))
+    else {
       setSort(column)
-      setOrder('asc')
+      setOrder(column === 'name' ? 'asc' : 'desc')
+    }
+  }
+
+  const sortIcon = (column: SortKey) =>
+    sort === column ? (
+      order === 'asc' ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />
+    ) : (
+      <ArrowUpDown className="h-3.5 w-3.5 opacity-40" />
+    )
+
+  const handleExport = async () => {
+    try {
+      await downloadApiFile('/api/v1/telemetry/processes/export', 'sentinelwatch-processes.csv')
+      toast.success('Process export downloaded')
+    } catch (error) {
+      toast.error(getApiError(error))
     }
   }
 
   const clearFilters = () => {
-    setFilters({ agent_id: '', name: '', username: '' })
     setSearch('')
-  }
-
-  // WP-07 (SW-007): a paused query (inactive window / offline) has no data and no
-  // error, so without this branch the table below renders as a successful empty result.
-  if (isQueryPaused({ data: processesResponse, fetchStatus })) {
-    return (
-      <div className="space-y-6">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">Processes</h1>
-          <p className="text-muted-foreground">Search and analyze running processes across endpoints</p>
-        </div>
-        <Card>
-          <CardContent className="py-6">
-            <ApiPendingState resource="processes" onRetry={() => refetch()} />
-          </CardContent>
-        </Card>
-      </div>
-    )
-  }
-
-  if (isLoading) {
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div>
-            <h1 className="text-3xl font-bold tracking-tight">Processes</h1>
-            <p className="text-muted-foreground">Search and analyze running processes across endpoints</p>
-          </div>
-        </div>
-        <Card>
-          <CardHeader>
-            <CardTitle>Processes (loading...)</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="table-container">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>PID</TableHead>
-                    <TableHead>Name</TableHead>
-                    <TableHead>CPU</TableHead>
-                    <TableHead>Memory</TableHead>
-                    <TableHead>User</TableHead>
-                    <TableHead>Command Line</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {[...Array(5)].map((_, i) => (
-                    <TableRow key={i}>
-                      <TableCell><Skeleton className="h-4 w-16" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-24" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-16" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-20" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-24" /></TableCell>
-                      <TableCell><Skeleton className="h-4 w-48" /></TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-    )
-  }
-
-  if (error) {
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div>
-            <h1 className="text-3xl font-bold tracking-tight">Processes</h1>
-            <p className="text-muted-foreground">Search and analyze running processes across endpoints</p>
-          </div>
-        </div>
-        <Card>
-          <CardContent className="py-6">
-            <ApiErrorState error={error} resource="processes" onRetry={() => refetch()} />
-          </CardContent>
-        </Card>
-      </div>
-    )
+    setUsername('')
+    setAgentId('all')
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">Processes</h1>
-          <p className="text-muted-foreground">Search and analyze running processes across endpoints</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={async () => {
-            const response = await api.get('/api/v1/telemetry/processes/export', { responseType: 'blob' })
-            const url = URL.createObjectURL(response.data)
-            const link = document.createElement('a')
-            link.href = url
-            link.download = 'sentinelwatch-processes.csv'
-            link.click()
-            URL.revokeObjectURL(url)
-          }}>
-            <Download className="mr-2 h-4 w-4" />
-            Export CSV
+    <div>
+      <PageHeader
+        title="Processes"
+        description="Current process telemetry from the latest reporting snapshot of each endpoint."
+        meta={
+          <>
+            <span>Deduplicated by endpoint, PID and process start time</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {result?.snapshot_at ? `Latest snapshot ${formatRelative(result.snapshot_at)}` : 'No snapshot timestamp reported'}
+            </span>
+          </>
+        }
+        actions={
+          <Button variant="outline" size="sm" onClick={() => void handleExport()}>
+            <Download className="mr-2 h-4 w-4" /> Export CSV
           </Button>
-        </div>
-      </div>
+        }
+      />
 
-      {/* Filters */}
       <Card className="mb-4">
-        <CardContent className="pt-4">
-          <div className="flex flex-col sm:flex-row gap-4">
-            <div className="relative flex-1 max-w-md">
-              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+        <CardContent className="pt-6">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
-                placeholder="Search processes..."
-                value={filters.name}
-                onChange={(e) => setFilters({ ...filters, name: e.target.value })}
-                className="pl-10"
+                aria-label="Search processes"
+                placeholder="Search process name, executable or command line…"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                className="pl-9"
               />
             </div>
-            <div className="relative w-64">
-              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                placeholder="Filter by user..."
-                value={filters.username}
-                onChange={(e) => setFilters({ ...filters, username: e.target.value })}
-                className="pl-10"
-              />
-            </div>
-            <div className="relative w-48">
-              <Select value={filters.agent_id || 'all'} onValueChange={(v) => setFilters({ ...filters, agent_id: v === 'all' ? '' : v })}>
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="All Agents" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Agents</SelectItem>
-                  {(agentResponse?.data ?? []).map((agent) => <SelectItem key={agent.id} value={agent.id}>{agent.hostname} ({agent.status})</SelectItem>)}
-                </SelectContent>
-              </Select>
-            </div>
-            <Button variant="outline" size="sm" onClick={clearFilters}>
-              <svg className="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" /></svg>
-              Clear Filters
+            <Input
+              aria-label="Filter by username"
+              placeholder="Filter by user…"
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+              className="lg:w-52"
+            />
+            <Select value={agentId} onValueChange={setAgentId}>
+              <SelectTrigger className="lg:w-56" aria-label="Filter by endpoint">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All endpoints</SelectItem>
+                {(agentsQuery.data ?? []).map((agent) => (
+                  <SelectItem key={agent.id} value={agent.id}>
+                    {agent.hostname} ({agent.status})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button variant="outline" onClick={clearFilters}>
+              <FilterX className="mr-2 h-4 w-4" /> Clear
             </Button>
           </div>
         </CardContent>
@@ -246,80 +196,144 @@ export function ProcessesPage() {
 
       <Card>
         <CardHeader>
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div><CardTitle>Current Processes ({processesResponse?.total ?? 0})</CardTitle><p className="mt-1 text-xs text-muted-foreground">Distinct process IDs from the latest collected snapshot{processesResponse?.snapshot_at ? ` · ${formatRelativeTime(processesResponse.snapshot_at)}` : ''}</p></div>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <CardTitle className="text-base">
+              Current processes {result ? `(${result.total})` : ''}
+            </CardTitle>
             <div className="flex items-center gap-2">
-              <Select value={sort} onValueChange={setSort}>
-                <SelectTrigger className="w-40">
-                  <SelectValue placeholder="Sort by" />
+              <Select value={sort} onValueChange={(value) => setSort(value as SortKey)}>
+                <SelectTrigger className="w-44" aria-label="Sort processes">
+                  <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="collected_at">Collection Time</SelectItem>
+                  <SelectItem value="name">Process name</SelectItem>
                   <SelectItem value="pid">PID</SelectItem>
-                  <SelectItem value="name">Process Name</SelectItem>
-                  <SelectItem value="cpu_percent">CPU %</SelectItem>
-                  <SelectItem value="memory_percent">Memory %</SelectItem>
+                  <SelectItem value="cpu_percent">CPU usage</SelectItem>
+                  <SelectItem value="memory_percent">Memory usage</SelectItem>
+                  <SelectItem value="collected_at">Collection time</SelectItem>
                 </SelectContent>
               </Select>
-              <Button variant="outline" size="icon" onClick={() => setOrder(order === 'asc' ? 'desc' : 'asc')}>
-                {order === 'asc' ? (
-                  <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 15l7-7 7 7" /></svg>
-                ) : (
-                  <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" /></svg>
-                )}
+              <Button variant="outline" size="icon" aria-label="Toggle sort order" onClick={() => setOrder((current) => (current === 'asc' ? 'desc' : 'asc'))}>
+                {order === 'asc' ? <ArrowUp className="h-4 w-4" /> : <ArrowDown className="h-4 w-4" />}
               </Button>
             </div>
           </div>
         </CardHeader>
         <CardContent>
-          {processesResponse?.is_stale && <div className="mb-4 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">This endpoint’s latest process snapshot is stale. Start or reconnect its SentinelWatch agent to refresh current process data.</div>}
-          <div className="table-container">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead onClick={() => handleSort('pid')} className="cursor-pointer select-none">PID</TableHead>
-                  <TableHead onClick={() => handleSort('name')} className="cursor-pointer select-none">Name</TableHead>
-                  <TableHead onClick={() => handleSort('cpu_percent')} className="cursor-pointer select-none">CPU %</TableHead>
-                  <TableHead onClick={() => handleSort('memory_percent')} className="cursor-pointer select-none">Memory %</TableHead>
-                  <TableHead>User</TableHead>
-                  <TableHead className="w-64">Command Line</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {filteredProcesses.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={6} className="text-center py-8 text-muted-foreground">No processes found</TableCell>
-                  </TableRow>
-                ) : (
-                  filteredProcesses.map((proc) => (
-                    <TableRow key={proc.id}>
-                      <TableCell className="font-mono">{proc.pid}</TableCell>
-                      <TableCell className="font-medium">{proc.name}</TableCell>
-                      <TableCell>{proc.cpu_percent?.toFixed(1) ?? '0'}%</TableCell>
-                      <TableCell>{proc.memory_percent?.toFixed(1) ?? '0'}%</TableCell>
-                      <TableCell>{proc.username ?? 'N/A'}</TableCell>
-                      <TableCell>
-                        <code className="text-xs text-muted-foreground max-w-[400px] truncate block">{proc.cmdline ?? 'N/A'}</code>
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </div>
-          <div className="flex items-center justify-between mt-4">
-            <p className="text-sm text-muted-foreground">
-              Showing {(page - 1) * pageSize + 1} to {Math.min(page * pageSize, processesResponse?.total ?? 0)} of {processesResponse?.total ?? 0} results
-            </p>
-            <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page === 1 || isLoading}>
-                <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" /></svg>
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => setPage(p => p + 1)} disabled={page >= (processesResponse?.total_pages ?? 1) || isLoading}>
-                <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" /></svg>
-              </Button>
-            </div>
-          </div>
+          {processesQuery.isLoading ? (
+            <LoadingState label="Loading process telemetry…" />
+          ) : isQueryPaused({ data: processesQuery.data, fetchStatus: processesQuery.fetchStatus }) ? (
+              <ApiPendingState resource="processes" onRetry={() => void processesQuery.refetch()} />
+            ) : processesQuery.isError ? (
+            <ApiErrorState error={processesQuery.error} resource="processes" onRetry={() => void processesQuery.refetch()} />
+          ) : (
+            <>
+              <StaleBanner isStale={result?.is_stale} staleAgents={result?.stale_agents} snapshotAt={result?.snapshot_at} label="process" />
+              {processes.length === 0 ? (
+                <EmptyState
+                  icon={<Cpu className="h-10 w-10" />}
+                  title={result?.is_stale ? 'Process data is unavailable' : 'No processes match these filters'}
+                  description={
+                    result?.is_stale
+                      ? 'No endpoint has reported process telemetry inside the backend freshness window. Reconnect an agent and wait for its next collection.'
+                      : 'Adjust the search, user or endpoint filter, or wait for the next agent collection.'
+                  }
+                />
+              ) : (
+                <>
+                  <div className="table-container">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>
+                            <button type="button" className="inline-flex items-center gap-1" onClick={() => handleSort('pid')}>
+                              PID {sortIcon('pid')}
+                            </button>
+                          </TableHead>
+                          <TableHead>
+                            <button type="button" className="inline-flex items-center gap-1" onClick={() => handleSort('name')}>
+                              Process {sortIcon('name')}
+                            </button>
+                          </TableHead>
+                          <TableHead>Endpoint</TableHead>
+                          <TableHead>
+                            <button type="button" className="inline-flex items-center gap-1" onClick={() => handleSort('cpu_percent')}>
+                              CPU {sortIcon('cpu_percent')}
+                            </button>
+                          </TableHead>
+                          <TableHead>
+                            <button type="button" className="inline-flex items-center gap-1" onClick={() => handleSort('memory_percent')}>
+                              Memory {sortIcon('memory_percent')}
+                            </button>
+                          </TableHead>
+                          <TableHead>User</TableHead>
+                          <TableHead>Started</TableHead>
+                          <TableHead>Command line</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {processes.map((process) => (
+                          <TableRow key={process.id}>
+                            <TableCell className="font-mono text-xs">
+                              {process.pid}
+                              <span className="block text-muted-foreground">PPID {process.ppid}</span>
+                            </TableCell>
+                            <TableCell>
+                              <Link to={`/process-explorer?process=${process.id}`} className="font-medium hover:text-primary hover:underline">
+                                {process.name}
+                              </Link>
+                              {process.integrity_level && (
+                                <Badge className="badge-info ml-2 align-middle">{process.integrity_level}</Badge>
+                              )}
+                            </TableCell>
+                            <TableCell className="font-mono text-xs">{process.agent_hostname ?? process.agent_id.slice(0, 8)}</TableCell>
+                            <TableCell className="text-sm">{typeof process.cpu_percent === 'number' ? `${process.cpu_percent.toFixed(1)}%` : '—'}</TableCell>
+                            <TableCell className="text-sm">
+                              {typeof process.memory_rss_mb === 'number' ? `${process.memory_rss_mb.toFixed(1)} MB` : '—'}
+                              {typeof process.memory_percent === 'number' && (
+                                <span className="block text-xs text-muted-foreground">{process.memory_percent.toFixed(1)}%</span>
+                              )}
+                            </TableCell>
+                            <TableCell className="max-w-[160px] truncate text-sm" title={process.username ?? undefined}>
+                              {process.username ?? '—'}
+                            </TableCell>
+                            <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                              {process.create_time ? formatDate(process.create_time) : '—'}
+                            </TableCell>
+                            <TableCell className="max-w-[340px]">
+                              <code className="block truncate text-xs text-muted-foreground" title={process.cmdline ?? undefined}>
+                                {process.cmdline ?? '—'}
+                              </code>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                  <div className="mt-4 flex flex-col gap-3 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+                    <p>
+                      Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, result?.total ?? 0)} of {result?.total ?? 0}
+                      {processesQuery.isFetching && ' · refreshing…'}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" size="sm" onClick={() => setPage((value) => Math.max(1, value - 1))} disabled={page === 1 || processesQuery.isFetching}>
+                        Previous
+                      </Button>
+                      <span className="text-xs">Page {page} of {result?.total_pages ?? 1}</span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setPage((value) => value + 1)}
+                        disabled={page >= (result?.total_pages ?? 1) || processesQuery.isFetching}
+                      >
+                        Next
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </>
+          )}
         </CardContent>
       </Card>
     </div>

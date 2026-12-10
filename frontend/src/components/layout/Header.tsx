@@ -1,25 +1,110 @@
-import { Menu, Bell, Shield, LogOut, User, Settings, Moon, Sun } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import {
+  AlertTriangle,
+  Bell,
+  Bot,
+  Cpu,
+  Loader2,
+  Menu,
+  Moon,
+  Search,
+  Server,
+  ServerCog,
+  Settings,
+  Shield,
+  Sun,
+  User,
+  Wifi,
+  WifiOff,
+} from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import api from '@lib/api'
+import { asArray, formatRelative, getApiError } from '@lib/api-contracts'
 import { useAuthStore } from '@hooks/useAuthStore'
 import { useThemeStore } from '@hooks/useThemeStore'
+import { Button } from '@components/ui/button'
+import { SeverityBadge } from '@components/StatusBadge'
+import { cn } from '@lib/utils'
 
-export function Header() {
+interface Organization {
+  id: string
+  name: string
+  role: string
+}
+
+interface AlertSummary {
+  id: string
+  summary: string
+  severity: string
+  status: string
+  agent_hostname?: string | null
+  created_at: string
+}
+
+interface AgentSummary {
+  id: string
+  hostname: string
+  status: string
+}
+
+interface ProcessSummary {
+  id: string
+  name: string
+  pid: number
+  agent_hostname: string | null
+}
+
+interface ServiceSummary {
+  id: string
+  name: string
+  display_name: string | null
+  agent_hostname: string | null
+}
+
+function useDebounced<T>(value: T, delay = 250): T {
+  const [debounced, setDebounced] = useState(value)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(value), delay)
+    return () => window.clearTimeout(timer)
+  }, [value, delay])
+  return debounced
+}
+
+export function Header({
+  collapsed,
+  onToggleSidebar,
+  onOpenMobileSidebar,
+}: {
+  collapsed: boolean
+  onToggleSidebar: () => void
+  onOpenMobileSidebar: () => void
+}) {
   const [showUserMenu, setShowUserMenu] = useState(false)
-  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [showNotifications, setShowNotifications] = useState(false)
+  const [searchTerm, setSearchTerm] = useState('')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const searchRef = useRef<HTMLDivElement>(null)
   const navigate = useNavigate()
   const { user, logout } = useAuthStore()
-  const { isAuthenticated, selectedOrganizationId, setSelectedOrganizationId } = useAuthStore()
+  const isAuthenticated = useAuthStore((state) => state.isAuthenticated)
+  const selectedOrganizationId = useAuthStore((state) => state.selectedOrganizationId)
+  const setSelectedOrganizationId = useAuthStore((state) => state.setSelectedOrganizationId)
   const queryClient = useQueryClient()
-  const { theme, toggleTheme } = useThemeStore()
+  const { theme, setTheme, resolvedTheme } = useThemeStore()
+  const debouncedSearch = useDebounced(searchTerm.trim(), 300)
+  const searchEnabled = isAuthenticated && searchOpen && debouncedSearch.length >= 2
+
   const organizationsQuery = useQuery({
     queryKey: ['organizations'],
-    queryFn: async () => (await api.get<Array<{ id: string; name: string; role: string }>>('/api/v1/organizations')).data,
+    queryFn: async () => (await api.get<Organization[]>('/api/v1/organizations')).data,
     enabled: isAuthenticated,
   })
-  const organizations = organizationsQuery.data ?? []
+  const organizations = useMemo(
+    () => organizationsQuery.data ?? [],
+    [organizationsQuery.data]
+  )
+
   // Safety net for selections that became invalid after login (membership revoked,
   // organization deactivated, or a stale value restored from storage). The login flow
   // already resolves a valid tenant, so this only fires when the server disagrees.
@@ -41,115 +126,391 @@ export function Header() {
     }
   }, [organizationsQuery.isLoading, organizations, selectedOrganizationId, setSelectedOrganizationId, queryClient])
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSearchOpen(false)
+        setShowNotifications(false)
+        setShowUserMenu(false)
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        searchRef.current?.querySelector('input')?.focus()
+        setSearchOpen(true)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const healthQuery = useQuery({
+    queryKey: ['system', 'health'],
+    queryFn: async () => (await api.get<{ status: string; version?: string; timestamp?: string }>('/health')).data,
+    enabled: isAuthenticated,
+    refetchInterval: 30_000,
+    retry: 1,
+  })
+
+  const readinessQuery = useQuery({
+    queryKey: ['system', 'ready'],
+    queryFn: async () => (await api.get<{ status: string }>('/ready')).data,
+    enabled: isAuthenticated,
+    refetchInterval: 30_000,
+    retry: 0,
+  })
+
+  const backendStatus: 'checking' | 'online' | 'degraded' | 'offline' = healthQuery.isLoading
+    ? 'checking'
+    : healthQuery.isError
+      ? 'offline'
+      : readinessQuery.isError
+        ? 'degraded'
+        : readinessQuery.isSuccess
+          ? 'online'
+          : 'checking'
+
+  const notificationsQuery = useQuery({
+    queryKey: ['alerts', 'notifications'],
+    queryFn: async () => asArray<AlertSummary>((await api.get('/api/v1/alerts?limit=50&sort=created_at&order=desc')).data),
+    enabled: isAuthenticated,
+    refetchInterval: 30_000,
+  })
+  const notifications = useMemo(
+    () =>
+      (notificationsQuery.data ?? [])
+        .filter((alert) => alert.status === 'new' && (alert.severity === 'critical' || alert.severity === 'high'))
+        .slice(0, 8),
+    [notificationsQuery.data],
+  )
+
+  const alertsSearch = useQuery({
+    queryKey: ['global-search', 'alerts', debouncedSearch],
+    queryFn: async () => asArray<AlertSummary>((await api.get(`/api/v1/alerts?search=${encodeURIComponent(debouncedSearch)}&limit=5`)).data),
+    enabled: searchEnabled,
+  })
+  const agentsSearch = useQuery({
+    queryKey: ['global-search', 'agents', debouncedSearch],
+    queryFn: async () => {
+      const payload = (await api.get(`/api/v1/agents?search=${encodeURIComponent(debouncedSearch)}&limit=5`)).data
+      return asArray<AgentSummary>(payload)
+    },
+    enabled: searchEnabled,
+  })
+  const processesSearch = useQuery({
+    queryKey: ['global-search', 'processes', debouncedSearch],
+    queryFn: async () => {
+      const payload = (await api.get(`/api/v1/telemetry/processes?search=${encodeURIComponent(debouncedSearch)}&limit=5`)).data
+      return asArray<ProcessSummary>(payload)
+    },
+    enabled: searchEnabled,
+  })
+  const servicesSearch = useQuery({
+    queryKey: ['global-search', 'services', debouncedSearch],
+    queryFn: async () => {
+      const payload = (await api.get(`/api/v1/telemetry/services?name=${encodeURIComponent(debouncedSearch)}&limit=5`)).data
+      return asArray<ServiceSummary>(payload)
+    },
+    enabled: searchEnabled,
+  })
+
+  const searchLoading =
+    searchEnabled && (alertsSearch.isFetching || agentsSearch.isFetching || processesSearch.isFetching || servicesSearch.isFetching)
+  const searchFailed = searchEnabled && alertsSearch.isError && agentsSearch.isError && processesSearch.isError && servicesSearch.isError
+  const hasSearchResults =
+    (alertsSearch.data?.length ?? 0) + (agentsSearch.data?.length ?? 0) + (processesSearch.data?.length ?? 0) + (servicesSearch.data?.length ?? 0) > 0
+
+  const goTo = (path: string) => {
+    setSearchOpen(false)
+    setShowNotifications(false)
+    setSearchTerm('')
+    navigate(path)
+  }
+
+  const statusMeta = {
+    checking: { label: 'Checking API', className: 'text-muted-foreground', dot: 'bg-muted-foreground' },
+    online: { label: 'API connected', className: 'text-emerald-600 dark:text-emerald-400', dot: 'bg-emerald-500' },
+    degraded: { label: 'API degraded', className: 'text-amber-600 dark:text-amber-400', dot: 'bg-amber-500' },
+    offline: { label: 'API unavailable', className: 'text-red-600 dark:text-red-400', dot: 'bg-red-500' },
+  }[backendStatus]
+
   return (
-    <header className="flex h-16 items-center gap-4 border-b bg-card px-4 shadow-sm">
-      {/* Mobile sidebar toggle */}
-      <button
-        onClick={() => setSidebarOpen(!sidebarOpen)}
-        className="md:hidden inline-flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        aria-label="Toggle sidebar"
+    <header className="flex h-16 shrink-0 items-center gap-3 border-b bg-card px-3 md:px-4">
+      <Button
+        variant="ghost"
+        size="icon"
+        className="md:hidden"
+        onClick={onOpenMobileSidebar}
+        aria-label="Open navigation"
       >
         <Menu className="h-5 w-5" />
-      </button>
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon"
+        className="hidden md:inline-flex"
+        onClick={onToggleSidebar}
+        aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+      >
+        <Menu className="h-5 w-5" />
+      </Button>
 
-      {/* Logo/Title */}
-      <div className="flex items-center gap-2 md:hidden">
-        <Shield className="h-6 w-6 text-primary" />
-        <span className="font-semibold text-lg">SentinelWatch</span>
+      <div className="hidden items-center gap-2 md:flex lg:hidden">
+        <Shield className="h-5 w-5 text-primary" aria-hidden="true" />
+        <span className="font-semibold">SentinelWatch</span>
       </div>
 
-      {/* Search (placeholder) */}
-      <div className="hidden md:flex md:flex-1 md:max-w-md">
-        <div className="relative w-full">
-          <input
-            type="search"
-            placeholder="Search agents, processes, alerts..."
-            className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 pl-10"
-          />
-          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">
-            <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-            </svg>
-          </span>
-        </div>
-      </div>
+      {/* Global search */}
+      <div className="relative flex-1 md:max-w-xl" ref={searchRef}>
+        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+        <input
+          type="search"
+          role="combobox"
+          aria-expanded={searchOpen && debouncedSearch.length >= 2}
+          aria-controls="global-search-results"
+          aria-label="Global search"
+          placeholder="Search endpoints, alerts, processes, services…"
+          value={searchTerm}
+          onChange={(event) => {
+            setSearchTerm(event.target.value)
+            setSearchOpen(true)
+          }}
+          onFocus={() => setSearchOpen(true)}
+          className="h-10 w-full rounded-md border border-input bg-background pl-10 pr-16 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        />
+        <kbd className="pointer-events-none absolute right-3 top-1/2 hidden -translate-y-1/2 rounded border bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground sm:block">
+          Ctrl K
+        </kbd>
 
-      {/* Desktop logo */}
-      <div className="hidden md:flex items-center gap-2">
-        <Shield className="h-6 w-6 text-primary" />
-        <span className="font-semibold text-lg">SentinelWatch</span>
-      </div>
+        {searchOpen && debouncedSearch.length >= 2 && (
+          <>
+            <button
+              type="button"
+              className="fixed inset-0 z-30 cursor-default"
+              aria-hidden="true"
+              tabIndex={-1}
+              onClick={() => setSearchOpen(false)}
+            />
+            <div
+              id="global-search-results"
+              role="listbox"
+              className="absolute left-0 right-0 top-12 z-40 max-h-[70vh] overflow-y-auto rounded-md border bg-popover p-2 shadow-lg"
+            >
+              {searchLoading && (
+                <div className="flex items-center gap-2 px-3 py-4 text-sm text-muted-foreground">
+                  <Loader2 className="h-4 w-4 animate-spin" /> Searching…
+                </div>
+              )}
+              {searchFailed && !searchLoading && (
+                <p className="px-3 py-4 text-sm text-destructive">Search is unavailable. {getApiError(alertsSearch.error)}</p>
+              )}
+              {!searchLoading && !searchFailed && !hasSearchResults && (
+                <p className="px-3 py-4 text-sm text-muted-foreground">No matches for “{debouncedSearch}”.</p>
+              )}
 
-      {/* Right side actions */}
-      <div className="flex flex-1 items-center justify-end gap-2">
-        {organizations.length > 1 && (
-          <label className="sr-only" htmlFor="organization-select">Organization</label>
+              {(alertsSearch.data?.length ?? 0) > 0 && (
+                <SearchGroup label="Alerts" icon={<AlertTriangle className="h-3.5 w-3.5" />}>
+                  {alertsSearch.data!.map((alert) => (
+                    <SearchResult key={alert.id} onClick={() => goTo(`/alert/${alert.id}`)}>
+                      <span className="min-w-0 flex-1 truncate">{alert.summary}</span>
+                      <SeverityBadge severity={alert.severity} className="shrink-0" />
+                    </SearchResult>
+                  ))}
+                </SearchGroup>
+              )}
+              {(agentsSearch.data?.length ?? 0) > 0 && (
+                <SearchGroup label="Endpoints" icon={<Server className="h-3.5 w-3.5" />}>
+                  {agentsSearch.data!.map((agent) => (
+                    <SearchResult key={agent.id} onClick={() => goTo(`/endpoints/${agent.id}`)}>
+                      <span className="min-w-0 flex-1 truncate font-mono text-xs">{agent.hostname}</span>
+                      <span className="text-xs capitalize text-muted-foreground">{agent.status}</span>
+                    </SearchResult>
+                  ))}
+                </SearchGroup>
+              )}
+              {(processesSearch.data?.length ?? 0) > 0 && (
+                <SearchGroup label="Processes" icon={<Cpu className="h-3.5 w-3.5" />}>
+                  {processesSearch.data!.map((process) => (
+                    <SearchResult key={process.id} onClick={() => goTo(`/process-explorer?process=${process.id}`)}>
+                      <span className="min-w-0 flex-1 truncate">
+                        <span className="font-mono text-xs">{process.name}</span>
+                        <span className="ml-2 text-xs text-muted-foreground">PID {process.pid} · {process.agent_hostname ?? 'unknown endpoint'}</span>
+                      </span>
+                    </SearchResult>
+                  ))}
+                </SearchGroup>
+              )}
+              {(servicesSearch.data?.length ?? 0) > 0 && (
+                <SearchGroup label="Services" icon={<ServerCog className="h-3.5 w-3.5" />}>
+                  {servicesSearch.data!.map((service) => (
+                    <SearchResult key={service.id} onClick={() => goTo(`/service/${service.id}`)}>
+                      <span className="min-w-0 flex-1 truncate">
+                        <span className="font-mono text-xs">{service.name}</span>
+                        <span className="ml-2 text-xs text-muted-foreground">{service.agent_hostname ?? 'unknown endpoint'}</span>
+                      </span>
+                    </SearchResult>
+                  ))}
+                </SearchGroup>
+              )}
+            </div>
+          </>
         )}
+      </div>
+
+      <div className="ml-auto flex items-center gap-1.5">
         {organizations.length > 1 && (
           <select
-            id="organization-select"
             aria-label="Organization"
             value={selectedOrganizationId ?? ''}
             onChange={(event) => {
               setSelectedOrganizationId(event.target.value || null)
               queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== 'organizations' })
             }}
-            className="h-9 max-w-48 rounded-md border border-input bg-background px-2 text-sm"
+            className="h-9 max-w-44 rounded-md border border-input bg-background px-2 text-sm"
           >
-            {organizations.map((organization) => <option key={organization.id} value={organization.id}>{organization.name}</option>)}
+            {organizations.map((organization) => (
+              <option key={organization.id} value={organization.id}>
+                {organization.name}
+              </option>
+            ))}
           </select>
         )}
-        {/* Notifications */}
-        <button className="relative inline-flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
-          <Bell className="h-5 w-5" />
-          <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-destructive" />
-        </button>
 
-        {/* Theme toggle */}
-        <button
-          onClick={toggleTheme}
-          className="inline-flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-          aria-label="Toggle theme"
+        <div
+          className={cn('hidden items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs lg:flex', statusMeta.className)}
+          title={`Backend: ${statusMeta.label}${healthQuery.data?.version ? ` · v${healthQuery.data.version}` : ''}`}
+          role="status"
         >
-          {theme === 'dark' ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
-        </button>
+          {backendStatus === 'offline' ? <WifiOff className="h-3.5 w-3.5" /> : <Wifi className="h-3.5 w-3.5" />}
+          <span className={cn('h-1.5 w-1.5 rounded-full', statusMeta.dot)} aria-hidden="true" />
+          <span>{statusMeta.label}</span>
+        </div>
+
+        {/* Notifications */}
+        <div className="relative">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="relative"
+            aria-label={`Notifications${notifications.length ? `, ${notifications.length} unread high severity` : ''}`}
+            aria-expanded={showNotifications}
+            onClick={() => setShowNotifications((value) => !value)}
+          >
+            <Bell className="h-5 w-5" />
+            {notifications.length > 0 && (
+              <span className="absolute right-1.5 top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-semibold text-destructive-foreground">
+                {notifications.length > 9 ? '9+' : notifications.length}
+              </span>
+            )}
+          </Button>
+          {showNotifications && (
+            <>
+              <button type="button" className="fixed inset-0 z-40 cursor-default" aria-hidden="true" tabIndex={-1} onClick={() => setShowNotifications(false)} />
+              <div className="absolute right-0 top-12 z-50 w-[min(24rem,calc(100vw-2rem))] rounded-md border bg-popover shadow-lg">
+                <div className="flex items-center justify-between border-b px-4 py-3">
+                  <div>
+                    <p className="text-sm font-semibold">Notifications</p>
+                    <p className="text-xs text-muted-foreground">New critical and high alerts</p>
+                  </div>
+                  <Button variant="ghost" size="sm" onClick={() => goTo('/alerts')}>
+                    View all
+                  </Button>
+                </div>
+                <div className="max-h-96 overflow-y-auto p-2">
+                  {notificationsQuery.isLoading && <p className="px-3 py-6 text-center text-sm text-muted-foreground">Loading alerts…</p>}
+                  {notificationsQuery.isError && (
+                    <p className="px-3 py-6 text-center text-sm text-destructive">Could not load alerts: {getApiError(notificationsQuery.error)}</p>
+                  )}
+                  {!notificationsQuery.isLoading && !notificationsQuery.isError && notifications.length === 0 && (
+                    <p className="px-3 py-6 text-center text-sm text-muted-foreground">No new critical or high alerts.</p>
+                  )}
+                  {notifications.map((alert) => (
+                    <button
+                      key={alert.id}
+                      type="button"
+                      onClick={() => goTo(`/alert/${alert.id}`)}
+                      className="flex w-full items-start gap-3 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-accent"
+                    >
+                      <AlertTriangle
+                        className={cn('mt-0.5 h-4 w-4 shrink-0', alert.severity === 'critical' ? 'text-red-500' : 'text-orange-500')}
+                        aria-hidden="true"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium">{alert.summary}</span>
+                        <span className="mt-0.5 block text-xs text-muted-foreground">
+                          {alert.agent_hostname ?? 'Unknown endpoint'} · {formatRelative(alert.created_at)}
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={() => setTheme(theme === 'dark' ? 'light' : theme === 'light' ? 'dark' : resolvedTheme === 'dark' ? 'light' : 'dark')}
+          aria-label={`Switch to ${resolvedTheme === 'dark' ? 'light' : 'dark'} theme`}
+          title={`Theme: ${theme}`}
+        >
+          {resolvedTheme === 'dark' ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
+        </Button>
 
         {/* User menu */}
         <div className="relative">
           <button
-            onClick={() => setShowUserMenu(!showUserMenu)}
-            className="flex h-10 w-10 items-center justify-center rounded-full bg-primary/10 text-primary transition-colors hover:bg-primary/20"
+            type="button"
+            onClick={() => setShowUserMenu((value) => !value)}
+            className="flex h-9 items-center gap-2 rounded-full border bg-background pl-1 pr-2.5 transition-colors hover:bg-accent"
             aria-label="User menu"
+            aria-expanded={showUserMenu}
           >
-            <User className="h-5 w-5" />
+            <span className="flex h-7 w-7 items-center justify-center rounded-full bg-primary/10 text-primary">
+              <User className="h-4 w-4" />
+            </span>
+            <span className="hidden max-w-28 truncate text-sm font-medium lg:block">{user?.username ?? 'Analyst'}</span>
           </button>
 
           {showUserMenu && (
             <>
-              <div
-                className="fixed inset-0 z-40"
-                onClick={() => setShowUserMenu(false)}
-                aria-hidden="true"
-              />
-              <div className="absolute right-0 mt-2 w-56 origin-top-right rounded-md bg-popover p-1 shadow-lg ring-1 ring-border z-50 animate-fade-in">
-                <div className="px-3 py-2 border-b">
-                  <p className="text-sm font-medium">{user?.full_name || user?.username}</p>
-                  <p className="text-xs text-muted-foreground">{user?.email}</p>
-                  <p className="text-xs text-muted-foreground capitalize">{user?.role}</p>
+              <button type="button" className="fixed inset-0 z-40 cursor-default" aria-hidden="true" tabIndex={-1} onClick={() => setShowUserMenu(false)} />
+              <div className="absolute right-0 top-12 z-50 w-60 rounded-md border bg-popover p-1 shadow-lg">
+                <div className="border-b px-3 py-2.5">
+                  <p className="truncate text-sm font-medium">{user?.full_name || user?.username}</p>
+                  <p className="truncate text-xs text-muted-foreground">{user?.email}</p>
+                  <p className="mt-0.5 text-xs capitalize text-muted-foreground">{user?.role} account</p>
                 </div>
                 <button
-                  onClick={() => { navigate('/settings'); setShowUserMenu(false); }}
+                  type="button"
+                  onClick={() => {
+                    setShowUserMenu(false)
+                    navigate('/settings')
+                  }}
                   className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                 >
-                  <Settings className="h-4 w-4" />
-                  Settings
+                  <Settings className="h-4 w-4" /> Settings
                 </button>
                 <button
-                  onClick={() => { logout(); setShowUserMenu(false); }}
+                  type="button"
+                  onClick={() => {
+                    setShowUserMenu(false)
+                    navigate('/ai-investigation')
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <Bot className="h-4 w-4" /> AI Investigation
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowUserMenu(false)
+                    void logout()
+                  }}
                   className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-destructive transition-colors hover:bg-accent"
                 >
-                  <LogOut className="h-4 w-4" />
-                  Sign out
+                  <span className="h-4 w-4" aria-hidden="true">⎋</span> Sign out
                 </button>
               </div>
             </>
@@ -157,5 +518,31 @@ export function Header() {
         </div>
       </div>
     </header>
+  )
+}
+
+function SearchGroup({ label, icon, children }: { label: string; icon: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <div className="mb-1 last:mb-0">
+      <p className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+        {icon}
+        {label}
+      </p>
+      <div>{children}</div>
+    </div>
+  )
+}
+
+function SearchResult({ children, onClick }: { children: React.ReactNode; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      role="option"
+      aria-selected="false"
+      onClick={onClick}
+      className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm transition-colors hover:bg-accent"
+    >
+      {children}
+    </button>
   )
 }
