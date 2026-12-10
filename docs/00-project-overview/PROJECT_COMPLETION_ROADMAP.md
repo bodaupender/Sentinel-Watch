@@ -158,7 +158,7 @@ Deliverables completed:
 | 8.3 | Add CODE_OF_CONDUCT.md (Contributor Covenant) | 30m | `CODE_OF_CONDUCT.md` |
 | 8.4 | Add API changelog (`docs/CHANGELOG.md`) capturing current version milestones | 1h | `docs/CHANGELOG.md` |
 | 8.5 | Expand threat model to cover agent compromise, insider analyst, config tampering | 1d | `docs/threat-model.md` |
-| 8.6 | Generate Postman collection from OpenAPI spec | 2h | `scripts/generate-postman.py` |
+| 8.6 | Generate Postman collection from OpenAPI spec | 2h | Planned (not implemented yet) |
 | 8.7 | Draft `docker-compose.yml` (backend + sqlite volume) | 1d | `docker-compose.yml` |
 | 8.8 | Final GitHub repo cleanup: remove .env, __pycache__, venv references from gitignore sanity check | 1h | `.gitignore` verification |
 

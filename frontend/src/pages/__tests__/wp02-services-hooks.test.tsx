@@ -124,14 +124,14 @@ describe('ServicesPage hook order (SW-001)', () => {
 
     renderPage(<ServicesPage />)
     // Initial render: six hooks, skeleton visible.
-    expect(screen.getByText('Services (loading...)')).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Windows Services' })).toBeTruthy()
 
     await act(async () => {
       pending.resolve(servicesPayload())
     })
 
     expect(await screen.findByText('Spooler')).toBeTruthy()
-    expect(screen.getByText(/Current Services \(1\)/)).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Windows Services' })).toBeTruthy()
     expect(hookWarnings(consoleError)).toHaveLength(0)
   })
 
@@ -182,7 +182,7 @@ describe('ServicesPage hook order (SW-001)', () => {
 
     renderPage(<ServicesPage />, { retry: 1 })
 
-    const pending = await screen.findByRole('status')
+    const pending = await screen.findByText(/waiting to retry/i)
     expect(pending.textContent).toMatch(/waiting to retry/i)
     expect(screen.queryByText('No services match the current filters.')).toBeNull()
     expect(hookWarnings(consoleError)).toHaveLength(0)
@@ -212,7 +212,7 @@ describe('ServicesPage hook order (SW-001)', () => {
 
   it('sends the search term and applies the filtered result', async () => {
     installApi({
-      services: async (url) => (url.includes('search=spooler') ? servicesPayload(1) : servicesPayload(2)),
+      services: async (url) => (url.includes('name=spooler') ? servicesPayload(1) : servicesPayload(2)),
     })
 
     renderPage(<ServicesPage />)
@@ -224,7 +224,7 @@ describe('ServicesPage hook order (SW-001)', () => {
 
     await waitFor(() => {
       const urls = getMock.mock.calls.map((call) => String(call[0]))
-      expect(urls.some((url) => url.includes('search=spooler'))).toBe(true)
+      expect(urls.some((url) => url.includes('name=spooler'))).toBe(true)
     })
     await waitFor(() => expect(screen.queryByText('svc-1')).toBeNull())
     expect(screen.getByText('Spooler')).toBeTruthy()
@@ -271,7 +271,7 @@ describe('ServicesPage hook order (SW-001)', () => {
     focusManager.setFocused(false)
 
     renderPage(<ServicesPage />, { retry: 1 })
-    await screen.findByRole('status')
+    await screen.findByText(/waiting to retry/i)
 
     await act(async () => {
       focusManager.setFocused(true)

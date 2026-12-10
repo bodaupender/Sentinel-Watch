@@ -141,14 +141,14 @@ describe('dashboard to alerts journey', () => {
 
     renderAt(<App />, '/')
 
-    expect(await screen.findByRole('heading', { name: 'Dashboard' })).toBeTruthy()
-    expect(screen.getByText('Enrolled Endpoints')).toBeTruthy()
+    expect(await screen.findByRole('heading', { name: 'Security Operations Dashboard' })).toBeTruthy()
+    expect(screen.getByText('Registered endpoints')).toBeTruthy()
     await waitFor(() => expect(document.body.textContent).toContain(alertSummary.summary))
 
-    fireEvent.click(screen.getByRole('link', { name: /view all/i }))
+    fireEvent.click(screen.getByRole('link', { name: /all alerts/i }))
 
     expect(await screen.findByRole('heading', { name: 'Alerts' })).toBeTruthy()
-    expect(screen.getByText('Triage and investigate security alerts')).toBeTruthy()
+    expect(screen.getByText('Triage detections, assign investigation work and record dispositions.')).toBeTruthy()
     // The destination route actually loads its own data (the list UI is covered in WP-01).
     expect(getMock.mock.calls.some((call) => String(call[0]).startsWith('/api/v1/alerts'))).toBe(true)
     expect(screen.getByText('Shell nav')).toBeTruthy()
@@ -253,6 +253,7 @@ describe('detection rules', () => {
 
     renderAt(<DetectionRulesPage />)
 
+    fireEvent.mouseDown(screen.getByRole('tab', { name: /Custom rules/ }), { button: 0 })
     expect((await screen.findAllByText('Suspicious PowerShell')).length).toBeGreaterThan(0)
     expect(screen.queryByRole('alert')).toBeNull()
   })

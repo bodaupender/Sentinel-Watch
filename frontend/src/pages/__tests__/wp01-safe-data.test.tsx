@@ -67,7 +67,7 @@ vi.mock('@pages/LoginPage', () => ({ LoginPage: () => <div>Login screen</div> })
 import api from '@lib/api'
 import { useAuthStore } from '@hooks/useAuthStore'
 import App from '@/App'
-import { AgentsPage } from '@pages/AgentsPage'
+import { EndpointManagementPage } from '@pages/EndpointManagementPage'
 import { AlertsPage } from '@pages/AlertsPage'
 import { AuditPage } from '@pages/AuditPage'
 
@@ -176,9 +176,9 @@ function renderPage(ui: ReactElement, options?: { retry?: number; retryDelay?: n
 }
 
 const pages = [
-  { name: 'agents', Component: AgentsPage, payload: agentsPayload, empty: 'No agents found', populated: 'host-alpha', resource: /agents/i },
-  { name: 'alerts', Component: AlertsPage, payload: alertsPayload, empty: 'No alerts found', populated: 'Suspicious LSASS access', resource: /alerts/i },
-  { name: 'audit', Component: AuditPage, payload: auditPayload, empty: 'No audit entries found', populated: 'soc.analyst', resource: /audit log/i },
+  { name: 'endpoints', Component: EndpointManagementPage, payload: agentsPayload, empty: 'No endpoints enrolled', populated: 'host-alpha', resource: /agents/i },
+  { name: 'alerts', Component: AlertsPage, payload: alertsPayload, empty: 'No alerts yet', populated: 'Suspicious LSASS access', resource: /alerts/i },
+  { name: 'audit', Component: AuditPage, payload: auditPayload, empty: 'No audit entries match', populated: 'soc.analyst', resource: /audit log/i },
 ]
 
 beforeEach(() => {
@@ -213,7 +213,7 @@ describe.each(pages)('/$name', ({ Component, payload, empty, populated, resource
 
     renderPage(<Component />, { retry: 1 })
 
-    const pending = await screen.findByRole('status')
+    const pending = await screen.findByText(/waiting to retry/i)
     expect(pending.textContent).toMatch(/waiting to retry/i)
     expect(screen.queryByText(empty)).toBeNull()
   })
@@ -223,7 +223,7 @@ describe.each(pages)('/$name', ({ Component, payload, empty, populated, resource
     focusManager.setFocused(false)
 
     renderPage(<Component />, { retry: 1 })
-    await screen.findByRole('status')
+    await screen.findByText(/waiting to retry/i)
 
     await act(async () => {
       focusManager.setFocused(true)
@@ -257,20 +257,20 @@ describe('query paused while offline', () => {
   it('never fetches and shows the waiting state instead of an empty table', async () => {
     onlineManager.setOnline(false)
 
-    renderPage(<AgentsPage />)
+    renderPage(<EndpointManagementPage />)
 
-    const pending = await screen.findByRole('status')
+    const pending = await screen.findByText(/waiting to retry/i)
     expect(pending.textContent).toMatch(/waiting to retry/i)
     expect(getMock).not.toHaveBeenCalled()
-    expect(screen.queryByText('No agents found')).toBeNull()
+    expect(screen.queryByText('No endpoints enrolled')).toBeNull()
   })
 
   it('recovers with a manual retry once the browser is online', async () => {
     onlineManager.setOnline(false)
     getMock.mockResolvedValue({ data: agentsPayload() })
 
-    renderPage(<AgentsPage />)
-    await screen.findByRole('status')
+    renderPage(<EndpointManagementPage />)
+    await screen.findByText(/waiting to retry/i)
 
     await act(async () => {
       onlineManager.setOnline(true)
@@ -319,5 +319,27 @@ describe('authentication and shell are preserved', () => {
     expect(await screen.findByRole('heading', { name: 'Audit Log' })).toBeTruthy()
     expect(screen.getByText('Shell nav')).toBeTruthy()
     expect(screen.queryByRole('link', { name: /back to dashboard/i })).toBeNull()
+  })
+})
+
+describe('endpoint unenrollment', () => {
+  it('requires confirmation and calls the backend only after confirmation', async () => {
+    const deleteMock = vi.mocked(api.delete)
+    getMock.mockResolvedValue({ data: agentsPayload() })
+    deleteMock.mockResolvedValue({ data: null })
+
+    renderPage(<EndpointManagementPage />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Unenroll host-alpha' }))
+    expect(await screen.findByRole('heading', { name: 'Unenroll this endpoint?' })).toBeTruthy()
+    expect(screen.getByText(/existing alerts and telemetry are retained/i)).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(deleteMock).not.toHaveBeenCalled()
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unenroll host-alpha' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Unenroll endpoint' }))
+    await waitFor(() => expect(deleteMock).toHaveBeenCalledWith('/api/v1/agents/agent-0'))
   })
 })

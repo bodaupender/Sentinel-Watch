@@ -18,7 +18,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 from pydantic import BaseModel
 
-from jose import jwt, JWTError
+import jwt
+from jwt.exceptions import PyJWTError
 
 from ..config import get_config
 
@@ -114,7 +115,7 @@ def decode_token(token: str, *, expected_type: str) -> Dict[str, Any]:
             issuer=config.auth.jwt_issuer,
             options={"require_exp": True, "require_iat": True, "require_sub": True},
         )
-    except JWTError as exc:
+    except PyJWTError as exc:
         raise InvalidTokenError("Invalid token") from exc
 
     if payload.get("type") != expected_type:

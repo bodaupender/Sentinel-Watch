@@ -288,7 +288,7 @@ afterEach(() => {
  * while the query is paused; `resource` names the data in the paused copy.
  */
 const pausedPages = [
-  { name: 'processes', Component: ProcessesPage, empty: 'No processes found' },
+  { name: 'processes', Component: ProcessesPage, empty: 'No processes match these filters' },
   { name: 'windows events', Component: WindowsEventsPage, empty: 'No events found' },
   { name: 'process explorer', Component: ProcessExplorerPage, empty: 'No processes match the current filters.' },
   { name: 'endpoints', Component: EndpointManagementPage, empty: 'No agents found' },
@@ -338,9 +338,9 @@ describe('dashboard in a background tab', () => {
       onlineManager.setOnline(true)
     })
 
-    expect(await screen.findByText('Overview of your SentinelWatch deployment')).toBeTruthy()
+    expect(await screen.findByText('Current endpoint posture and detection activity for the selected period.')).toBeTruthy()
     await waitFor(() => expect(screen.queryByText('Waiting to retry')).toBeNull())
-    expect(screen.queryByText('No alerts yet')).toBeTruthy()
+    expect(screen.queryByText('No alerts in this period')).toBeTruthy()
   })
 })
 
@@ -360,7 +360,7 @@ describe('foreground behaviour is preserved', () => {
 
     renderPage(<ProcessesPage />)
 
-    expect(await screen.findByText('No processes found')).toBeTruthy()
+    expect(await screen.findByText('No processes match these filters')).toBeTruthy()
     expect(screen.queryByRole('status')).toBeNull()
     expect(screen.queryByRole('alert')).toBeNull()
   })
@@ -374,7 +374,7 @@ describe('foreground behaviour is preserved', () => {
     expect(alert.textContent).toContain('Request failed')
     expect(alert.textContent).toMatch(/processes/i)
     expect(screen.getByRole('button', { name: /retry/i })).toBeTruthy()
-    expect(screen.queryByText('No processes found')).toBeNull()
+    expect(screen.queryByText('No processes match these filters')).toBeNull()
   })
 
   it('preserves 403 handling without a retry storm', async () => {
@@ -498,7 +498,7 @@ describe('reports and rules keep their real states', () => {
 
     renderPage(<ReportsPage />)
 
-    expect(await screen.findByText('Total Alerts')).toBeTruthy()
+    expect(await screen.findByText('Total alerts')).toBeTruthy()
     expect(screen.queryByRole('status')).toBeNull()
   })
 
@@ -509,6 +509,7 @@ describe('reports and rules keep their real states', () => {
 
     renderPage(<DetectionRulesPage />)
 
+    fireEvent.mouseDown(screen.getByRole('tab', { name: /Custom rules/ }), { button: 0 })
     expect(await screen.findByText('suspicious_lsass')).toBeTruthy()
     expect(screen.queryByRole('status')).toBeNull()
   })

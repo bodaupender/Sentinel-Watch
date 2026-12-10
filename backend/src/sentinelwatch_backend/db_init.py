@@ -55,6 +55,11 @@ def _build_alembic_cfg(database_url: str) -> AlembicConfig:
     """Build an Alembic config with the given database URL, anchored at
     ``_PROJECT_ROOT`` so that scripts_location resolves correctly."""
     cfg = AlembicConfig(_PROJECT_ROOT / "alembic.ini")
+    # ``script_location = alembic`` in alembic.ini is relative. Resolve it
+    # explicitly so migration checks also work when called from the repo root
+    # or another process working directory.
+    cfg.set_main_option("script_location", str(_PROJECT_ROOT / "alembic"))
+    cfg.set_main_option("prepend_sys_path", str(_PROJECT_ROOT))
     cfg.set_main_option("sqlalchemy.url", database_url)
     # env.py prefers this explicit value over the application configuration.
     cfg.attributes["sqlalchemy_url"] = database_url
@@ -139,12 +144,13 @@ def get_environment_database_path(config) -> Path:
 
 
 async def check_database_exists() -> bool:
-    """Check if database file exists and has tables."""
+    """Check whether the configured database is available for startup."""
     config = get_config()
-    db_file = _resolve_sqlite_path(config.database.url)
 
     if "sqlite" not in config.database.url:
         return True
+
+    db_file = _resolve_sqlite_path(config.database.url)
 
     if not db_file.exists():
         return False
@@ -203,9 +209,11 @@ async def initialize_database_safe(
 
     db_exists = await check_database_exists()
 
-    # Ensure the data directory exists before attempting any operation.
-    db_file = _resolve_sqlite_path(config.database.url)
-    _ensure_data_dir(db_file)
+    # Only SQLite URLs identify a local file path. Treating a PostgreSQL URL as
+    # a SQLite path creates an invalid directory and prevents application startup.
+    if "sqlite" in config.database.url:
+        db_file = _resolve_sqlite_path(config.database.url)
+        _ensure_data_dir(db_file)
 
     pending = migrations_pending(config.database.url)
 

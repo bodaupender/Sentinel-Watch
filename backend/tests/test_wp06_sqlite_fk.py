@@ -31,7 +31,7 @@ async def test_application_engine_enables_foreign_keys(tmp_path):
         BackendConfig(
             database={"url": f"sqlite+aiosqlite:///{tmp_path / 'app-fk.db'}"},
             server={"debug": True},
-            auth={"jwt_secret": "wp06-fk-secret-key-at-least-32-chars-ok"},
+            auth={"jwt_secret": "test-only-jwt-secret-not-for-production-2026"},
         )
     )
     await close_database()

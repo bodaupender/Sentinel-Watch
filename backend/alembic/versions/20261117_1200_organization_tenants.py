@@ -44,11 +44,13 @@ def upgrade() -> None:
     op.create_index("ix_organization_memberships_user_id", "organization_memberships", ["user_id"])
     op.create_index("ix_membership_user_org", "organization_memberships", ["user_id", "organization_id"])
 
+    # Let the database apply the enum-typed server default. Binding plain text
+    # works with SQLite but requires an explicit enum cast with PostgreSQL.
     op.execute(
         sa.text(
-            "INSERT INTO organizations (id, name, slug, status, created_at, updated_at) "
-            "VALUES (:id, :name, :slug, :status, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
-        ).bindparams(id=LEGACY_ORGANIZATION_ID, name="Legacy Organization", slug="legacy", status="active")
+            "INSERT INTO organizations (id, name, slug, created_at, updated_at) "
+            "VALUES (:id, :name, :slug, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        ).bindparams(id=LEGACY_ORGANIZATION_ID, name="Legacy Organization", slug="legacy")
     )
     op.add_column(
         "audit_log",
@@ -130,10 +132,15 @@ def upgrade() -> None:
         role = "owner" if legacy_role == "admin" else legacy_role
         if role not in {"owner", "admin", "analyst", "viewer"}:
             role = "viewer"
+        role_expression = (
+            "CAST(:role AS organizationrole)"
+            if bind.dialect.name == "postgresql"
+            else ":role"
+        )
         bind.execute(
             sa.text(
                 "INSERT INTO organization_memberships (id, organization_id, user_id, role, created_at) "
-                "VALUES (:id, :organization_id, :user_id, :role, CURRENT_TIMESTAMP)"
+                f"VALUES (:id, :organization_id, :user_id, {role_expression}, CURRENT_TIMESTAMP)"
             ),
             {
                 "id": str(uuid.uuid4()),
@@ -156,6 +163,8 @@ def downgrade() -> None:
     with op.batch_alter_table("rules") as batch:
         batch.drop_constraint("fk_rules_organization_id_organizations", type_="foreignkey")
         batch.drop_column("organization_id")
+    # Restore the unique single-tenant index owned by the preceding revision.
+    op.create_index("ix_rules_name", "rules", ["name"], unique=True)
     op.drop_index("ix_audit_log_organization_id", table_name="audit_log")
     with op.batch_alter_table("audit_log") as batch:
         batch.drop_constraint("fk_audit_log_organization_id_organizations", type_="foreignkey")
@@ -176,3 +185,6 @@ def downgrade() -> None:
     op.drop_index("ix_organizations_status", table_name="organizations")
     op.drop_index("ix_organizations_slug", table_name="organizations")
     op.drop_table("organizations")
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("DROP TYPE IF EXISTS organizationrole")
+        op.execute("DROP TYPE IF EXISTS organizationstatus")

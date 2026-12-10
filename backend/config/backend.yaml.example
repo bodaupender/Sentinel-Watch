@@ -10,8 +10,9 @@ server:
   # Port to listen on
   port: 8001
 
-  # Enable debug mode (auto-reload, detailed errors)
-  debug: true
+  # Enable debug mode (auto-reload, detailed errors). true is for LOCAL DEVELOPMENT
+  # ONLY; staging and production must use false.
+  debug: false
 
   # Number of worker processes (for production, use gunicorn)
   workers: 1

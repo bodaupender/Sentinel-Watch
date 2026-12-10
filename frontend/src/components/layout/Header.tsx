@@ -391,7 +391,7 @@ export function Header({
             variant="ghost"
             size="icon"
             className="relative"
-            aria-label={`Notifications${notifications.length ? `, ${notifications.length} unread high severity` : ''}`}
+            aria-label={`Notifications${notifications.length ? `, ${notifications.length} new high or critical severity alerts` : ''}`}
             aria-expanded={showNotifications}
             onClick={() => setShowNotifications((value) => !value)}
           >

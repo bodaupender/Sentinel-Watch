@@ -28,7 +28,6 @@ from sentinelwatch_backend.models.agent import AgentStatus
 
 EVIDENCE_DIR = Path(__file__).resolve().parents[2] / "docs" / "phase8" / "wp-08-compression"
 WIRE_DIR = EVIDENCE_DIR / "wire"
-EVIDENCE_FILE = EVIDENCE_DIR / "backend-ingest.json"
 
 
 def _require(name: str) -> bytes:
@@ -90,17 +89,17 @@ def _headers(token: str) -> dict:
     return headers
 
 
-def _record(name: str, payload: dict) -> None:
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+def _record(output_dir: Path, name: str, payload: dict) -> None:
+    output_file = output_dir / "backend-ingest.json"
     evidence = {}
-    if EVIDENCE_FILE.exists():
-        evidence = json.loads(EVIDENCE_FILE.read_text())
+    if output_file.exists():
+        evidence = json.loads(output_file.read_text())
     evidence[name] = payload
-    EVIDENCE_FILE.write_text(json.dumps(evidence, indent=2) + "\n")
+    output_file.write_text(json.dumps(evidence, indent=2) + "\n")
 
 
 @pytest.mark.asyncio
-async def test_agent_wire_bytes_are_parsed_and_persisted(wire_client):
+async def test_agent_wire_bytes_are_parsed_and_persisted(wire_client, tmp_path: Path):
     client, token = wire_client
     body = _require("telemetry-request.bin")
     meta = json.loads((WIRE_DIR / "telemetry-request.meta.json").read_text())
@@ -121,7 +120,7 @@ async def test_agent_wire_bytes_are_parsed_and_persisted(wire_client):
     assert data["accepted"] == 3
     assert data["rejected"] == 0
 
-    _record(
+    _record(tmp_path,
         "small_batch",
         {
             "status": response.status_code,
@@ -135,7 +134,7 @@ async def test_agent_wire_bytes_are_parsed_and_persisted(wire_client):
 
 
 @pytest.mark.asyncio
-async def test_resending_the_identical_bytes_is_idempotent(wire_client):
+async def test_resending_the_identical_bytes_is_idempotent(wire_client, tmp_path: Path):
     client, token = wire_client
     body = _require("telemetry-request.bin")
 
@@ -150,7 +149,7 @@ async def test_resending_the_identical_bytes_is_idempotent(wire_client):
     assert payload["duplicates"] == 3
     assert payload["rejected"] == 0
 
-    _record(
+    _record(tmp_path,
         "duplicate_replay",
         {
             "identical_bytes": True,
@@ -161,7 +160,7 @@ async def test_resending_the_identical_bytes_is_idempotent(wire_client):
 
 
 @pytest.mark.asyncio
-async def test_large_agent_batch_is_ingested(wire_client):
+async def test_large_agent_batch_is_ingested(wire_client, tmp_path: Path):
     client, token = wire_client
     body = _require("telemetry-large-request.bin")
     sent = json.loads(body.decode("utf-8"))["batch"]
@@ -176,7 +175,7 @@ async def test_large_agent_batch_is_ingested(wire_client):
     assert data["received"] == 1000
     assert data["accepted"] == 1000
 
-    _record(
+    _record(tmp_path,
         "large_batch",
         {
             "status": response.status_code,
@@ -189,7 +188,7 @@ async def test_large_agent_batch_is_ingested(wire_client):
 
 
 @pytest.mark.asyncio
-async def test_content_encoding_zstd_is_rejected_not_misparsed(wire_client):
+async def test_content_encoding_zstd_is_rejected_not_misparsed(wire_client, tmp_path: Path):
     """The backend has no request decompression; mislabelled bytes must fail."""
     client, token = wire_client
     zstd_frame = b"\x28\xb5\x2f\xfd" + b"\x00" * 32
@@ -209,7 +208,7 @@ async def test_content_encoding_zstd_is_rejected_not_misparsed(wire_client):
     # it is refused, never silently misparsed as plain JSON.
     assert response.status_code in (400, 422), response.text
 
-    _record(
+    _record(tmp_path,
         "content_encoding_zstd",
         {
             "status": response.status_code,

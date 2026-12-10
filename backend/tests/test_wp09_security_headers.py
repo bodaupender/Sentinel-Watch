@@ -19,7 +19,7 @@ from sentinelwatch_backend.security.headers import (
     content_security_policy_for_path,
 )
 
-WP09_JWT_SECRET = "wp09-test-secret-key-0123456789abcdef"
+WP09_JWT_SECRET = "test-only-jwt-secret-not-for-production-2026"
 
 
 def make_config(*, debug: bool = True, tls: bool = False) -> BackendConfig:

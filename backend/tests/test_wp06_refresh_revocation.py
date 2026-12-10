@@ -24,7 +24,7 @@ from sentinelwatch_backend.main import create_app
 from sentinelwatch_backend.models import Organization, OrganizationMembership, OrganizationRole, User
 from sentinelwatch_backend.models.user import UserRole, UserStatus
 
-PASSWORD = "CorrectHorseBatteryStaple1"
+PASSWORD = "Unit-Test-Only-Password-2026!"
 USERNAME = "revocation-user"
 
 
@@ -33,7 +33,7 @@ async def revocation_env(tmp_path):
     config = BackendConfig(
         database={"url": f"sqlite+aiosqlite:///{tmp_path / 'wp06-revocation.db'}"},
         server={"debug": True},
-        auth={"jwt_secret": "wp06-revocation-secret-key-at-least-32"},
+        auth={"jwt_secret": "test-only-jwt-secret-not-for-production-2026"},
         rate_limiting={"enabled": False},
     )
     set_config(config)

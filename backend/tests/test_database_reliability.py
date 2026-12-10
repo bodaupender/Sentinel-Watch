@@ -483,6 +483,25 @@ class TestMigrationConsistency:
 
 
 class TestOperationalReliability:
+    async def test_postgresql_startup_does_not_resolve_a_sqlite_path(self, monkeypatch):
+        config = BackendConfig(
+            database={"url": "postgresql+asyncpg://user@localhost/sentinelwatch"},
+            server={"debug": True},
+        )
+        set_config(config)
+
+        def reject_sqlite_path(_url):
+            pytest.fail("PostgreSQL startup must not resolve a local SQLite file")
+
+        async def migrations_succeed(url):
+            assert url == config.database.url
+            return True
+
+        monkeypatch.setattr(db_init, "_resolve_sqlite_path", reject_sqlite_path)
+        monkeypatch.setattr(db_init, "_run_migrations_via_subprocess", migrations_succeed)
+
+        assert await db_init.initialize_database_safe(skip_backup=True) is True
+
     async def test_backup_and_restore_round_trip(self, tmp_path):
         db_path = tmp_path / "ops.db"
         config = BackendConfig(
