@@ -1,110 +1,204 @@
 import { NavLink, useLocation } from 'react-router-dom'
 import {
-  LayoutDashboard,
-  Server,
-  Cpu,
-  ServerCog,
   AlertTriangle,
-  FileCode,
-  FileText,
-  Settings,
+  BarChart3,
+  Bot,
   ChevronLeft,
   ChevronRight,
-  Shield,
-  Search,
-  Activity,
+  Cpu,
+  FileCode2,
+  KeyRound,
+  LayoutDashboard,
   Network,
-  BarChart,
-  Bot,
+  ScrollText,
+  Search,
+  Server,
+  ServerCog,
+  Settings,
+  Shield,
+  ShieldCheck,
+  X,
 } from 'lucide-react'
-import { useState } from 'react'
 import { cn } from '@lib/utils'
 
-const navigation = [
-  { name: 'Dashboard', href: '/', icon: LayoutDashboard },
-  { name: 'Endpoints', href: '/endpoints', icon: Server },
-  { name: 'Agents', href: '/agents', icon: Activity },
-  { name: 'Processes', href: '/processes', icon: Cpu },
-  { name: 'Process Explorer', href: '/process-explorer', icon: Search },
-  { name: 'Services', href: '/services', icon: ServerCog },
-  { name: 'Alerts', href: '/alerts', icon: AlertTriangle },
-  { name: 'AI Investigation', href: '/ai-investigation', icon: Bot },
-  { name: 'Windows Events', href: '/windows-events', icon: Network },
-  { name: 'Detection Rules', href: '/rules', icon: FileCode },
-  { name: 'Reports', href: '/reports', icon: BarChart },
-  { name: 'Audit', href: '/audit', icon: FileText },
-  { name: 'Settings', href: '/settings', icon: Settings },
-] as const
+interface NavItem {
+  name: string
+  href: string
+  icon: typeof LayoutDashboard
+  description?: string
+}
 
-export function Sidebar() {
-  const [collapsed, setCollapsed] = useState(false)
+interface NavGroup {
+  label: string
+  items: NavItem[]
+}
+
+const navigation: NavGroup[] = [
+  {
+    label: 'Overview',
+    items: [
+      { name: 'Dashboard', href: '/', icon: LayoutDashboard, description: 'Security posture and activity' },
+      { name: 'Alerts', href: '/alerts', icon: AlertTriangle, description: 'Triage security alerts' },
+      { name: 'Investigations', href: '/investigations', icon: ShieldCheck, description: 'Active incident workspaces' },
+    ],
+  },
+  {
+    label: 'Assets & Telemetry',
+    items: [
+      { name: 'Endpoints', href: '/endpoints', icon: Server, description: 'Enrolled endpoint inventory' },
+      { name: 'Processes', href: '/processes', icon: Cpu, description: 'Current process telemetry' },
+      { name: 'Process Explorer', href: '/process-explorer', icon: Search, description: 'Inspect process trees' },
+      { name: 'Services', href: '/services', icon: ServerCog, description: 'Windows service inventory' },
+      { name: 'Windows Events', href: '/windows-events', icon: Network, description: 'Windows event log records' },
+    ],
+  },
+  {
+    label: 'Detection & Response',
+    items: [
+      { name: 'Detection Rules', href: '/rules', icon: FileCode2, description: 'Built-in and custom rules' },
+      { name: 'AI Investigation', href: '/ai-investigation', icon: Bot, description: 'Evidence-grounded AI support' },
+      { name: 'Enrollment Tokens', href: '/enrollment-tokens', icon: KeyRound, description: 'Agent enrollment credentials' },
+    ],
+  },
+  {
+    label: 'Administration',
+    items: [
+      { name: 'Reports', href: '/reports', icon: BarChart3, description: 'Security and health reports' },
+      { name: 'Audit Log', href: '/audit', icon: ScrollText, description: 'Administrative activity' },
+      { name: 'Settings', href: '/settings', icon: Settings, description: 'Account and preferences' },
+    ],
+  },
+]
+
+interface SidebarProps {
+  collapsed: boolean
+  onToggle: () => void
+  mobileOpen: boolean
+  onMobileClose: () => void
+}
+
+function isItemActive(pathname: string, href: string): boolean {
+  if (href === '/') return pathname === '/'
+  if (href === '/endpoints') return pathname === '/endpoints' || pathname === '/agents' || pathname.startsWith('/endpoints/')
+  if (href === '/investigations') return pathname === '/investigations' || pathname.startsWith('/alert/')
+  return pathname === href || pathname.startsWith(`${href}/`)
+}
+
+function NavigationContent({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () => void }) {
   const location = useLocation()
-
   return (
-    <aside
-      className={cn(
-        'flex h-full shrink-0 flex-col border-r bg-card transition-all duration-200',
-        collapsed ? 'w-16' : 'w-64'
-      )}
-      aria-label="Main navigation"
-    >
-      {/* Logo */}
-      <div className={cn('flex h-16 items-center justify-center gap-2 border-b px-4', collapsed && 'justify-center')}>
-        <Shield className="h-6 w-6 text-primary flex-shrink-0" />
-        {!collapsed && (
-          <span className="font-semibold text-lg truncate">SentinelWatch</span>
+    <nav className="flex-1 space-y-5 overflow-y-auto scrollbar-thin px-3 py-4" aria-label="Main navigation">
+      {navigation.map((group) => (
+        <div key={group.label}>
+          {!collapsed && (
+            <p className="mb-1.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/70">
+              {group.label}
+            </p>
+          )}
+          <div className="space-y-0.5">
+            {group.items.map((item) => {
+              const active = isItemActive(location.pathname, item.href)
+              return (
+                <NavLink
+                  key={item.href}
+                  to={item.href}
+                  onClick={onNavigate}
+                  title={collapsed ? item.name : undefined}
+                  aria-current={active ? 'page' : undefined}
+                  className={cn(
+                    'group flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors',
+                    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    active
+                      ? 'bg-primary/10 text-primary'
+                      : 'text-muted-foreground hover:bg-accent hover:text-foreground',
+                    collapsed && 'justify-center px-2',
+                  )}
+                >
+                  <item.icon
+                    className={cn('h-[18px] w-[18px] shrink-0', active ? 'text-primary' : 'text-muted-foreground group-hover:text-foreground')}
+                    aria-hidden="true"
+                  />
+                  {!collapsed && <span className="truncate">{item.name}</span>}
+                </NavLink>
+              )
+            })}
+          </div>
+        </div>
+      ))}
+    </nav>
+  )
+}
+
+export function Sidebar({ collapsed, onToggle, mobileOpen, onMobileClose }: SidebarProps) {
+  return (
+    <>
+      {/* Desktop sidebar */}
+      <aside
+        className={cn(
+          'hidden h-full shrink-0 flex-col border-r bg-card transition-[width] duration-200 md:flex',
+          collapsed ? 'w-[68px]' : 'w-64',
         )}
-      </div>
-
-      {/* Navigation */}
-      <nav className="flex-1 overflow-y-auto p-4 space-y-1" aria-label="Navigation">
-        {navigation.map((item) => {
-          const isActive = location.pathname === item.href
-          return (
-            <NavLink
-              key={item.name}
-              to={item.href}
-              className={({ isActive }) =>
-                cn(
-                  'flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors',
-                  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2',
-                  isActive
-                    ? 'bg-primary/10 text-primary'
-                    : 'text-muted-foreground hover:bg-accent hover:text-foreground',
-                  collapsed && 'justify-center px-2'
-                )
-              }
-              title={collapsed ? item.name : undefined}
-              aria-current={isActive ? 'page' : undefined}
-            >
-              <item.icon className="h-5 w-5 flex-shrink-0" aria-hidden="true" />
-              {!collapsed && <span className="truncate">{item.name}</span>}
-            </NavLink>
-          )
-        })}
-      </nav>
-
-      {/* Collapse toggle */}
-      <div className="border-t p-4">
-        <button
-          onClick={() => setCollapsed(!collapsed)}
-          className={cn(
-            'flex w-full items-center justify-center gap-2 rounded-md px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground',
-            collapsed && 'justify-center'
+        aria-label="Sidebar"
+      >
+        <div className={cn('flex h-16 shrink-0 items-center gap-2.5 border-b px-4', collapsed && 'justify-center px-2')}>
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary/10">
+            <Shield className="h-5 w-5 text-primary" aria-hidden="true" />
+          </div>
+          {!collapsed && (
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold leading-tight">SentinelWatch</p>
+              <p className="truncate text-[11px] text-muted-foreground">Security Operations</p>
+            </div>
           )}
-          aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          aria-expanded={!collapsed}
-        >
-          {collapsed ? (
-            <ChevronRight className="h-5 w-5 flex-shrink-0" />
-          ) : (
-            <>
-              <ChevronLeft className="h-5 w-5 flex-shrink-0" />
-              <span>Collapse</span>
-            </>
-          )}
-        </button>
-      </div>
-    </aside>
+        </div>
+        <NavigationContent collapsed={collapsed} />
+        <div className="shrink-0 border-t p-3">
+          <button
+            type="button"
+            onClick={onToggle}
+            className={cn(
+              'flex w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground',
+              collapsed && 'justify-center px-2',
+            )}
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!collapsed}
+          >
+            {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+            {!collapsed && <span>Collapse</span>}
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile drawer */}
+      {mobileOpen && (
+        <div className="fixed inset-0 z-50 md:hidden" role="dialog" aria-modal="true" aria-label="Navigation menu">
+          <button
+            type="button"
+            className="absolute inset-0 bg-black/60"
+            aria-label="Close navigation"
+            onClick={onMobileClose}
+          />
+          <aside className="absolute inset-y-0 left-0 flex w-72 flex-col border-r bg-card shadow-xl">
+            <div className="flex h-16 shrink-0 items-center justify-between border-b px-4">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary/10">
+                  <Shield className="h-5 w-5 text-primary" aria-hidden="true" />
+                </div>
+                <span className="text-sm font-semibold">SentinelWatch</span>
+              </div>
+              <button
+                type="button"
+                onClick={onMobileClose}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                aria-label="Close navigation"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <NavigationContent collapsed={false} onNavigate={onMobileClose} />
+          </aside>
+        </div>
+      )}
+    </>
   )
 }

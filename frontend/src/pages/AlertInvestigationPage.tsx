@@ -2,7 +2,7 @@
 
 import { useState } from 'react'
 import { useParams } from 'react-router-dom'
-import { MoreHorizontal, FileText as FileTextIcon, Cpu, Info, Network, Shield, Flag, FlagOff, Clock, AlertCircle, User, Copy, Plus } from 'lucide-react'
+import { MoreHorizontal, FileText as FileTextIcon, Cpu, Info, Network, Shield, Flag, FlagOff, Clock, AlertCircle, User, Copy, Plus, ExternalLink } from 'lucide-react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@components/ui/card'
 import { Button } from '@components/ui/button'
@@ -21,24 +21,24 @@ import { cn, formatDate } from '@lib/utils'
 import api from '@lib/api'
 import { ApiErrorState, ApiPendingState } from '@components/ApiState'
 import { isQueryPaused } from '@lib/queryState'
+import { getApiError } from '@lib/api-contracts'
 import { toast } from 'sonner'
 
 interface AlertDetail {
-  risk_score?: number
   id: string
   agent_id: string
-  agent_hostname: string
-  rule_id: string
-  rule_name: string
+  agent_hostname: string | null
+  rule_id: string | null
+  rule_name: string | null
   severity: 'critical' | 'high' | 'medium' | 'low' | 'info'
   status: 'new' | 'investigating' | 'true_positive' | 'false_positive' | 'benign' | 'resolved' | 'suppressed'
-  mitre_techniques: string[]
-  mitre_tactics: string[]
-  correlation_key: string
+  mitre_techniques: string[] | null
+  mitre_tactics: string[] | null
+  correlation_key: string | null
   finding_count: number
   summary: string
-  description: string
-  evidence_id?: string
+  description: string | null
+  evidence_id?: string | null
   assignee: string | null
   triage_notes: string | null
   triaged_at: string | null
@@ -48,7 +48,6 @@ interface AlertDetail {
   resolved_by: string | null
   created_at: string
   updated_at: string
-  evidence: AlertEvidence | null
 }
 
 interface AlertEvidence {
@@ -107,23 +106,23 @@ interface AlertHistoryEntry {
   created_at: string
 }
 
-interface MITRETechnique {
-  id: string
-  name: string
-  description: string
-  tactics: string[]
-}
-
 function CopyHashButton({ hash }: { hash: string }) {
   return (
     <TooltipProvider>
       <Tooltip>
         <TooltipTrigger asChild>
-          <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => navigator.clipboard.writeText(hash)}>
-            <Copy className="h-4 w-4" />
+          <Button
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              onClick={() => {
+                void navigator.clipboard.writeText(hash).then(() => toast.success('Hash copied')).catch(() => toast.error('Clipboard access is unavailable'))
+              }}
+            >
+              <Copy className="h-4 w-4" />
           </Button>
         </TooltipTrigger>
-        <TooltipContent>Copied to clipboard</TooltipContent>
+        <TooltipContent>Copy hash</TooltipContent>
       </Tooltip>
     </TooltipProvider>
   )
@@ -138,7 +137,6 @@ export function AlertInvestigationPage() {
   const [isTriageOpen, setIsTriageOpen] = useState(false)
   const [triageData, setTriageData] = useState({ status: '', assignee: '', notes: '' })
   const [newNote, setNewNote] = useState('')
-  const [selectedMitre, setSelectedMitre] = useState<{ id: string; name: string; description: string; tactics: string[] } | null>(null)
 
   const { data: alertDetail, isLoading: alertLoading, error: alertError, fetchStatus: alertFetchStatus, refetch: refetchAlert } = useQuery<AlertDetailResponse>({
     queryKey: ['alert', 'detail', id],
@@ -150,14 +148,14 @@ export function AlertInvestigationPage() {
     retry: 1,
   })
 
-  const { data: evidenceData, error: evidenceError, refetch: refetchEvidence } = useQuery<AlertEvidence>({
+  const { data: evidenceData, isLoading: evidenceLoading, error: evidenceError, fetchStatus: evidenceFetchStatus, refetch: refetchEvidence } = useQuery<AlertEvidence>({
     queryKey: ['evidence', id],
     queryFn: async () => {
       const response = await api.get<AlertEvidence>(`/api/v1/alerts/${id}/evidence`)
       return response.data
     },
     enabled: !!id && !!alertDetail?.alert.evidence_id,
-    retry: 1,
+    retry: false,
   })
 
   const { data: history, isLoading: historyLoading } = useQuery<AlertHistoryEntry[]>({
@@ -183,11 +181,9 @@ export function AlertInvestigationPage() {
     retry: false,
   })
 
-  const mitreDetails: MITRETechnique[] = []
-
   const investigationMutation = useMutation({
     mutationFn: async () => (await api.post<InvestigationReport>(`/api/v1/alerts/${id}/investigate`)).data,
-    onError: (error: any) => toast.error(error.response?.data?.detail || 'AI investigation failed. Check the local Ollama service.'),
+    onError: (error) => toast.error(getApiError(error)),
   })
 
   const triageMutation = useMutation({
@@ -240,17 +236,6 @@ export function AlertInvestigationPage() {
     },
   })
 
-  const getSeverityColor = (severity: string) => {
-    const colors: Record<string, string> = {
-      critical: 'bg-red-500 text-white',
-      high: 'bg-orange-500 text-white',
-      medium: 'bg-yellow-500 text-white',
-      low: 'bg-blue-500 text-white',
-      info: 'bg-gray-500 text-white',
-    }
-    return colors[severity] || 'bg-gray-500 text-white'
-  }
-
   const getStatusBadge = (status: string) => {
     const variants: Record<string, string> = {
       new: 'badge-high',
@@ -283,8 +268,11 @@ export function AlertInvestigationPage() {
 
   if (alertLoading) {
     return (
-      <div className="flex h-screen items-center justify-center">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+      <div className="flex min-h-[50vh] items-center justify-center">
+        <div className="text-center">
+          <div className="mx-auto h-8 w-8 animate-spin rounded-full border-b-2 border-primary" />
+          <p className="mt-3 text-sm text-muted-foreground">Loading alert investigation…</p>
+        </div>
       </div>
     )
   }
@@ -309,13 +297,16 @@ export function AlertInvestigationPage() {
 
   if (alertError || !alertDetail) {
     return (
-      <div className="flex h-screen items-center justify-center">
-        <Card className="w-full max-w-md mx-auto">
-          <CardContent className="space-y-4 py-6">
-            <AlertCircle className="mx-auto h-10 w-10 text-muted-foreground" />
-            <h2 className="text-center text-xl font-semibold">Alert unavailable</h2>
-            <ApiErrorState error={alertError} resource="this alert" onRetry={() => refetchAlert()} />
-            <Button variant="outline" className="w-full" onClick={() => window.history.back()}>Go Back</Button>
+      <div className="flex min-h-[50vh] items-center justify-center p-4">
+        <Card className="w-full max-w-lg">
+          <CardContent className="py-8 text-center">
+            <AlertCircle className="mx-auto h-12 w-12 text-destructive" />
+            <h2 className="mt-4 text-xl font-semibold">Alert unavailable</h2>
+            {alertError ? <ApiErrorState error={alertError} resource="this alert" onRetry={() => refetchAlert()} /> : <p className="mt-2 text-sm text-muted-foreground">The alert does not exist or is outside your organization.</p>}
+            <div className="mt-4 flex justify-center gap-2">
+              <Button variant="outline" onClick={() => window.history.back()}>Go back</Button>
+              <Button onClick={() => window.location.assign('/alerts')}>Open alerts</Button>
+            </div>
           </CardContent>
         </Card>
       </div>
@@ -326,7 +317,6 @@ export function AlertInvestigationPage() {
   const evidence = evidenceData || null
   const mitreTechniques = alert.mitre_techniques || []
 
-  const severityColor = getSeverityColor(alert.severity)
   const statusBadge = getStatusBadge(alert.status)
 
   return (
@@ -335,7 +325,7 @@ export function AlertInvestigationPage() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6 p-4 bg-card border rounded-lg">
         <div>
           <div className="flex items-center gap-3 mb-2">
-            <Badge className={cn('text-sm', severityColor)}>{alert.severity.toUpperCase()}</Badge>
+<Badge className={cn('text-sm', `badge-${alert.severity}`)}>{alert.severity.toUpperCase()}</Badge>
             <Badge className={cn('text-sm', statusBadge)}>{alert.status.replace('_', ' ').toUpperCase()}</Badge>
             {mitreTechniques.length > 0 && (
               <Badge variant="outline" className="text-xs">
@@ -419,7 +409,7 @@ export function AlertInvestigationPage() {
               <div className="flex flex-wrap items-center gap-3 rounded-md border p-3 text-sm">
                 <Badge variant={aiStatus?.loaded ? 'default' : 'secondary'}>{aiStatus?.loaded ? 'AI ready' : aiStatus?.available ? 'Model installed' : 'AI unavailable'}</Badge>
                 <span>{aiStatus?.message || 'Checking local Ollama…'}</span>
-                <span className="text-muted-foreground">{aiStatus?.provider || 'ollama'} / {aiStatus?.model || 'qwen2.5:7b'}</span>
+                <span className="text-muted-foreground">{aiStatus?.provider || 'ollama'} / {aiStatus?.model || 'configured model'}</span>
                 <Button variant="ghost" size="sm" onClick={() => refreshAIStatus()} disabled={isRefreshingAIStatus}>Check status</Button>
               </div>
               <Button onClick={() => investigationMutation.mutate()} disabled={investigationMutation.isPending}>
@@ -429,7 +419,14 @@ export function AlertInvestigationPage() {
               {investigationMutation.data && <div className="space-y-4 rounded-lg border p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="font-semibold">Investigation report</h3>
-                  <Badge variant="outline">{investigationMutation.data.confidence} confidence · {investigationMutation.data.model}</Badge>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {investigationMutation.data.limitations.some((item) => /unavailable|No AI model was consulted/i.test(item)) ? (
+                      <Badge className="badge-stale">Deterministic fallback — no AI conclusion</Badge>
+                    ) : (
+                      <Badge className="badge-success">Model-assisted report</Badge>
+                    )}
+                    <Badge variant="outline">{investigationMutation.data.confidence} confidence · {investigationMutation.data.model}</Badge>
+                  </div>
                 </div>
                 <p className="text-sm">{investigationMutation.data.summary}</p>
                 <div><h4 className="mb-2 text-sm font-semibold">Findings</h4><ul className="list-disc space-y-1 pl-5 text-sm">{investigationMutation.data.findings.map((item, i) => <li key={i}>{item}</li>)}</ul></div>
@@ -449,7 +446,7 @@ export function AlertInvestigationPage() {
                 <CardTitle className="text-sm font-medium">Alert ID</CardTitle>
               </CardHeader>
               <CardContent>
-                <div className="text-2xl font-bold font-mono">{alert.id}</div>
+                <div className="break-all font-mono text-sm font-semibold">{alert.id}</div>
                 <p className="text-xs text-muted-foreground">Unique alert identifier</p>
               </CardContent>
             </Card>
@@ -458,7 +455,7 @@ export function AlertInvestigationPage() {
                 <CardTitle className="text-sm font-medium">Agent</CardTitle>
               </CardHeader>
               <CardContent>
-                <div className="text-2xl font-bold">{alert.agent_hostname || 'Unknown'}</div>
+                <div className="text-lg font-bold">{alert.agent_hostname || 'Unknown'}</div>
                 <p className="text-xs text-muted-foreground">{alert.agent_id}</p>
               </CardContent>
             </Card>
@@ -467,17 +464,17 @@ export function AlertInvestigationPage() {
                 <CardTitle className="text-sm font-medium">Detection Rule</CardTitle>
               </CardHeader>
               <CardContent>
-                <div className="text-2xl font-bold font-mono text-sm">{alert.rule_name}</div>
+                <div className="break-all font-mono text-sm font-semibold">{alert.rule_name || alert.rule_id || 'Unknown rule'}</div>
                 <p className="text-xs text-muted-foreground">{alert.rule_id}</p>
               </CardContent>
             </Card>
             <Card>
               <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium">Risk Score</CardTitle>
+                <CardTitle className="text-sm font-medium">Evidence</CardTitle>
               </CardHeader>
               <CardContent>
-                <div className="text-2xl font-bold">{alert.risk_score?.toFixed(1) || '0'}/100</div>
-                <p className="text-xs text-muted-foreground">Calculated risk score</p>
+                <div className="text-2xl font-bold">{alert.evidence_id ? 'Linked' : 'None'}</div>
+                <p className="text-xs text-muted-foreground">{alert.evidence_id ? 'Evidence record available' : 'No evidence record attached'}</p>
               </CardContent>
             </Card>
           </div>
@@ -489,25 +486,31 @@ export function AlertInvestigationPage() {
             </CardHeader>
             <CardContent>
               <div className="space-y-2">
-                {mitreTechniques.map((techniqueId, index) => {
-                  const technique = mitreDetails?.find(t => t.id === techniqueId)
-                  return (
-                    <div key={index} className="flex items-center gap-3 p-3 bg-muted/50 rounded-lg">
+                {mitreTechniques.map((techniqueId) => (
+                  <div key={techniqueId} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-muted/40 p-3">
+                    <div>
                       <Badge variant="outline" className="font-mono text-sm">{techniqueId}</Badge>
-                      <div className="flex-1">
-                        <p className="font-medium">{technique?.name || 'Unknown Technique'}</p>
-                        <p className="text-xs text-muted-foreground">{technique?.description || 'No description available'}</p>
-                        <div className="flex gap-1 mt-1">
-                          {technique?.tactics?.map((tactic: string) => (
-                            <Badge key={tactic} variant="secondary" className="text-xs">{tactic}</Badge>
-                          ))}
-                        </div>
-                      </div>
+                      <p className="mt-1 text-xs text-muted-foreground">Technique name and description are not provided by this API.</p>
                     </div>
-                  )
-                })}
+                    <a
+                      href={`https://attack.mitre.org/techniques/${techniqueId.replace('.', '/')}/`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                    >
+                      MITRE ATT&CK <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                ))}
                 {mitreTechniques.length === 0 && (
-                  <p className="text-muted-foreground text-sm">No MITRE techniques associated</p>
+                  <p className="text-sm text-muted-foreground">No MITRE techniques are mapped to this alert.</p>
+                )}
+                {(alert.mitre_tactics ?? []).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-2">
+                    {(alert.mitre_tactics ?? []).map((tactic) => (
+                      <Badge key={tactic} variant="secondary" className="text-xs">{tactic}</Badge>
+                    ))}
+                  </div>
                 )}
               </div>
             </CardContent>
@@ -563,7 +566,13 @@ export function AlertInvestigationPage() {
               <CardDescription>Raw telemetry records that triggered this alert</CardDescription>
             </CardHeader>
             <CardContent>
-              {evidenceError ? (
+              {!alert.evidence_id ? (
+                <p className="py-8 text-center text-sm text-muted-foreground">No evidence record is attached to this alert.</p>
+              ) : isQueryPaused({ data: evidence, fetchStatus: evidenceFetchStatus }) ? (
+                <ApiPendingState resource="alert evidence" onRetry={() => refetchEvidence()} />
+              ) : evidenceLoading ? (
+                <p className="py-8 text-center text-sm text-muted-foreground">Loading evidence…</p>
+              ) : evidenceError ? (
                 <ApiErrorState error={evidenceError} resource="alert evidence" onRetry={() => refetchEvidence()} />
               ) : evidence?.raw_records && evidence.raw_records.length > 0 ? (
                 <ScrollArea className="h-[400px]">
@@ -571,7 +580,7 @@ export function AlertInvestigationPage() {
                     <TableHeader>
                       <TableRow>
                         <TableHead>Type</TableHead>
-                        <TableHead>Key Fields</TableHead>
+                        <TableHead>Record</TableHead>
                         <TableHead>Timestamp</TableHead>
                       </TableRow>
                     </TableHeader>
@@ -582,16 +591,16 @@ export function AlertInvestigationPage() {
                             {record.telemetry_type || record.source || evidence?.telemetry_type || 'unknown'}
                           </TableCell>
                           <TableCell className="max-w-md">
-                            <pre className="text-xs whitespace-pre-wrap max-h-20 overflow-auto">{JSON.stringify(record, null, 2)}</pre>
+                            <pre className="max-h-24 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(record, null, 2)}</pre>
                           </TableCell>
-                          <TableCell className="font-mono text-xs">{record.collected_at || record.timestamp || 'N/A'}</TableCell>
+                          <TableCell className="font-mono text-xs">{record.collected_at || record.timestamp || evidence.collected_at || 'N/A'}</TableCell>
                         </TableRow>
                       ))}
                     </TableBody>
                   </Table>
                 </ScrollArea>
               ) : (
-                <p className="text-muted-foreground text-center py-8">No raw telemetry records available</p>
+                <p className="py-8 text-center text-sm text-muted-foreground">The linked evidence record contains no raw telemetry records.</p>
               )}
             </CardContent>
           </Card>
@@ -781,30 +790,6 @@ export function AlertInvestigationPage() {
           )}
         </TabsContent>
 
-        <TabsContent value="network" className="space-y-4">
-          <Card>
-            <CardHeader>
-              <CardTitle>Network Analysis</CardTitle>
-              <CardDescription>Network connections and related telemetry</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <p className="text-muted-foreground text-center py-8">Network analysis features coming soon</p>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="files" className="space-y-4">
-          <Card>
-            <CardHeader>
-              <CardTitle>File Analysis</CardTitle>
-              <CardDescription>File artifacts and metadata</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <p className="text-muted-foreground text-center py-8">File analysis features coming soon</p>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
         <TabsContent value="history" className="space-y-4">
           <Card>
             <CardHeader>
@@ -877,7 +862,7 @@ export function AlertInvestigationPage() {
                     <div className="flex items-start justify-between gap-2 mb-2">
                       <div className="flex items-center gap-2">
                         <User className="h-4 w-4 text-muted-foreground" />
-                        <span className="text-sm font-medium text-muted-foreground">Analyst</span>
+                        <span className="text-sm font-medium">{note.user_name}</span>
                         <span className="text-xs text-muted-foreground">{formatDate(note.created_at)}</span>
                       </div>
                     </div>
@@ -936,7 +921,10 @@ export function AlertInvestigationPage() {
           </div>
           <AlertDialogFooter>
             <AlertDialogCancel onClick={() => setIsTriageOpen(false)}>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => triageMutation.mutate(triageData)} disabled={triageMutation.isPending}>
+            <AlertDialogAction
+              onClick={() => triageMutation.mutate({ status: triageData.status, assignee: triageData.assignee.trim() || undefined, notes: triageData.notes.trim() || undefined })}
+              disabled={triageMutation.isPending || !triageData.status}
+            >
               {triageMutation.isPending ? 'Triaging...' : 'Triage Alert'}
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -984,34 +972,6 @@ export function AlertInvestigationPage() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* MITRE Technique Dialog */}
-      {selectedMitre && (
-        <AlertDialog open={!!selectedMitre} onOpenChange={() => setSelectedMitre(null)}>
-          <AlertDialogContent className="max-w-2xl">
-            <AlertDialogHeader>
-              <AlertDialogTitle>{selectedMitre.name} ({selectedMitre.id})</AlertDialogTitle>
-              <AlertDialogDescription>{selectedMitre.description}</AlertDialogDescription>
-            </AlertDialogHeader>
-            <div className="space-y-4 py-4">
-              <div>
-                <Label className="font-medium mb-2 block">Tactics</Label>
-                <div className="flex flex-wrap gap-2">
-                  {selectedMitre.tactics.map((tactic: string) => (
-                    <Badge key={tactic} variant="secondary">{tactic}</Badge>
-                  ))}
-                </div>
-              </div>
-              <div>
-                <Label className="font-medium mb-2 block">Description</Label>
-                <p className="text-sm text-muted-foreground">{selectedMitre.description}</p>
-              </div>
-            </div>
-            <AlertDialogFooter>
-              <AlertDialogAction onClick={() => setSelectedMitre(null)}>Close</AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
-      )}
     </div>
   )
 }

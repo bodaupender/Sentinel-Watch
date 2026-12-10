@@ -7,6 +7,8 @@ import { buildSecurityHeaders, type SecurityHeaderMode } from './src/lib/securit
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, __dirname, 'VITE_')
+  const API_TARGET = env.VITE_DEV_API_TARGET || 'http://127.0.0.1:8001'
+  const WS_TARGET = API_TARGET.replace(/^http/, 'ws')
   const apiOrigins = env.VITE_API_URL ? [env.VITE_API_URL] : []
 
   const writeHeaders = (response: ServerResponse, target: SecurityHeaderMode) => {
@@ -52,23 +54,27 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       port: 3000,
-      host: '127.0.0.1',
+      // Local-only by default; opt into external preview access explicitly.
+      host: env.VITE_DEV_HOST || '127.0.0.1',
+      ...(env.VITE_DEV_ALLOWED_HOSTS
+        ? { allowedHosts: env.VITE_DEV_ALLOWED_HOSTS.split(',').map((host) => host.trim()).filter(Boolean) }
+        : {}),
       proxy: {
         '/api': {
-          target: 'http://127.0.0.1:8001',
+          target: API_TARGET,
           changeOrigin: true,
           secure: false,
         },
         '/health': {
-          target: 'http://127.0.0.1:8001',
+          target: API_TARGET,
           changeOrigin: true,
         },
         '/ready': {
-          target: 'http://127.0.0.1:8001',
+          target: API_TARGET,
           changeOrigin: true,
         },
         '/ws': {
-          target: 'ws://127.0.0.1:8001',
+          target: WS_TARGET,
           ws: true,
         },
       },
