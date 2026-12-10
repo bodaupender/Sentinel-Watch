@@ -25,7 +25,7 @@ def load_yaml(path: Path) -> dict:
 class BackendConfig(BaseModel):
     """Backend API configuration."""
 
-    url: str = "https://api.sentinelwatch.local"
+    url: str = "http://127.0.0.1:8001"
     # Root path of the agent-facing API on the backend. The backend mounts its
     # agent router at /agent/v1 (not under /api/v1), so this value must not
     # include the dashboard's /api/v1 prefix.

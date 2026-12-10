@@ -113,7 +113,7 @@ Agent Process                          Backend API
 // Registration Request
 {
   "csr": "-----BEGIN CERTIFICATE REQUEST-----...",
-  "enrollment_token": "swt_abcdef123456...",
+  "enrollment_token": "EXAMPLE_NOT_A_REAL_CREDENTIAL",
   "machine_guid": "{12345678-ABCD-...}",
   "hostname": "DESKTOP-ABC123",
   "os_version": "Windows 10 Pro 22H2 (Build 19045)",

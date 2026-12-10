@@ -40,6 +40,14 @@ CANONICAL = ("online", "offline", "stale", "unregistered")
 def upgrade() -> None:
     """Lowercase known statuses and fail closed for unknown/NULL values."""
 
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        # The historical PostgreSQL enum contains uppercase labels only. Move to
+        # the VARCHAR contract used by AgentStatusType before normalising values.
+        op.execute(
+            "ALTER TABLE agents ALTER COLUMN status TYPE VARCHAR(32) USING status::text"
+        )
+
     # TRIM/LOWER are portable across SQLite and PostgreSQL.
     op.execute(
         "UPDATE agents SET status = LOWER(TRIM(status)) "
@@ -59,3 +67,9 @@ def downgrade() -> None:
         "UPDATE agents SET status = UPPER(status) "
         "WHERE status IN ('online', 'offline', 'stale', 'unregistered')"
     )
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        # Restore the preceding revision's enum type for downgrade compatibility.
+        op.execute(
+            "ALTER TABLE agents ALTER COLUMN status TYPE agentstatus USING status::agentstatus"
+        )

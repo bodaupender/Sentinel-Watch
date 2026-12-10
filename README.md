@@ -65,7 +65,7 @@ SentinelWatch is a comprehensive Windows endpoint monitoring platform designed f
 
 ### One-command Windows setup
 
-Prerequisites: Windows 10/11, Python 3.12, and Node.js 20. Extract the SentinelWatch release ZIP, open PowerShell in the extracted folder, and run:
+Prerequisites: Windows 10/11, Python 3.12, and Node.js 20 or newer (the CI and release workflows use Node.js 22). Extract the SentinelWatch release ZIP, open PowerShell in the extracted folder, and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -134,23 +134,20 @@ SentinelWatch/
 │   └── tests/
 ├── backend/               # FastAPI backend
 │   ├── src/sentinelwatch_backend/
+│   │   └── detection_rules/   # Detection engine and built-in rules
 │   ├── alembic/           # Database migrations
 │   ├── config/
 │   └── tests/
 ├── frontend/              # React/TypeScript dashboard
-│   ├── src/
-│   ├── public/
-│   └── tests/
-├── detection_rules/       # Detection rules
+│   └── src/
 ├── config/                # Shared configuration examples
 ├── docs/                  # Documentation
-│   ├── architecture.md
-│   ├── threat-model.md
-│   ├── security-design.md
-│   ├── data-flow.md
-│   └── development-plan.md
-├── scripts/               # Development scripts
-└── tests/                 # Integration tests
+│   ├── 00-project-overview/   # Architecture and project overview
+│   ├── 01-baseline-audit/     # Baseline audit, threat model, security design
+│   ├── 02-phase-reports/      # Phase completion and verification reports
+│   ├── deployment/            # Deployment guides
+│   └── phase6/, phase8/       # Verification evidence and screenshots
+└── scripts/               # Development scripts
 ```
 
 ## Security
@@ -165,16 +162,16 @@ SentinelWatch follows defensive security principles:
 - **RBAC** - Role-based access control (admin, analyst, viewer)
 - **MFA** - TOTP support for administrative accounts
 
-See [docs/security-design.md](docs/security-design.md) and [docs/threat-model.md](docs/threat-model.md) for details. Process command lines and usernames can contain sensitive data; review the collection and redaction settings before deployment.
+See [docs/01-baseline-audit/security-design.md](docs/01-baseline-audit/security-design.md) and [docs/01-baseline-audit/threat-model.md](docs/01-baseline-audit/threat-model.md) for details. Process command lines and usernames can contain sensitive data; review the collection and redaction settings before deployment.
 
 ## Documentation
 
-- [Architecture](docs/architecture.md) - System architecture and component design
-- [Threat Model](docs/threat-model.md) - Threat modeling and risk assessment
-- [Security Design](docs/security-design.md) - Security implementation details
-- [Data Flow](docs/data-flow.md) - Detailed data flow diagrams
-- [Development Plan](docs/development-plan.md) - Phase-by-phase implementation plan
-- [Acceptance Matrix](docs/acceptance-matrix.md) - Current implementation and verification status
+- [Architecture](docs/00-project-overview/architecture.md) - System architecture and component design
+- [Threat Model](docs/01-baseline-audit/threat-model.md) - Threat modeling and risk assessment
+- [Security Design](docs/01-baseline-audit/security-design.md) - Security implementation details
+- [Data Flow](docs/01-baseline-audit/data-flow.md) - Detailed data flow diagrams
+- [Development Plan](docs/01-baseline-audit/development-plan.md) - Phase-by-phase implementation plan
+- [Acceptance Matrix](docs/01-baseline-audit/acceptance-matrix.md) - Current implementation and verification status
 
 ## Development Phases
 
@@ -189,7 +186,7 @@ Status distinguishes implementation from verification: a component may be implem
 | Phase 5 | 🟡 Partially implemented | Detection rules and tests are present; 2 agent tests failed in the recorded baseline, and Bandit was not run. |
 | Phase 6 | 🟡 In progress | Installer and release workflow are present; final hardening and security verification remain. |
 
-The verification notes above come from the recorded baseline report dated 2026-11-14, not a fresh test run. See the [baseline test report](BASELINE_TEST_REPORT.md), [feature implementation matrix](FEATURE_IMPLEMENTATION_MATRIX.md), [technical debt register](TECHNICAL_DEBT.md), and [security review](FINAL_SECURITY_REVIEW.md) for details.
+The verification notes above come from the recorded baseline report dated 2026-11-14, not a fresh test run. See the [baseline test report](docs/01-baseline-audit/BASELINE_TEST_REPORT.md), [feature implementation matrix](docs/01-baseline-audit/FEATURE_IMPLEMENTATION_MATRIX.md), and [technical debt register](docs/01-baseline-audit/TECHNICAL_DEBT.md) for details.
 
 ## Contributing
 

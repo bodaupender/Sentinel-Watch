@@ -4,7 +4,7 @@
  * application shell, reported, and recoverable without reloading the page.
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
@@ -15,6 +15,19 @@ vi.mock('@components/LiveUpdatesBridge', () => ({ LiveUpdatesBridge: () => null 
 import { Layout } from '@components/layout/Layout'
 
 let shouldThrow = true
+
+beforeEach(() => {
+  const values = new Map<string, string>()
+  Object.defineProperty(window, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, String(value)),
+      removeItem: (key: string) => values.delete(key),
+      clear: () => values.clear(),
+    },
+  })
+})
 
 function Boom() {
   if (shouldThrow) throw new Error('boom from route')

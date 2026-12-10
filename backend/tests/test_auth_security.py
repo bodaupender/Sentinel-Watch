@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from jose import jwt
+import jwt
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from sentinelwatch_backend.auth import (
@@ -48,7 +48,7 @@ from sentinelwatch_backend.models import (
 )
 from sentinelwatch_backend.models.user import UserRole, UserStatus
 
-PASSWORD = "CorrectHorseBatteryStaple1"
+PASSWORD = "Unit-Test-Only-Password-2026!"
 ADMIN_USERNAME = "sec-admin"
 VIEWER_USERNAME = "sec-viewer"
 PASSWORD_PATH = "/api/v1/auth/password/change"
@@ -60,7 +60,7 @@ async def security_env(tmp_path):
     config = BackendConfig(
         database={"url": f"sqlite+aiosqlite:///{tmp_path / 'auth.db'}"},
         server={"debug": True},
-        auth={"jwt_secret": "phase2-test-secret-key-at-least-32-characters"},
+        auth={"jwt_secret": "test-only-jwt-secret-not-for-production-2026"},
         # Rate limiting is verified separately; disabling it here keeps the
         # auth assertions from turning into 429s.
         rate_limiting={"enabled": False},
@@ -145,7 +145,7 @@ def _craft(payload, secret, algorithm="HS256"):
 
 
 def _unsigned(payload):
-    """Build an ``alg: none`` token by hand; python-jose will not emit one."""
+    """Build an ``alg: none`` token by hand independent of signing-library behavior."""
     def segment(value):
         raw = json.dumps(value, separators=(",", ":"), default=str).encode()
         return base64.urlsafe_b64encode(raw).decode().rstrip("=")
@@ -233,7 +233,7 @@ class TestLoginResponseSecurity:
 
         local = BackendConfig(server={"debug": True})
         production = BackendConfig(server={"debug": False}, auth={
-            "jwt_secret": "phase2-test-secret-key-at-least-32-characters"
+            "jwt_secret": "test-only-jwt-secret-not-for-production-2026"
         })
         tls = BackendConfig(tls={"enabled": True}, server={"debug": True})
 

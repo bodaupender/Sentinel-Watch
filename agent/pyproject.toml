@@ -50,9 +50,9 @@ compression = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/sentinelwatch/sentinelwatch"
-Repository = "https://github.com/sentinelwatch/sentinelwatch"
-Issues = "https://github.com/sentinelwatch/sentinelwatch/issues"
+Homepage = "https://github.com/bodaupender/SentinelWatch"
+Repository = "https://github.com/bodaupender/SentinelWatch"
+Issues = "https://github.com/bodaupender/SentinelWatch/issues"
 
 [project.scripts]
 sentinelwatch-agent = "sentinelwatch_agent.main:main"
@@ -124,7 +124,6 @@ line-length = 100
 indent-style = "space"
 indent-width = 4
 quote-style = "double"
-docstring-code-format = true
 lint.select = [
     "E",   # pycodestyle errors
     "W",   # pycodestyle warnings
@@ -147,7 +146,10 @@ lint.ignore = [
     "TRY003", # avoid specifying long messages outside exception
 ]
 lint.per-file-ignores = { "tests/*" = ["S101", "TRY003"] }
-format.preview = true
+
+[tool.ruff.format]
+docstring-code-format = true
+preview = true
 
 [tool.ruff.isort]
 known-first-party = ["sentinelwatch_agent"]

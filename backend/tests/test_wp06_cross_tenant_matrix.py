@@ -45,7 +45,7 @@ from sentinelwatch_backend.models.detection_rule import RuleSeverity, RuleStatus
 from sentinelwatch_backend.models.enrollment_token import EnrollmentTokenStatus
 from sentinelwatch_backend.models.user import UserRole, UserStatus
 
-PASSWORD = "CorrectHorseBatteryStaple1"
+PASSWORD = "Unit-Test-Only-Password-2026!"
 
 
 def _agent(agent_id: str, org_id: str) -> Agent:
@@ -65,7 +65,7 @@ async def tenant_env(tmp_path):
     config = BackendConfig(
         database={"url": f"sqlite+aiosqlite:///{tmp_path / 'wp06-matrix.db'}"},
         server={"debug": True},
-        auth={"jwt_secret": "wp06-matrix-secret-key-at-least-32-chars"},
+        auth={"jwt_secret": "test-only-jwt-secret-not-for-production-2026"},
         rate_limiting={"enabled": False},
     )
     set_config(config)

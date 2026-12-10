@@ -258,3 +258,32 @@ agent/.venv-win/
 # Old Git worktree pointer backups (local only)
 .git-worktree-pointer-backup
 .git-worktree-pointer-old
+
+# Local-only SentinelWatch security and release drafts. Do not publish these
+# without a separate review and explicit approval.
+/SENTINELWATCH_FINAL_RELEASE_AUDIT.md
+/SENTINELWATCH_GIT_STASH_PRESERVATION.md
+/SENTINELWATCH_SECURITY_REVIEW.md
+/SENTINELWATCH_TEST_RESULTS.md
+/SENTINELWATCH_PUBLICATION_MANIFEST.md
+/.gitleaksignore
+/docs/04-security/
+/docs/09-final-submission/
+# Final-submission drafts were reorganized from docs/09-final-submission.
+/docs/02-final-submission/
+
+# Private/generated verification evidence. Keep it in the local checkout;
+# only the synthetic WP-08 wire fixtures are needed by public backend tests.
+/docs/02-phase-reports/phase8-evidence/*
+!/docs/02-phase-reports/phase8-evidence/wp-08-compression/
+/docs/02-phase-reports/phase8-evidence/wp-08-compression/*
+!/docs/02-phase-reports/phase8-evidence/wp-08-compression/wire/
+/docs/02-phase-reports/phase8-evidence/wp-08-compression/wire/*
+!/docs/02-phase-reports/phase8-evidence/wp-08-compression/wire/telemetry-request.bin
+!/docs/02-phase-reports/phase8-evidence/wp-08-compression/wire/telemetry-large-request.bin
+!/docs/02-phase-reports/phase8-evidence/wp-08-compression/wire/telemetry-request.meta.json
+/docs/02-phase-reports/phase6-screenshots/
+
+# Generated OpenAPI export (verification artifact, not source). Regenerate on
+# demand; do not publish a stale schema snapshot.
+/backend/openapi.json

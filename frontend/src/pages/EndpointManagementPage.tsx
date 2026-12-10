@@ -8,7 +8,7 @@ import {
   Server,
   ShieldAlert,
 } from 'lucide-react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import api from '@lib/api'
 import { formatDate, formatNumber, formatRelative, toPageResult } from '@lib/api-contracts'
 import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card'
@@ -22,6 +22,17 @@ import { EmptyState, LoadingState } from '@components/ui/states'
 import { ApiErrorState, ApiPendingState } from '@components/ApiState'
 import { isQueryPaused } from '@lib/queryState'
 import { EnrollAgentHelp } from '@components/EnrollAgentHelp'
+import { toast } from 'sonner'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@components/ui/alert-dialog'
 
 export interface Agent {
   id: string
@@ -81,6 +92,8 @@ export function EndpointManagementPage() {
   const [sort, setSort] = useState<SortKey>('last_seen')
   const [order, setOrder] = useState<'asc' | 'desc'>('desc')
   const [page, setPage] = useState(1)
+  const [agentToUnenroll, setAgentToUnenroll] = useState<Agent | null>(null)
+  const queryClient = useQueryClient()
   const pageSize = 25
 
   // Keep shareable query-string links working without re-fetching on every keystroke.
@@ -114,6 +127,16 @@ export function EndpointManagementPage() {
     },
     placeholderData: (previous) => previous,
     refetchInterval: 30_000,
+  })
+
+  const unenrollMutation = useMutation({
+    mutationFn: async (agentId: string) => api.delete(`/api/v1/agents/${agentId}`),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['agents'] })
+      setAgentToUnenroll(null)
+      toast.success('Endpoint unenrolled')
+    },
+    onError: () => toast.error('Unable to unenroll endpoint. Check your access and try again.'),
   })
 
   const result = agentsQuery.data
@@ -238,11 +261,22 @@ export function EndpointManagementPage() {
                           {formatDate(agent.created_at)}
                         </TableCell>
                         <TableCell className="text-right">
-                          <Button asChild variant="ghost" size="sm">
-                            <Link to={`/endpoints/${agent.id}`} aria-label={`Open ${agent.hostname}`}>
-                              Open <ChevronRight className="ml-1 h-4 w-4" />
-                            </Link>
-                          </Button>
+                          <div className="flex justify-end gap-2">
+                            <Button asChild variant="ghost" size="sm">
+                              <Link to={`/endpoints/${agent.id}`} aria-label={`Open ${agent.hostname}`}>
+                                Open <ChevronRight className="ml-1 h-4 w-4" />
+                              </Link>
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setAgentToUnenroll(agent)}
+                              disabled={unenrollMutation.isPending}
+                              aria-label={`Unenroll ${agent.hostname}`}
+                            >
+                              Unenroll
+                            </Button>
+                          </div>
                         </TableCell>
                       </TableRow>
                     ))}
@@ -271,6 +305,36 @@ export function EndpointManagementPage() {
           )}
         </CardContent>
       </Card>
+
+      <AlertDialog
+        open={agentToUnenroll !== null}
+        onOpenChange={(open) => {
+          if (!open && !unenrollMutation.isPending) setAgentToUnenroll(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Unenroll this endpoint?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {agentToUnenroll
+                ? `Unenrolling ${agentToUnenroll.hostname} revokes its credentials and stops future data ingestion. Existing alerts and telemetry are retained.`
+                : 'This revokes the endpoint credentials and stops future data ingestion.'}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={unenrollMutation.isPending} onClick={() => setAgentToUnenroll(null)}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              disabled={unenrollMutation.isPending}
+              onClick={() => {
+                if (agentToUnenroll) unenrollMutation.mutate(agentToUnenroll.id)
+              }}
+            >
+              Unenroll endpoint
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {!agentsQuery.isLoading && !agentsQuery.isError && agents.length > 0 && (
         <div className="mt-4 flex items-start gap-2 rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">

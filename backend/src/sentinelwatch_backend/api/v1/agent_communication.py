@@ -19,7 +19,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status, Header
 from pydantic import BaseModel, Field
-from sqlalchemy import DateTime, func, desc, update, case, or_
+from sqlalchemy import DateTime, case, cast, desc, func, or_, select, update
 
 from ...database import get_db
 from ...models import Agent, AgentCredential, EnrollmentToken, EnrollmentTokenStatus, ProcessTelemetry, ServiceTelemetry, StartupInventory, EventLogEntry, AgentHealth, User
@@ -30,7 +30,6 @@ from ...auth.jwt import AGENT_TOKEN_TYPE
 from ...logging import get_logger
 from ...realtime import publish_organization_update
 from ...security.config_signing import sign_config as _sign_config
-from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/agent/v1", tags=["agent-communication"])
@@ -109,8 +108,8 @@ def _record_to_telemetry_dict(
     base = {}
     try:
         base = {k: v for k, v in record.__dict__.items() if not k.startswith('_')}
-    except Exception:
-        pass
+    except (AttributeError, TypeError) as exc:
+        logger.debug("telemetry_record_attributes_unavailable", error_type=type(exc).__name__)
 
     if telemetry_type == "process":
         # Canonicalise names used by process detection rules
@@ -529,9 +528,17 @@ async def _consume_enrollment_token(db: AsyncSession, enrollment: EnrollmentToke
             used_count=EnrollmentToken.used_count + 1,
             used_at=now,
             used_by_agent_id=agent_id,
-            status=case(
-                (EnrollmentToken.used_count + 1 >= EnrollmentToken.max_uses, EnrollmentTokenStatus.USED),
-                else_=EnrollmentTokenStatus.ACTIVE,
+            # PostgreSQL requires a CASE result to be explicitly cast to the
+            # native enum column type; SQLite accepts the equivalent VARCHAR.
+            status=cast(
+                case(
+                    (
+                    EnrollmentToken.used_count + 1 >= EnrollmentToken.max_uses,
+                    EnrollmentTokenStatus.USED,
+                ),
+                    else_=EnrollmentTokenStatus.ACTIVE,
+                ),
+                EnrollmentToken.__table__.c.status.type,
             ),
         )
     )
@@ -920,7 +927,7 @@ async def submit_telemetry(
             ).scalars().all()
         )
 
-    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.exc import IntegrityError, InvalidRequestError
 
     for orm_record, extras, dedup_key in pending:
         if dedup_key in existing_keys:
@@ -940,8 +947,9 @@ async def submit_telemetry(
             duplicates += 1
             try:
                 db.expunge(orm_record)
-            except Exception:
-                pass
+            except InvalidRequestError:
+                # A nested rollback may already have detached this duplicate.
+                logger.debug("duplicate_telemetry_record_already_detached")
 
     # Run detection engine on accepted records
     if accepted > 0:

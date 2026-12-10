@@ -57,91 +57,14 @@ async def lifespan(app: FastAPI):
 
 
 def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
-    """Create FastAPI application."""
-    if config is None:
-        config = get_config()
+    """Return the production application factory used by the CLI and tests.
 
-    from fastapi.middleware.cors import CORSMiddleware
+    Keep the package-level import compatible while delegating routing,
+    middleware, and lifecycle configuration to the canonical implementation.
+    """
+    from .main import create_app as create_main_app
 
-    app = FastAPI(
-        title="SentinelWatch API",
-        description="SentinelWatch Windows Endpoint Monitoring Platform API",
-        version="0.1.0",
-        docs_url="/docs" if config.server.debug else None,
-        redoc_url="/redoc" if config.server.debug else None,
-        openapi_url="/openapi.json" if config.server.debug else None,
-        lifespan=lifespan,
-    )
-
-    # CORS middleware
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=config.cors.allowed_origins_list,
-        allow_credentials=config.cors.allow_credentials,
-        allow_methods=config.cors.allowed_methods_list,
-        allow_headers=config.cors.allowed_headers_list,
-    )
-
-    # Security headers middleware
-    @app.middleware("http")
-    async def security_headers(request: Request, call_next):
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["X-XSS-Protection"] = "1; mode=block"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        if config.tls.enabled:
-            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains; preload"
-        return response
-
-    # Request ID middleware
-    @app.middleware("http")
-    async def request_id_middleware(request: Request, call_next):
-        import uuid
-        request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
-        request.state.request_id = request_id
-
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = request_id
-        return response
-
-    # Global exception handler
-    @app.exception_handler(Exception)
-    async def global_exception_handler(request: Request, exc: Exception):
-        logger.error(
-            "unhandled_exception",
-            path=request.url.path,
-            method=request.method,
-            error=str(exc),
-            request_id=getattr(request.state, "request_id", None),
-            exc_info=True,
-        )
-        return JSONResponse(
-            status_code=500,
-            content={
-                "error": "Internal server error",
-                "request_id": getattr(request.state, "request_id", None),
-            },
-        )
-
-    # Include routers
-    app.include_router(health_router)
-
-    # TODO: Include API routers
-    # app.include_router(agents_router, prefix="/api/v1/agents", tags=["agents"])
-    # app.include_router(telemetry_router, prefix="/api/v1/telemetry", tags=["telemetry"])
-    # app.include_router(alerts_router, prefix="/api/v1/alerts", tags=["alerts"])
-    # app.include_router(rules_router, prefix="/api/v1/rules", tags=["rules"])
-    # app.include_router(auth_router, prefix="/api/v1/auth", tags=["auth"])
-    # app.include_router(audit_router, prefix="/api/v1/audit", tags=["audit"])
-
-    # Metrics endpoint
-    if config.metrics.enabled:
-        from prometheus_client import make_asgi_app
-        metrics_app = make_asgi_app()
-        app.mount(config.metrics.path, metrics_app)
-
-    return app
+    return create_main_app(config)
 
 
 def create_argument_parser() -> argparse.ArgumentParser:

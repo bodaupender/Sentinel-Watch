@@ -61,7 +61,7 @@ function renderHeader(queryFn: () => Promise<unknown>) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <Header />
+        <Header collapsed={false} onToggleSidebar={vi.fn()} onOpenMobileSidebar={vi.fn()} />
         <AgentsProbe queryFn={queryFn} />
       </MemoryRouter>
     </QueryClientProvider>,

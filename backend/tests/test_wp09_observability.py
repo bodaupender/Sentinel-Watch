@@ -21,7 +21,7 @@ from sentinelwatch_backend.observability.middleware import (
     route_template,
 )
 
-WP09_JWT_SECRET = "wp09-test-secret-key-0123456789abcdef"
+WP09_JWT_SECRET = "test-only-jwt-secret-not-for-production-2026"
 
 
 def make_config(*, metrics: bool = True) -> BackendConfig:

@@ -451,4 +451,16 @@ def downgrade() -> None:
     op.drop_index(op.f('ix_agents_deleted_at'), table_name='agents')
     op.drop_index(op.f('ix_agents_cert_fingerprint'), table_name='agents')
     op.drop_table('agents')
+    if op.get_bind().dialect.name == "postgresql":
+        for enum_name in (
+            "agentstatus",
+            "auditactortype",
+            "auditresult",
+            "ruleseverity",
+            "rulestatus",
+            "suppressiontype",
+            "userrole",
+            "userstatus",
+        ):
+            op.execute(f'DROP TYPE IF EXISTS "{enum_name}"')
     # ### end Alembic commands ###

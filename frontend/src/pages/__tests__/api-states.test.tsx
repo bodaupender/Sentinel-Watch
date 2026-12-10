@@ -18,7 +18,7 @@ vi.mock('@lib/api', () => ({
 }))
 
 import api from '@lib/api'
-import { AgentsPage } from '@pages/AgentsPage'
+import { EndpointManagementPage } from '@pages/EndpointManagementPage'
 import { AlertsPage } from '@pages/AlertsPage'
 import { AuditPage } from '@pages/AuditPage'
 
@@ -47,7 +47,7 @@ function renderPage(ui: React.ReactElement, retry = 0) {
 }
 
 const pages = [
-  { name: 'agents', Component: AgentsPage, resource: /agents/i, empty: 'No agents found' },
+  { name: 'endpoints', Component: EndpointManagementPage, resource: /agents/i, empty: 'No endpoints enrolled' },
   { name: 'alerts', Component: AlertsPage, resource: /alerts/i, empty: 'No alerts found' },
   { name: 'audit', Component: AuditPage, resource: /audit log/i, empty: 'No audit entries found' },
 ]
@@ -64,7 +64,7 @@ describe.each(pages)('/$name error statuses', ({ Component, resource, empty }) =
     [404, 'Not found'],
     [500, 'Request failed'],
   ])('HTTP %i renders "%s" instead of empty data', async (status, title) => {
-    getMock.mockRejectedValue(axiosError(status))
+    getMock.mockRejectedValueOnce(axiosError(status))
 
     renderPage(<Component />)
 
@@ -81,7 +81,7 @@ describe.each(pages)('/$name error statuses', ({ Component, resource, empty }) =
   })
 
   it('a network failure renders the backend-unavailable state', async () => {
-    getMock.mockRejectedValue(axiosError(undefined))
+    getMock.mockRejectedValueOnce(axiosError(undefined))
 
     renderPage(<Component />)
 
@@ -95,7 +95,7 @@ describe.each(pages)('/$name error statuses', ({ Component, resource, empty }) =
 
     renderPage(<Component />)
 
-    const pending = await screen.findByRole('status')
+    const pending = await screen.findByText(/waiting to retry/i)
     expect(pending.textContent).toMatch(/waiting to retry/i)
     expect(screen.queryByText(empty)).toBeNull()
     expect(screen.queryByRole('alert')).toBeNull()
@@ -116,7 +116,7 @@ describe.each(pages)('/$name error statuses', ({ Component, resource, empty }) =
 
 describe('authorization responses', () => {
   it('a 401 on the alerts list shows the expired-session state without Retry', async () => {
-    getMock.mockRejectedValue(axiosError(401))
+    getMock.mockRejectedValueOnce(axiosError(401))
 
     renderPage(<AlertsPage />)
 
@@ -126,7 +126,7 @@ describe('authorization responses', () => {
   })
 
   it('a 403 on the audit log shows access denied without Retry', async () => {
-    getMock.mockRejectedValue(axiosError(403))
+    getMock.mockRejectedValueOnce(axiosError(403))
 
     renderPage(<AuditPage />)
 
@@ -138,9 +138,9 @@ describe('authorization responses', () => {
 
 describe('retry behaviour is bounded', () => {
   it('does not storm the API with an invalid organization (403)', async () => {
-    getMock.mockRejectedValue(axiosError(403))
+    getMock.mockRejectedValueOnce(axiosError(403)).mockRejectedValueOnce(axiosError(403))
 
-    renderPage(<AgentsPage />, 1)
+    renderPage(<EndpointManagementPage />, 1)
     await screen.findByText('Access denied')
 
     const callsAfterFailure = getMock.mock.calls.length
@@ -152,9 +152,9 @@ describe('retry behaviour is bounded', () => {
   })
 
   it('performs one initial attempt plus the configured retry and then stops', async () => {
-    getMock.mockRejectedValue(axiosError(500))
+    getMock.mockRejectedValueOnce(axiosError(500)).mockRejectedValueOnce(axiosError(500))
 
-    renderPage(<AgentsPage />, 1)
+    renderPage(<EndpointManagementPage />, 1)
     await screen.findByRole('alert')
 
     const afterFailure = getMock.mock.calls.length

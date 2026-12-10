@@ -27,7 +27,7 @@ class HTTPClientConfig:
 
     def __init__(
         self,
-        base_url: str = "https://api.sentinelwatch.local",
+        base_url: str = "http://127.0.0.1:8001",
         api_prefix: str = "/agent/v1",
         timeout: int = 30,
         max_retries: int = 3,

@@ -53,4 +53,6 @@ def downgrade() -> None:
     op.drop_index(op.f('ix_enrollment_tokens_expires_at'), table_name='enrollment_tokens')
     op.drop_index(op.f('ix_enrollment_tokens_deleted_at'), table_name='enrollment_tokens')
     op.drop_table('enrollment_tokens')
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("DROP TYPE IF EXISTS enrollmenttokenstatus")
     # ### end Alembic commands ###
