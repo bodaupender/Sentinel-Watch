@@ -158,7 +158,7 @@ SentinelWatch follows defensive security principles:
 - **Agent Authentication** - Per-agent bearer tokens over TLS; mTLS client-certificate authentication is not implemented
 - **Input Validation** - Strict Pydantic validation on all telemetry
 - **Secret Redaction** - Automatic redaction of credentials from command lines
-- **Audit Trail** - Immutable logging of all administrative actions
+- **Audit Trail** - Append-only administrative action log (no update or delete endpoints); records age out under the configured retention policy
 - **RBAC** - Role-based access control (admin, analyst, viewer)
 - **MFA** - TOTP support for administrative accounts
 
@@ -171,7 +171,8 @@ See [docs/01-baseline-audit/security-design.md](docs/01-baseline-audit/security-
 - [Security Design](docs/01-baseline-audit/security-design.md) - Security implementation details
 - [Data Flow](docs/01-baseline-audit/data-flow.md) - Detailed data flow diagrams
 - [Development Plan](docs/01-baseline-audit/development-plan.md) - Phase-by-phase implementation plan
-- [Acceptance Matrix](docs/01-baseline-audit/acceptance-matrix.md) - Current implementation and verification status
+- [Acceptance Matrix](docs/01-baseline-audit/acceptance-matrix.md) - Implementation and verification status as reviewed on 2026-11-17
+- [API Reference](docs/api.md) - Dashboard and agent endpoints (46 of the current 92 operations); the complete schema is served at `/docs` while the backend runs in debug mode
 
 ## Development Phases
 
@@ -180,13 +181,17 @@ Status distinguishes implementation from verification: a component may be implem
 | Phase | Status | Description |
 |-------|--------|-------------|
 | **Phase 1** | ✅ Complete | Architecture, security design, and project foundation |
-| Phase 2 | ✅ Implemented | Windows monitoring agent; the completion report marks this phase complete. The recorded baseline still shows 2 agent test failures. |
-| Phase 3 | 🟡 Implemented; verification needed | Backend API and detection engine are present. See the technical debt and audit documents for known issues that need confirmation against the current code. |
-| Phase 4 | 🟡 Implemented; verification needed | SOC dashboard is present. The recorded baseline build passed, but it found no frontend unit tests. |
-| Phase 5 | 🟡 Partially implemented | Detection rules and tests are present; 2 agent tests failed in the recorded baseline, and Bandit was not run. |
-| Phase 6 | 🟡 In progress | Installer and release workflow are present; final hardening and security verification remain. |
+| Phase 2 | ✅ Complete | Windows monitoring agent: process, service, startup, and event-log collectors (212 tests) |
+| Phase 3 | ✅ Implemented | Backend API and detection engine with a real condition evaluator |
+| Phase 4 | ✅ Implemented | SOC dashboard with 19 pages and 182 component/workflow tests |
+| Phase 5 | ✅ Implemented | Detection rules and tests; rule-matrix and tenant-isolation suites |
+| Phase 6 | ✅ Implemented | Installer, release workflow, and security hardening (JWT, refresh rotation, headers, rate limiting) |
+| Phase 7 | ✅ Implemented | Idempotent ingestion, telemetry schema contract, runtime reliability |
+| Phase 8 | ✅ Implemented | Reliability and security: buffering, backpressure, stress verification, multi-tenant isolation |
 
-The verification notes above come from the recorded baseline report dated 2026-11-14, not a fresh test run. See the [baseline test report](docs/01-baseline-audit/BASELINE_TEST_REPORT.md), [feature implementation matrix](docs/01-baseline-audit/FEATURE_IMPLEMENTATION_MATRIX.md), and [technical debt register](docs/01-baseline-audit/TECHNICAL_DEBT.md) for details.
+**Current verification (2026-12-12):** backend 506 tests, Windows agent 212 tests, and dashboard 182 tests pass; the dashboard type-check, lint, and production build succeed. Known limitations: agent mutual TLS (mTLS) is not implemented, AI investigation runs against a local Ollama instance only, and the agent supports Windows only. [docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md](docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md) records the limitations known at audit time, some of which have since been addressed.
+
+Earlier baseline audits, per-phase reports, and work-package remediation records are preserved under [docs/01-baseline-audit/](docs/01-baseline-audit/) and [docs/history/](docs/history/). They are historical records and may describe issues that have since been fixed.
 
 ## Contributing
 
