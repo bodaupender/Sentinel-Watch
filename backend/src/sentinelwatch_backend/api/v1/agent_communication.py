@@ -1341,14 +1341,14 @@ async def re_enroll_agent(
 
     logger.info("agent_re_enrolled", agent_id=existing.id, hostname=request.hostname)
 
-    config_data = get_config().agent_config
+    config_data, config_version = _effective_agent_config(existing)
     return ReEnrollmentResponse(
         agent_id=existing.id,
         agent_token=agent_token,
         agent_refresh_token=refresh_token,
         client_certificate=None,
         ca_certificate=None,
-        config=config_data.model_dump(),
+        config=config_data,
         config_signature=_sign_config_for_agent(config_data, config_version),
-        config_version=existing.config_version,
+        config_version=config_version,
     )
