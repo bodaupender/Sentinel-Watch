@@ -8,6 +8,7 @@ Uses plain string categories/severities to avoid Pydantic v2 schema issues.
 from __future__ import annotations
 
 import logging
+import ntpath
 import os
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -623,10 +624,13 @@ class DetectionEngine:
             norm.setdefault("service_account", norm.pop("account", None))
             norm.setdefault("service_start_type", norm.pop("start_type", None))
             norm.setdefault("service_status", norm.pop("status", None))
-            # Derive directory from path for writable-directory checks
+            # Derive directory from path for writable-directory checks. Service
+            # paths are Windows paths, so split them with Windows rules on every
+            # host: the Linux CI runner's os.path.dirname(r"C:\\App\\svc.exe")
+            # returns "", which silently disabled SV-003 there.
             bp = norm.get("service_binary_path")
             if bp and "service_binary_directory" not in norm:
-                norm["service_binary_directory"] = str(Path(bp).parent) if isinstance(bp, Path) else os.path.dirname(str(bp))
+                norm["service_binary_directory"] = ntpath.dirname(str(bp).strip('"'))
 
             # Quoting analysis is pure string work on the reported image path,
             # so it is derived here rather than trusted from the agent. This is
