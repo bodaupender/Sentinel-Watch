@@ -235,7 +235,7 @@ The retention values below are target policy defaults from configuration. No sch
 | Agent cert stolen | Anomalous geo/IP, concurrent heartbeats | Revoke cert, re-enroll agent |
 | Backend DB breach | Audit log anomalies, unexpected queries | Rotate all secrets, restore from backup |
 | Analyst account compromised | Impossible travel, new device | Force MFA reset, revoke sessions |
-| Detection rule tampered | Config signature verification fails | Alert, rollback to last signed config |
+| Detection rule tampered | Backend signs agent config; agent-side verification is not implemented, so tampering on the wire is not currently detected by the agent | Alert on backend-side changes; agent-side verification is a known limitation |
 
 ### Forensic Readiness
 - All telemetry hashed (SHA-256) on receipt

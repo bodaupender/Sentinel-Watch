@@ -205,5 +205,5 @@ These are recorded, not fixed: WP-08 was authorized as agent-only.
 | Disabled mode remains compatible | **PASS** — bytes and headers unchanged; backend ingest of the captured bytes: 3 accepted, replay reports 3 duplicates |
 | Retry and idempotency remain correct | **PASS** — retries replay identical bytes and headers; backend deduplicates a replay |
 | Performance measurements documented | **PASS** — §5, `measurements.json` |
-| All relevant regression tests pass | **PASS** — agent 212 passed; backend ingestion/wire 31 passed; full backend 452 passed, 2 xfailed |
+| All relevant regression tests pass | **PASS** — agent 212 passed; backend ingestion/wire 31 passed; full backend 506 passed, 7 warnings |
 | Existing repository changes preserved | **PASS** — see the WP-08 report for the git reconciliation |
