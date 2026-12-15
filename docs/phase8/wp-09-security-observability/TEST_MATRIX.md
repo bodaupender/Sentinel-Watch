@@ -14,8 +14,8 @@ run from `backend/` because `alembic.ini` is resolved relative to the working di
 | Gate | Command | Result |
 |---|---|---|
 | WP-09 backend tests | `cd backend && .venv/Scripts/python.exe -m pytest tests/test_wp09_security_headers.py tests/test_wp09_observability.py -q` | ✅ **38 passed** in 4.65 s |
-| Full backend suite | `cd backend && .venv/Scripts/python.exe -m pytest -q` | ✅ **490 passed, 2 xfailed** in 247.24 s |
-| Full frontend suite | `cd frontend && npx vitest run` | ✅ **167 passed**, 14 files |
+| Full backend suite | `cd backend && .venv/Scripts/python.exe -m pytest -q` | ✅ **506 passed, 7 warnings** in 242.82 s |
+| Full frontend suite | `cd frontend && npx vitest run` | ✅ **182 passed**, 15 files |
 | TypeScript + production build | `cd frontend && npm run build` (`tsc && vite build`) | ✅ build succeeded in 14.26 s |
 | Dev server headers | `curl -sS -D - -o /dev/null http://127.0.0.1:3000/` | ✅ CSP + 4 headers on the document |
 | Preview server headers | `curl -sS -D - -o /dev/null http://127.0.0.1:4173/` | ✅ production policy on the document |
