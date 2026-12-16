@@ -210,7 +210,7 @@ Implementing changes for these would risk breaking working error handling.
 ## 4. Verification gates for every package
 
 1. `cd frontend && npm run typecheck` and `npm test` (page tests from WP-03 once available).
-2. `cd backend && python -m pytest` (backend suite: 428 tests as last recorded).
+2. `cd backend && python -m pytest` (backend suite: 506 tests as of 2026-12-12).
 3. `cd agent && python -m pytest` (agent suite as last recorded).
 4. Browser re-run of the P8-08 harness with **focus forced** (the harness should expose a
    `--focus` mode so results are not contaminated by the window state again):

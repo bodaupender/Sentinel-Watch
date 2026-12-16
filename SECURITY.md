@@ -14,7 +14,7 @@ to the latest published release line only.
 ## Reporting a Vulnerability
 
 Please report security vulnerabilities privately to the maintainers via
-[GitHub security advisories](https://github.com/bodaupender/SentinelWatch/security/advisories/new)
+[GitHub security advisories](https://github.com/bodaupender/Sentinel-Watch/security/advisories/new)
 ("Report a vulnerability" on the **Security** tab of this repository). Do not open a
 public GitHub issue for anything security-related.
 

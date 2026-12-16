@@ -91,7 +91,7 @@
   ],
   "regression": {
     "wp06_tests": "20 passed, 2 xfailed (22 collected)",
-    "backend_full_suite": "448 passed, 2 xfailed, 7 warnings (251.88 s)",
+    "backend_full_suite": "448 passed, 2 xfailed, 7 warnings (251.88 s) as of 2026-12-01; 506 passed, 7 warnings (242.82 s) as of 2026-12-12",
     "first_full_run_with_fk_enabled": "445 passed, 2 xfailed, 3 errors (fixture insert order); after the fixture fix: 448 passed, 0 errors"
   },
   "not_verified": [

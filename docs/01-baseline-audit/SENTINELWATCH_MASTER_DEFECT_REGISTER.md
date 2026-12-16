@@ -52,7 +52,7 @@ Status vocabulary
 > idempotent); SW-102/SW-212 **verified isolated** on every surface that answers; SW-203
 > **CONFIRMED DEFECT** (measured: cross-worker SSE invalidation absent, same-worker control
 > delivered); SW-213 and SW-214 **closed**; SW-201/SW-202 remain **BLOCKED** with probe evidence;
-> **SW-215 added** (reports 500s). Full suite 448 passed, 2 xfailed. See
+> **SW-215 added** (reports 500s). Full suite 506 passed, 7 warnings (as of 2026-12-12). See
 > `WP_06_REMEDIATION_REPORT.md` and `docs/phase8/wp-06-verification/`.
 
 > **Status update 2026-12-01 (WP-07):** SW-007 is fixed and verified — a shared `isQueryPaused()`
@@ -95,7 +95,7 @@ Status vocabulary
 > `sentinelwatch_http_requests_total` and `sentinelwatch_http_request_duration_seconds` (labelled
 > by route **template**) and one correlated `http_request` log line per request — traced by
 > `request_id` and proved not to log credentials. OpenTelemetry tracing was **not** added. 38 new
-> backend tests and 30 new frontend tests; full backend 490 passed / 2 xfailed, full frontend 167
+> backend tests and 30 new frontend tests; full backend 506 passed, full frontend 182 (as of 2026-12-12)
 > passed, `tsc` + production build clean. Residual, **not fixed**: dead duplicate middleware in
 > `backend/src/sentinelwatch_backend/__init__.py` (WP-09-F1), `/ready` echoing raw dependency
 > errors (F2), `/docs` CSP exemption (F3), production-build sourcemaps (F4), `/metrics` trailing

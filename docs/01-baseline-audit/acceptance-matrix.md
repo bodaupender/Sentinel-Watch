@@ -23,7 +23,7 @@
 
 ## Security and operational gaps
 
-- The current agent channel uses HTTPS with bearer credentials. Client-certificate mTLS and certificate pinning are not implemented. Configuration integrity is now signed with HMAC-SHA256 (`security/config_signing.py`) — agents can verify config has not been tampered with on the wire. Executable signature verification remains unimplemented.
+- The current agent channel uses HTTPS with bearer credentials. Client-certificate mTLS and certificate pinning are not implemented. The backend signs agent configuration with HMAC-SHA256 (`security/config_signing.py`); agent-side verification of that signature is not implemented. Executable signature verification remains unimplemented.
 - API token-bucket limits now cover general, agent, authentication, and registration requests. The implementation is per-IP and process-local; production multi-worker or replicated deployments still need shared gateway enforcement.
 - Retention periods are configured but no scheduled database purge job enforces them.
 - Process and service current inventory is computed from historical telemetry; separate inventory and event tables are not implemented.

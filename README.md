@@ -33,7 +33,7 @@ SentinelWatch is a comprehensive Windows endpoint monitoring platform designed f
 - **Startup Inventory** - Registry Run keys, scheduled tasks, startup folders, WMI subscriptions
 - **Event Log Collection** - Configured Windows event log channels are polled for selected security-relevant events
 - **Agent Authentication** - Unique short-lived access tokens and rotating refresh credentials per endpoint; use HTTPS for remote deployments
-- **Configurable Collection** - Adjustable intervals, batching, compression
+- **Configurable Collection** - Adjustable intervals and batching
 - **Secret Redaction** - Automatic redaction of secrets from command lines
 - **Health Monitoring** - Self-reporting CPU, memory, disk, queue metrics
 
@@ -43,7 +43,7 @@ SentinelWatch is a comprehensive Windows endpoint monitoring platform designed f
 - **Alert Management** - Triage workflow (new → investigating → resolved)
 - **Evidence Storage** - Raw telemetry snapshots linked to alerts
 - **Agent Management** - Registration, heartbeat, configuration distribution
-- **Authentication** - JWT with refresh tokens, Argon2id password hashing, MFA (TOTP); config signing via HMAC-SHA256 so agents verify integrity
+- **Authentication** - JWT with refresh tokens, Argon2id password hashing, MFA (TOTP); the backend signs agent configuration with HMAC-SHA256. Agent-side verification of that signature is not implemented
 - **Alert Deduplication** - Entity-aware stable keys prevent cross-process suppression; correlation IDs link related alerts to the same telemetry batch
 - **Evidence Traceability** - Every alert stores raw telemetry JSONB linked by FK for full investigation chain
 - **Audit Logging** - Administrative action history
@@ -122,7 +122,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -SkipStart
 Then start the services with `scripts\start.ps1` and stop them with `scripts\stop.ps1`.
 ### GitHub releases
 
-Pushing a version tag such as `v1.0.0` runs the Windows release workflow. It checks the backend tests and frontend build, then attaches a clean `SentinelWatch-v1.0.0-windows.zip` source bundle to the GitHub Release. Download and extract that bundle before running the installer above. The bundle does not contain `.env` secrets, local databases, virtual environments, or installed dependencies.
+Pushing a version tag such as `v1.0.1` runs the Windows release workflow. It checks the backend tests and frontend build, then attaches a clean `SentinelWatch-v1.0.1-windows.zip` source bundle to the GitHub Release. Download and extract that bundle before running the installer above. The bundle does not contain `.env` secrets, local databases, virtual environments, or installed dependencies.
 
 ## Project Structure
 
@@ -189,7 +189,7 @@ Status distinguishes implementation from verification: a component may be implem
 | Phase 7 | ✅ Implemented | Idempotent ingestion, telemetry schema contract, runtime reliability |
 | Phase 8 | ✅ Implemented | Reliability and security: buffering, backpressure, stress verification, multi-tenant isolation |
 
-**Current verification (2026-12-12):** backend 506 tests, Windows agent 212 tests, and dashboard 182 tests pass; the dashboard type-check, lint, and production build succeed. Known limitations: agent mutual TLS (mTLS) is not implemented, AI investigation runs against a local Ollama instance only, and the agent supports Windows only. [docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md](docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md) records the limitations known at audit time, some of which have since been addressed.
+**Current verification (2026-12-12):** backend 506 tests, Windows agent 212 tests, and dashboard 182 tests pass; the dashboard type-check, lint, and production build succeed. Known limitations: agent mutual TLS (mTLS) is not implemented, AI investigation runs against a local Ollama instance only, the agent supports Windows only, and the backend signs agent configuration with HMAC-SHA256 but the agent does not verify that signature. [docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md](docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md) records the limitations known at audit time, some of which have since been addressed.
 
 Earlier baseline audits, per-phase reports, and work-package remediation records are preserved under [docs/01-baseline-audit/](docs/01-baseline-audit/) and [docs/history/](docs/history/). They are historical records and may describe issues that have since been fixed.
 

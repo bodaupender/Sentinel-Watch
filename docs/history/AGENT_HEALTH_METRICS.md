@@ -39,7 +39,7 @@ Both scopes use the same counter names (`HealthMonitor._COUNTER_NAMES`, also
 > `events_rejected` is now **deprecated**: it is no longer a rejection counter but an aggregate
 > (`attempt-failed + validation-rejected + locally dropped`), kept for one release with unchanged
 > arithmetic. The authoritative definitions, lifecycle, worked examples and invariant are in
-> [`docs/phase8/wp-05-telemetry-accounting/COUNTER_SEMANTICS.md`](docs/phase8/wp-05-telemetry-accounting/COUNTER_SEMANTICS.md).
+> [`docs/phase8/wp-05-telemetry-accounting/COUNTER_SEMANTICS.md`](../phase8/wp-05-telemetry-accounting/COUNTER_SEMANTICS.md).
 > Sections 5 and 9 below are corrected accordingly.
 
 `record_success()` / `record_failure()`-style updates increment the session counter and mirror the
