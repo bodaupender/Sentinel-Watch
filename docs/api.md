@@ -423,34 +423,6 @@ Get agent health metrics.
 }
 ```
 
-### Alert
-```json
-{
-  "id": "string",
-  "agent_id": "string",
-  "rule_id": "string",
-  "rule_name": "string",
-  "severity": "critical|high|medium|low|info",
-  "status": "new|investigating|true_positive|false_positive|benign|resolved|suppressed",
-  "mitre_techniques": ["T1059.001"],
-  "mitre_tactics": ["TA0002"],
-  "correlation_key": "string",
-  "finding_count": 1,
-  "summary": "string",
-  "description": "string",
-  "evidence_id": "string",
-  "assignee": "string",
-  "triage_notes": "string",
-  "triaged_at": "datetime",
-  "resolution": "true_positive|false_positive|benign|suppressed",
-  "resolution_notes": "string",
-  "resolved_at": "datetime",
-  "resolved_by": "string",
-  "created_at": "datetime",
-  "updated_at": "datetime"
-}
-```
-
 ### Evidence
 ```json
 {
