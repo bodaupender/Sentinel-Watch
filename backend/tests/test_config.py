@@ -180,7 +180,7 @@ class TestBackendConfig:
         config = BackendConfig()
 
         intervals = config.agent_config.collection_intervals
-        assert intervals["process"] == 5
+        assert intervals["process"] == 30
         assert intervals["service"] == 30
         assert intervals["heartbeat"] == 30
         assert intervals["startup"] == 3600

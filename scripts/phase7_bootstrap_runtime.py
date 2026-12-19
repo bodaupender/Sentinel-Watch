@@ -92,7 +92,7 @@ def main() -> int:
         },
         "agent": {"enrollment_token": enrollment_token, "tags": "phase7"},
         "collection": {
-            "process": 5,
+            "process": 30,
             "service": 10,
             "startup": 3600,
             "eventlog": 10,

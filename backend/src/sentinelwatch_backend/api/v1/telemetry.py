@@ -33,7 +33,7 @@ def _classify_snapshot_freshness(snapshots, check_time: datetime):
     reporting = [
         (agent_id, latest_at)
         for agent_id, latest_at in normalized
-        if (check_time - latest_at).total_seconds() <= 180
+        if (check_time - latest_at).total_seconds() <= 300
     ]
     newest = max((latest_at for _, latest_at in normalized), default=None)
     return reporting, newest, len(normalized) - len(reporting)

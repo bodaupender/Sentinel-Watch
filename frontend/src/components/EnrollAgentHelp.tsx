@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { Plus } from 'lucide-react'
 import { Button } from '@components/ui/button'
 import {
@@ -20,34 +21,81 @@ export function EnrollAgentHelp() {
         Enroll Agent
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="sm:max-w-xl">
+        <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>Enroll a Windows endpoint</DialogTitle>
             <DialogDescription>
-              An agent is a small program that runs on each computer you want SentinelWatch to monitor.
-              It sends process, service, startup, and available Windows event data to this dashboard.
+              Choose one option and do the steps in order. If SentinelWatch runs on this computer, use Option 1.
+              To monitor a different computer, use Option 2.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 text-sm text-muted-foreground">
-            <p>
-              This button opens setup guidance; it does not install software on another computer.
-              To enroll a device, install and run the SentinelWatch agent on that device.
-            </p>
-            <ol className="list-decimal space-y-2 pl-5">
-              <li>Configure the agent with the backend address and its enrollment credential.</li>
-              <li>Keep the credential in the <code>SW_AGENT_AGENT__ENROLLMENT_TOKEN</code> environment variable; never put it in source code or share it in chat.</li>
-              <li>Start the agent. It registers with the backend and begins sending telemetry; this page refreshes automatically.</li>
-            </ol>
+            <section className="space-y-2 rounded-md border border-border p-3">
+              <h3 className="font-semibold text-foreground">Option 1 — This PC (first time setup)</h3>
+              <p>Use this when SentinelWatch is installed on the same computer that runs the dashboard.</p>
+              <ol className="list-decimal space-y-1 pl-5">
+                <li>Open PowerShell in the SentinelWatch folder.</li>
+                <li>
+                  Run <code className="rounded bg-muted px-1">.\scripts\start.ps1</code>.
+                </li>
+                <li>The launcher starts the backend, the dashboard, and the local agent. The local agent enrolls this PC automatically.</li>
+                <li>Wait a few seconds. This PC appears on the Endpoints page.</li>
+              </ol>
+              <p className="text-xs">
+                You do not need to create a token for this PC. The launcher provisions a local token in <code>.env</code>.
+              </p>
+            </section>
+
+            <section className="space-y-2 rounded-md border border-border p-3">
+              <h3 className="font-semibold text-foreground">Option 2 — Another PC (dashboard token)</h3>
+              <p>Use this to monitor a different Windows computer.</p>
+              <ol className="list-decimal space-y-1 pl-5">
+                <li>
+                  <strong className="text-foreground">Step 1:</strong> Open{' '}
+                  <Link to="/enrollment-tokens" className="text-primary underline" onClick={() => setOpen(false)}>
+                    Enrollment Tokens
+                  </Link>{' '}
+                  and click <strong className="text-foreground">Create token</strong>. Copy the token. You can see it only once.
+                </li>
+                <li>
+                  <strong className="text-foreground">Step 2:</strong> On the other PC, install SentinelWatch and set these variables
+                  before you start the agent:
+                  <ul className="list-disc space-y-1 pl-5">
+                    <li>
+                      <code className="rounded bg-muted px-1">SW_AGENT_BACKEND__URL=http://&lt;backend-address&gt;:8001</code>
+                    </li>
+                    <li>
+                      <code className="rounded bg-muted px-1">SW_AGENT_AGENT__ENROLLMENT_TOKEN=&lt;your token&gt;</code>
+                    </li>
+                  </ul>
+                </li>
+                <li>Start the agent. The endpoint appears on this page after it registers.</li>
+              </ol>
+            </section>
+
             <p className="rounded-md border border-border bg-muted/40 p-3">
-              This local backend currently listens only on this computer at <code>127.0.0.1:8001</code>.
-              Other computers cannot reach it until you deliberately configure a trusted network address and secure transport.
+              <strong className="text-foreground">Which one first?</strong> For this PC, run Option 1 now. For another PC, create
+              the token first (Step 1), then start the agent on that PC (Step 2).
+            </p>
+            <p className="rounded-md border border-border bg-muted/40 p-3">
+              This local backend listens only on this computer at <code>127.0.0.1:8001</code>. Other computers cannot reach it
+              until you configure a trusted network address and secure transport.
             </p>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setOpen(false)}>Close</Button>
+            <Button variant="outline" onClick={() => setOpen(false)}>
+              Close
+            </Button>
+            <Button asChild>
+              <Link to="/enrollment-tokens" onClick={() => setOpen(false)}>
+                Open Enrollment Tokens
+              </Link>
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
     </>
   )
 }
+
+export default EnrollAgentHelp

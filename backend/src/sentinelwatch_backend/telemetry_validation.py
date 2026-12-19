@@ -263,7 +263,7 @@ def validate_record(
 # source, name and empty command). Both are preserved when the agent retries a
 # batch, so retries still deduplicate exactly.
 _IDENTITY_FIELDS = {
-    "process": ("pid", "name", "create_time", "collected_at", "sequence"),
+    "process": ("pid", "name", "collected_at", "sequence"),
     "service": ("name", "status", "start_type", "collected_at", "sequence"),
     "startup": ("source", "name", "command", "collected_at", "sequence"),
     "eventlog": ("source", "channel", "record_id", "event_id", "event_timestamp", "sequence"),
