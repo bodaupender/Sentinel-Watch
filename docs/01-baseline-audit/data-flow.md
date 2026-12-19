@@ -126,7 +126,7 @@ Agent Process                          Backend API
   "ca_certificate": "-----BEGIN CERTIFICATE-----...",
   "config": {
     "collection_intervals": {
-      "process": 5,
+      "process": 30,
       "service": 30,
       "startup": 3600,
       "eventlog": 10,

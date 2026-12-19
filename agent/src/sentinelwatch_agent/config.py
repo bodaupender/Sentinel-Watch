@@ -86,7 +86,7 @@ class AgentIdentityConfig(BaseModel):
 class CollectionConfig(BaseModel):
     """Telemetry collection intervals (seconds)."""
 
-    process: int = Field(default=5, ge=3, le=300)
+    process: int = Field(default=30, ge=3, le=300)
     service: int = Field(default=30, ge=5, le=3600)
     startup: int = Field(default=3600, ge=30, le=86400)
     eventlog: int = Field(default=10, ge=1, le=3600)

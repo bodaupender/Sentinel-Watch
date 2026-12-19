@@ -27,7 +27,7 @@ def test_agent_without_override_receives_current_server_default_version():
 
     config, version = _effective_agent_config(agent)
 
-    assert config["collection_intervals"]["process"] == 5
+    assert config["collection_intervals"]["process"] == 30
     assert version == 4
 
 

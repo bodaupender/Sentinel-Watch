@@ -7,7 +7,7 @@ def test_stale_agent_snapshots_are_excluded_from_current_inventory():
     now = datetime.now(timezone.utc)
     snapshots = [
         ("fresh-agent", now - timedelta(seconds=90)),
-        ("stale-agent", now - timedelta(seconds=181)),
+        ("stale-agent", now - timedelta(seconds=301)),
     ]
 
     reporting, newest, stale_count = _classify_snapshot_freshness(snapshots, now)

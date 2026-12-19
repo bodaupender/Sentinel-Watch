@@ -256,7 +256,7 @@ class AgentConfigConfig(BaseModel):
 
     version: int = 1
     collection_intervals: dict[str, int] = Field(default_factory=lambda: {
-        "process": 5,
+        "process": 30,
         "service": 30,
         "startup": 3600,
         "eventlog": 10,

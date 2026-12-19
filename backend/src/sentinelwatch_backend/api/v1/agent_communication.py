@@ -17,7 +17,7 @@ import re
 import secrets
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status, Header
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Header
 from pydantic import BaseModel, Field
 from sqlalchemy import DateTime, case, cast, desc, func, or_, select, update
 
@@ -551,10 +551,12 @@ async def _consume_enrollment_token(db: AsyncSession, enrollment: EnrollmentToke
 @router.post("/register", response_model=AgentRegistrationResponse, status_code=status.HTTP_201_CREATED)
 async def register_agent(
     request: AgentRegistrationRequest,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """Register a new agent endpoint or re-enroll existing."""
     enrollment, organization_id = await _resolve_enrollment_token(db, request.enrollment_token)
+    client_ip = http_request.client.host if http_request.client else None
 
     # Check if agent already exists by machine_guid
     result = await db.execute(select(Agent).filter(Agent.machine_guid == request.machine_guid))
@@ -587,6 +589,8 @@ async def register_agent(
         existing.hostname = request.hostname
         existing.os_version = request.os_version
         existing.agent_version = request.agent_version
+        existing.ip_address = client_ip or existing.ip_address
+        existing.last_seen_ip = client_ip or existing.last_seen_ip
         existing.deleted_at = None
         existing.credential_version += 1
         existing.last_seen = datetime.now(timezone.utc)
@@ -634,6 +638,8 @@ async def register_agent(
         organization_id=organization_id,
         enrollment_token=None,
         enrolled_at=datetime.now(timezone.utc),
+        ip_address=client_ip,
+        last_seen_ip=client_ip,
         tags=request.tags,
         status=AgentStatus.ONLINE.value,
         last_seen=datetime.now(timezone.utc),
@@ -672,6 +678,7 @@ async def register_agent(
 @router.post("/heartbeat", response_model=HeartbeatResponse)
 async def agent_heartbeat(
     request: HeartbeatRequest,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     authorization: Optional[str] = Header(None),
 ):
@@ -696,6 +703,10 @@ async def agent_heartbeat(
     agent.last_seen = datetime.now(timezone.utc)
     agent.last_heartbeat = datetime.now(timezone.utc)
     agent.status = AgentStatus.ONLINE.value
+    client_ip = http_request.client.host if http_request.client else None
+    if client_ip:
+        agent.ip_address = client_ip
+        agent.last_seen_ip = client_ip
     # ``health`` already carries both metric blocks (``health_metrics.session``
     # and ``health_metrics.lifetime``). Store the payload verbatim: the server
     # must never derive lifetime totals from session counters.
@@ -1078,7 +1089,7 @@ async def submit_telemetry(
                     Alert.agent_id == request.agent_id,
                     Alert.created_at >= now_utc - timedelta(seconds=rule.duplicate_window_seconds),
                 )
-                existing = (await db.execute(existing_stmt)).scalar_one_or_none()
+                existing = (await db.execute(existing_stmt)).scalars().first()
                 if existing:
                     # Duplicate — do NOT count as a new alert and do NOT create evidence.
                     logger.debug(

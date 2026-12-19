@@ -7,7 +7,7 @@ import secrets
 from copy import deepcopy
 from datetime import datetime, timezone, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from pydantic import BaseModel, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, desc, asc, or_
@@ -141,6 +141,7 @@ def _effective_agent_config(agent: Agent) -> tuple[dict, int]:
 @router.post("/register", response_model=AgentResponse, status_code=status.HTTP_201_CREATED)
 async def register_agent(
     agent_data: AgentRegister,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
     organization: Organization = Depends(get_current_organization_admin),
@@ -161,6 +162,8 @@ async def register_agent(
     result = await db.execute(select(Agent).filter(Agent.machine_guid == agent_data.machine_guid))
     existing = result.scalar_one_or_none()
 
+    client_ip = http_request.client.host if http_request.client else None
+
     if existing:
         if existing.organization_id != organization.id:
             raise HTTPException(status_code=409, detail="Endpoint identity is already enrolled")
@@ -168,6 +171,8 @@ async def register_agent(
         existing.hostname = agent_data.hostname
         existing.os_version = agent_data.os_version
         existing.agent_version = agent_data.agent_version
+        existing.ip_address = client_ip or existing.ip_address
+        existing.last_seen_ip = client_ip or existing.last_seen_ip
         existing.enrollment_token = None
         if not existing.last_heartbeat:
             existing.status = "unregistered"
@@ -183,6 +188,8 @@ async def register_agent(
         agent_version=agent_data.agent_version,
         organization_id=organization.id,
         enrollment_token=None,
+        ip_address=client_ip,
+        last_seen_ip=client_ip,
         tags=agent_data.tags,
         status="unregistered",
     )

@@ -153,6 +153,28 @@ export function EnrollmentTokensPage() {
         }
       />
 
+      <Card className="mb-4 border-border bg-muted/30">
+        <CardContent className="space-y-2 pt-4 text-sm text-muted-foreground">
+          <p className="font-medium text-foreground">How to enroll an endpoint</p>
+          <ol className="list-decimal space-y-1 pl-5">
+            <li>
+              <strong className="text-foreground">Step 1:</strong> Create a token on this page. Copy the token. You can see it only
+              once.
+            </li>
+            <li>
+              <strong className="text-foreground">Step 2:</strong> On the endpoint PC, set{' '}
+              <code className="rounded bg-muted px-1">SW_AGENT_BACKEND__URL</code> to this backend and{' '}
+              <code className="rounded bg-muted px-1">SW_AGENT_AGENT__ENROLLMENT_TOKEN</code> to the token. Then start the agent.
+            </li>
+            <li>The endpoint appears on the Endpoints page after it registers.</li>
+          </ol>
+          <p className="text-xs">
+            For this PC, <code className="rounded bg-muted px-1">.\scripts\start.ps1</code> enrolls it for you. Use a token on
+            this page for another PC.
+          </p>
+        </CardContent>
+      </Card>
+
       {createdToken && (
         <Card className="mb-4 border-emerald-500/50 bg-emerald-500/5">
           <CardHeader className="flex flex-row items-start justify-between space-y-0">
@@ -180,6 +202,19 @@ export function EnrollmentTokensPage() {
               Token prefix: <code className="font-mono">{createdToken.prefix}</code>. Store the full value in a secrets manager or deploy it
               directly to the agent configuration; do not commit it to source control.
             </p>
+            <div className="rounded-md border border-border bg-background/60 p-3 text-xs">
+              <p className="font-medium text-foreground">Next: use this token on the endpoint PC</p>
+              <ol className="mt-1 list-decimal space-y-1 pl-5">
+                <li>Install SentinelWatch on the endpoint PC.</li>
+                <li>
+                  Set <code className="rounded bg-muted px-1">SW_AGENT_BACKEND__URL=http://&lt;backend-address&gt;:8001</code>.
+                </li>
+                <li>
+                  Set <code className="rounded bg-muted px-1">SW_AGENT_AGENT__ENROLLMENT_TOKEN</code> to the token above.
+                </li>
+                <li>Start the agent. The endpoint appears on the Endpoints page.</li>
+              </ol>
+            </div>
           </CardContent>
         </Card>
       )}

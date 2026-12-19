@@ -23,6 +23,35 @@ _engine = None
 _session_factory: Optional[async_sessionmaker[AsyncSession]] = None
 
 
+_SQLITE_BUSY_TIMEOUT_SECONDS = 60
+_SQLITE_BUSY_TIMEOUT_MS = _SQLITE_BUSY_TIMEOUT_SECONDS * 1000
+
+
+def _sqlite_connect_args() -> dict:
+    return {"check_same_thread": False, "timeout": _SQLITE_BUSY_TIMEOUT_SECONDS}
+
+
+def _configure_sqlite_engine(engine) -> None:
+    """Make SQLite wait for the write lock instead of failing with 'database is locked'.
+
+    The agent writes telemetry in large batches while the dashboard reads and
+    writes at the same time. WAL lets readers continue while a writer works,
+    and the busy timeout makes writers wait for the lock instead of failing at
+    once.
+    """
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def set_sqlite_pragma(dbapi_connection, connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
+
+
 class Base(DeclarativeBase):
     """Base class for all ORM models."""
 
@@ -53,18 +82,12 @@ def get_engine():
         _engine = create_async_engine(
             config.database.url,
             echo=config.database.echo,
-            connect_args={"check_same_thread": False} if is_sqlite else {},
+            connect_args=_sqlite_connect_args() if is_sqlite else {},
             **engine_kwargs,
         )
 
-        # Enable foreign keys for SQLite
         if is_sqlite:
-
-            @event.listens_for(_engine.sync_engine, "connect")
-            def set_sqlite_pragma(dbapi_connection, connection_record):
-                cursor = dbapi_connection.cursor()
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.close()
+            _configure_sqlite_engine(_engine)
 
     return _engine
 
@@ -101,17 +124,12 @@ async def init_database() -> None:
     _engine = create_async_engine(
         config.database.url,
         echo=config.database.echo,
-        connect_args={"check_same_thread": False} if is_sqlite else {},
+        connect_args=_sqlite_connect_args() if is_sqlite else {},
         **engine_kwargs,
     )
 
     if is_sqlite:
-
-        @event.listens_for(_engine.sync_engine, "connect")
-        def set_sqlite_pragma(dbapi_connection, connection_record):
-            cursor = dbapi_connection.cursor()
-            cursor.execute("PRAGMA foreign_keys=ON")
-            cursor.close()
+        _configure_sqlite_engine(_engine)
 
     _session_factory = async_sessionmaker(
         _engine,
