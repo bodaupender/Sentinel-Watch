@@ -29,6 +29,10 @@ class AgentCredential(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     rotated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    # The token replaced by the most recent rotation. It stays valid for a
+    # short grace window so a lost refresh response cannot lock the agent out.
+    previous_token_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    previous_token_expires_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
 
     agent = relationship("Agent", back_populates="credential")
 

@@ -10,6 +10,7 @@ Implements secure agent-to-backend communication:
 
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone, timedelta
+import asyncio
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Header
 from pydantic import BaseModel, Field
-from sqlalchemy import DateTime, case, cast, desc, func, or_, select, update
+from sqlalchemy import DateTime, and_, case, cast, desc, func, or_, select, update
 
 from ...database import get_db
 from ...models import Agent, AgentCredential, EnrollmentToken, EnrollmentTokenStatus, ProcessTelemetry, ServiceTelemetry, StartupInventory, EventLogEntry, AgentHealth, User
@@ -36,6 +37,11 @@ router = APIRouter(prefix="/agent/v1", tags=["agent-communication"])
 
 AGENT_ACCESS_TOKEN_TTL = timedelta(minutes=15)
 AGENT_REFRESH_TOKEN_TTL = timedelta(days=90)
+# A refresh token rotated by the server stays usable for this short window as
+# the *previous* token. Without it, a response lost to a timeout or a crash
+# leaves the agent with a token the server no longer knows, and the endpoint
+# stays locked out with HTTP 401 until someone repairs it by hand.
+AGENT_REFRESH_TOKEN_GRACE_SECONDS = 120
 
 TELEMETRY_MODELS = {
     "process": ProcessTelemetry,
@@ -426,7 +432,13 @@ async def refresh_agent_token(
         select(AgentCredential, Agent)
         .join(Agent, Agent.id == AgentCredential.agent_id)
         .where(
-            AgentCredential.token_hash == old_hash,
+            or_(
+                AgentCredential.token_hash == old_hash,
+                and_(
+                    AgentCredential.previous_token_hash == old_hash,
+                    AgentCredential.previous_token_expires_at > now,
+                ),
+            ),
             AgentCredential.revoked_at.is_(None),
             AgentCredential.expires_at > now,
             Agent.deleted_at.is_(None),
@@ -448,17 +460,22 @@ async def refresh_agent_token(
         )
 
     new_raw_token = secrets.token_urlsafe(48)
+    # Compare against the hash that matched (current or grace token), so a
+    # retry that arrives with the previous token still rotates exactly once.
+    matched_hash = credential.token_hash
     update_result = await db.execute(
         update(AgentCredential)
         .where(
             AgentCredential.id == credential.id,
-            AgentCredential.token_hash == old_hash,
+            AgentCredential.token_hash == matched_hash,
             AgentCredential.revoked_at.is_(None),
             AgentCredential.expires_at > now,
             AgentCredential.credential_version == agent.credential_version,
         )
         .values(
             token_hash=hash_agent_refresh_token(new_raw_token),
+            previous_token_hash=matched_hash,
+            previous_token_expires_at=now + timedelta(seconds=AGENT_REFRESH_TOKEN_GRACE_SECONDS),
             expires_at=now + AGENT_REFRESH_TOKEN_TTL,
             rotated_at=now,
         )
@@ -790,6 +807,7 @@ async def submit_telemetry(
             detail=f"Batch exceeds the maximum of {MAX_BATCH_RECORDS} records",
         )
 
+    ingest_started = asyncio.get_event_loop().time()
     # Insert telemetry records
     received = len(batch)
     accepted = 0
@@ -798,6 +816,7 @@ async def submit_telemetry(
     alerts_created = 0
     rejected_details: List[Dict[str, Any]] = []
     accepted_sequences: List[int] = []
+    accepted_records: List[Any] = []
     # Collector-only fields consumed by detection rules but not stored in the
     # telemetry tables, keyed by the sequence number of the accepted record.
     detection_extras: Dict[int, Dict[str, Any]] = {}
@@ -940,6 +959,7 @@ async def submit_telemetry(
 
     from sqlalchemy.exc import IntegrityError, InvalidRequestError
 
+    insert_started = asyncio.get_event_loop().time()
     for orm_record, extras, dedup_key in pending:
         if dedup_key in existing_keys:
             duplicates += 1
@@ -952,6 +972,7 @@ async def submit_telemetry(
                 await db.flush()
             accepted += 1
             accepted_sequences.append(orm_record.sequence)
+            accepted_records.append(orm_record)
             if extras:
                 detection_extras[orm_record.sequence] = extras
         except IntegrityError:
@@ -962,6 +983,12 @@ async def submit_telemetry(
                 # A nested rollback may already have detached this duplicate.
                 logger.debug("duplicate_telemetry_record_already_detached")
 
+    detect_started = asyncio.get_event_loop().time()
+    findings_total = 0
+    eval_seconds = 0.0
+    annotate_ms = 0.0
+    loop_ms = 0.0
+    commit_ms = 0.0
     # Run detection engine on accepted records
     if accepted > 0:
         # Flush the session to ensure records are persisted before querying
@@ -987,55 +1014,11 @@ async def submit_telemetry(
         # Suppression is tenant scoped and loaded once for the whole batch.
         suppressions = await load_active_suppressions(db, agent.organization_id)
 
-        # Re-fetch exactly the records accepted by this request. Querying the
-        # sequences (rather than a numeric range) stays correct when duplicate
-        # or rejected records leave gaps in the agent's sequence stream.
-        if request.telemetry_type == "process":
-            from ...models.telemetry import ProcessTelemetry
-            stmt = (
-                select(ProcessTelemetry)
-                .where(
-                    ProcessTelemetry.agent_id == request.agent_id,
-                    ProcessTelemetry.sequence.in_(accepted_sequences),
-                )
-                .order_by(ProcessTelemetry.sequence.asc())
-            )
-            telemetry_records = (await db.execute(stmt)).scalars().all()
-        elif request.telemetry_type == "service":
-            from ...models.telemetry import ServiceTelemetry
-            stmt = (
-                select(ServiceTelemetry)
-                .where(
-                    ServiceTelemetry.agent_id == request.agent_id,
-                    ServiceTelemetry.sequence.in_(accepted_sequences),
-                )
-                .order_by(ServiceTelemetry.sequence.asc())
-            )
-            telemetry_records = (await db.execute(stmt)).scalars().all()
-        elif request.telemetry_type == "startup":
-            from ...models.telemetry import StartupInventory
-            stmt = (
-                select(StartupInventory)
-                .where(
-                    StartupInventory.agent_id == request.agent_id,
-                    StartupInventory.sequence.in_(accepted_sequences),
-                )
-                .order_by(StartupInventory.sequence.asc())
-            )
-            telemetry_records = (await db.execute(stmt)).scalars().all()
-        elif request.telemetry_type == "eventlog":
-            from ...models.telemetry import EventLogEntry
-            stmt = (
-                select(EventLogEntry)
-                .where(
-                    EventLogEntry.agent_id == request.agent_id,
-                    EventLogEntry.sequence.in_(accepted_sequences),
-                )
-                .order_by(EventLogEntry.sequence.asc())
-            )
-            telemetry_records = (await db.execute(stmt)).scalars().all()
-        else:
-            telemetry_records = []
+        # Use the objects accepted by this request. Re-selecting them by
+        # sequence scanned every telemetry row of the agent (no index on
+        # sequence) and took ~16 seconds per 100-record batch, which starved
+        # ingestion and grew the agent queue without bound.
+        telemetry_records = accepted_records
 
         # Run detection over the whole snapshot. The baseline must observe every
         # record of the batch before any record is judged "new", otherwise the
@@ -1053,14 +1036,18 @@ async def submit_telemetry(
                 continue
             telemetry_dicts.append(telemetry_dict)
 
+        _annotate_started = asyncio.get_event_loop().time()
         telemetry_dicts = engine.annotate_baseline(telemetry_dicts, request.agent_id)
+        annotate_ms = (asyncio.get_event_loop().time() - _annotate_started) * 1000
 
+        eval_seconds = 0.0
+        findings = []
         for telemetry_dict in telemetry_dicts:
+            _eval_started = asyncio.get_event_loop().time()
             results = engine.evaluate(telemetry_dict)
-
+            eval_seconds += asyncio.get_event_loop().time() - _eval_started
             for result in results:
                 rule = engine.rules.get(result.rule_id)
-
                 if rule is None:
                     logger.warning(
                         "detection_rule_lookup_failed",
@@ -1068,134 +1055,198 @@ async def submit_telemetry(
                     )
                     continue
 
-                now_utc = datetime.now(timezone.utc)
-
                 # Stable dedup key that includes the entity (pid/name/sequence) so two
                 # *different* processes triggering the same rule do NOT suppress each other.
-                entity_id = telemetry_dict.get("process_pid") or telemetry_dict.get("service_name") or telemetry_dict.get("sequence") or str(id(record))
-                dedup_key_raw = (
-                    f"{result.rule_id}|{request.agent_id}|{entity_id}"
+                entity_id = (
+                    telemetry_dict.get("process_pid")
+                    or telemetry_dict.get("service_name")
+                    or telemetry_dict.get("sequence")
                 )
+                dedup_key_raw = f"{result.rule_id}|{request.agent_id}|{entity_id}"
                 dedup_key_hash = hashlib.sha256(dedup_key_raw.encode()).hexdigest()[:16]
-
-                # Correlation ID groups all alerts from the same batch/source event.
-                correlation_id = hashlib.sha256(
-                    f"{result.rule_id}|{request.agent_id}|{request.telemetry_type}|{request.sequence}".encode()
-                ).hexdigest()[:16]
-
-                # Detect already-seen entity-or-rule within the dedup window.
-                existing_stmt = select(Alert).where(
-                    Alert.dedup_key == dedup_key_hash,
-                    Alert.agent_id == request.agent_id,
-                    Alert.created_at >= now_utc - timedelta(seconds=rule.duplicate_window_seconds),
+                findings.append(
+                    (telemetry_dict, result, rule, entity_id, dedup_key_raw, dedup_key_hash)
                 )
-                existing = (await db.execute(existing_stmt)).scalars().first()
-                if existing:
-                    # Duplicate — do NOT count as a new alert and do NOT create evidence.
-                    logger.debug(
-                        "suppressed_duplicate_alert",
-                        rule_id=result.rule_id,
-                        entity_id=entity_id,
-                        existing_alert_id=existing.id,
+
+        findings_total = len(findings)
+        loop_started = asyncio.get_event_loop().time()
+        now_utc = datetime.now(timezone.utc)
+
+        # One query prefetches the dedup state for every finding in the batch.
+        # A SELECT per finding made a 100-record service batch run about 1,800
+        # queries and hold the SQLite write lock for ~17 seconds. That starved
+        # the agent's other uploads and let its queue grow without bound.
+        existing_alert_times: Dict[str, datetime] = {}
+        if findings:
+            windows: Dict[str, float] = {}
+            for _telemetry, _result, rule, _entity, _raw, dedup_key_hash in findings:
+                windows[dedup_key_hash] = max(
+                    windows.get(dedup_key_hash, 0.0),
+                    float(rule.duplicate_window_seconds or 0),
+                )
+            max_window = max(windows.values(), default=0.0)
+            if max_window > 0:
+                rows = (
+                    await db.execute(
+                        select(Alert.dedup_key, func.max(Alert.created_at))
+                        .where(
+                            Alert.agent_id == request.agent_id,
+                            Alert.dedup_key.in_(list(windows)),
+                            Alert.created_at >= now_utc - timedelta(seconds=max_window),
+                        )
+                        .group_by(Alert.dedup_key)
                     )
-                    continue
+                ).all()
+                for key, created_at in rows:
+                    if created_at is not None:
+                        if created_at.tzinfo is None:
+                            created_at = created_at.replace(tzinfo=timezone.utc)
+                        existing_alert_times[key] = created_at
 
-                # A suppression applies to this specific finding, so it is decided
-                # from the matched rule, the reporting agent, the severity and the
-                # telemetry the rule matched — never from the agent's claim alone.
-                suppression = evaluate_suppressions(
-                    suppressions,
+        for telemetry_dict, result, rule, entity_id, dedup_key_raw, dedup_key_hash in findings:
+            # Detect already-seen entity-or-rule within the dedup window. Alerts
+            # created earlier in this batch are added to the same map.
+            last_alert_at = existing_alert_times.get(dedup_key_hash)
+            if last_alert_at is not None and last_alert_at >= now_utc - timedelta(
+                seconds=rule.duplicate_window_seconds or 0
+            ):
+                logger.debug(
+                    "suppressed_duplicate_alert",
                     rule_id=result.rule_id,
-                    rule_name=result.rule_name,
-                    severity=result.severity,
-                    agent_id=request.agent_id,
-                    telemetry=telemetry_dict,
+                    entity_id=entity_id,
                 )
+                continue
 
-                # Deterministic alert ID from stable inputs; not dependent on wall-clock.
-                alert_id = hashlib.sha256(
-                    f"{dedup_key_raw}|{now_utc.isoformat(timespec='seconds')}|v1".encode()
-                ).hexdigest()[:16]
+            # Correlation ID groups all alerts from the same batch/source event.
+            correlation_id = hashlib.sha256(
+                f"{result.rule_id}|{request.agent_id}|{request.telemetry_type}|{request.sequence}".encode()
+            ).hexdigest()[:16]
 
-                evidence_records = [telemetry_dict]
-                size_bytes = sum(len(json.dumps(r, default=str).encode()) for r in evidence_records)
+            # A suppression applies to this specific finding, so it is decided
+            # from the matched rule, the reporting agent, the severity and the
+            # telemetry the rule matched — never from the agent's claim alone.
+            suppression = evaluate_suppressions(
+                suppressions,
+                rule_id=result.rule_id,
+                rule_name=result.rule_name,
+                severity=result.severity,
+                agent_id=request.agent_id,
+                telemetry=telemetry_dict,
+            )
 
-                alert = Alert(
-                    id=alert_id,
-                    agent_id=request.agent_id,
-                    rule_id=result.rule_id,
-                    rule_name=result.rule_name,
-                    severity=result.severity,
-                    status="suppressed" if suppression else "new",
-                    resolution="suppressed" if suppression else None,
-                    resolution_notes=(
-                        f"Suppressed at creation: {suppression.reason}"
-                        if suppression
-                        else None
-                    ),
-                    triage_notes=(
-                        f"Suppressed at creation by \"{suppression.name}"
-                        f" ({suppression.suppression_id})"
-                        if suppression
-                        else None
-                    ),
-                    mitre_techniques=result.mitre_technique and [result.mitre_technique] or [],
-                    mitre_tactics=rule.mitre_tactics or [],
-                    correlation_key=correlation_id,
-                    correlation_id=correlation_id,
-                    finding_count=1,
-                    summary=result.description,
-                    description=result.description_details or result.description,
-                    dedup_key=dedup_key_hash,
-                    dedup_window_seconds=rule.duplicate_window_seconds,
-                )
-                db.add(alert)
-                await db.flush()  # Obtain generated UUID (id) if not set deterministically
+            # Unique alert ID. A wall-clock-only value collided when two
+            # records for the same entity and rule arrived in the same
+            # second, and the UNIQUE insert aborted the whole batch with
+            # HTTP 500. Duplicate suppression stays with the dedup query.
+            alert_id = hashlib.sha256(
+                f"{dedup_key_raw}|{now_utc.isoformat(timespec='seconds')}|{uuid.uuid4()}".encode()
+            ).hexdigest()[:16]
 
-                evidence = Evidence(
-                    id=str(uuid.uuid4()),
+            evidence_records = [telemetry_dict]
+            size_bytes = sum(len(json.dumps(r, default=str).encode()) for r in evidence_records)
+
+            alert = Alert(
+                id=alert_id,
+                agent_id=request.agent_id,
+                rule_id=result.rule_id,
+                rule_name=result.rule_name,
+                severity=result.severity,
+                status="suppressed" if suppression else "new",
+                resolution="suppressed" if suppression else None,
+                resolution_notes=(
+                    f"Suppressed at creation: {suppression.reason}"
+                    if suppression
+                    else None
+                ),
+                triage_notes=(
+                    f"Suppressed at creation by \"{suppression.name}"
+                    f" ({suppression.suppression_id})"
+                    if suppression
+                    else None
+                ),
+                mitre_techniques=result.mitre_technique and [result.mitre_technique] or [],
+                mitre_tactics=rule.mitre_tactics or [],
+                correlation_key=correlation_id,
+                correlation_id=correlation_id,
+                finding_count=1,
+                summary=result.description,
+                description=result.description_details or result.description,
+                dedup_key=dedup_key_hash,
+                dedup_window_seconds=rule.duplicate_window_seconds,
+            )
+            db.add(alert)
+            await db.flush()  # Obtain generated UUID (id) if not set deterministically
+
+            evidence = Evidence(
+                id=str(uuid.uuid4()),
+                alert_id=alert.id,
+                telemetry_type=request.telemetry_type,
+                raw_records=evidence_records,
+                size_bytes=size_bytes,
+            )
+            db.add(evidence)
+            alert.evidence_id = evidence.id
+            await db.flush()
+
+            if suppression is not None:
+                # Suppression removes the alert from the "new alert" count; it
+                # never discards the finding, its evidence or its audit trail.
+                db.add(AuditLog.create(
+                    action="alert.suppressed",
+                    organization_id=agent.organization_id,
+                    actor_type=AuditActorType.SYSTEM,
+                    actor_id="detection-engine",
+                    actor_name="detection-engine",
+                    resource_type="alert",
+                    resource_id=alert.id,
+                    details={
+                        **suppression.to_details(),
+                        "rule_id": result.rule_id,
+                        "rule_name": result.rule_name,
+                        "severity": result.severity,
+                        "agent_id": request.agent_id,
+                    },
+                ))
+                logger.info(
+                    "alert_suppressed",
                     alert_id=alert.id,
-                    telemetry_type=request.telemetry_type,
-                    raw_records=evidence_records,
-                    size_bytes=size_bytes,
+                    rule_id=result.rule_id,
+                    suppression_rule_id=suppression.suppression_id,
                 )
-                db.add(evidence)
-                alert.evidence_id = evidence.id
-                await db.flush()
+            else:
+                alerts_created += 1
 
-                if suppression is not None:
-                    # Suppression removes the alert from the "new alert" count; it
-                    # never discards the finding, its evidence or its audit trail.
-                    db.add(AuditLog.create(
-                        action="alert.suppressed",
-                        organization_id=agent.organization_id,
-                        actor_type=AuditActorType.SYSTEM,
-                        actor_id="detection-engine",
-                        actor_name="detection-engine",
-                        resource_type="alert",
-                        resource_id=alert.id,
-                        details={
-                            **suppression.to_details(),
-                            "rule_id": result.rule_id,
-                            "rule_name": result.rule_name,
-                            "severity": result.severity,
-                            "agent_id": request.agent_id,
-                        },
-                    ))
-                    logger.info(
-                        "alert_suppressed",
-                        alert_id=alert.id,
-                        rule_id=result.rule_id,
-                        suppression_rule_id=suppression.suppression_id,
-                    )
-                else:
-                    alerts_created += 1
+            existing_alert_times[dedup_key_hash] = now_utc
 
     try:
+        _commit_started = asyncio.get_event_loop().time()
         await db.commit()
+        commit_ms = (asyncio.get_event_loop().time() - _commit_started) * 1000
     except Exception as e:
         await db.rollback()
         raise
+
+    finished = asyncio.get_event_loop().time()
+    if received >= 50 or (finished - ingest_started) > 1.0:
+        # Slow-ingestion visibility: shows which phase holds the write lock.
+        logger.info(
+            "telemetry_ingest_timing",
+            telemetry_type=request.telemetry_type,
+            received=received,
+            accepted=accepted,
+            duplicates=duplicates,
+            rejected=rejected,
+            alerts_created=alerts_created,
+            findings=findings_total,
+            parse_ms=round((insert_started - ingest_started) * 1000, 1),
+            insert_ms=round((detect_started - insert_started) * 1000, 1),
+            detect_ms=round((finished - detect_started) * 1000, 1),
+            evaluate_ms=round(eval_seconds * 1000, 1),
+            annotate_ms=round(annotate_ms, 1),
+            alert_loop_ms=round(max(0.0, (finished - commit_ms / 1000.0 - loop_started) * 1000) if accepted > 0 else 0.0, 1),
+            commit_ms=round(commit_ms, 1),
+            total_ms=round((finished - ingest_started) * 1000, 1),
+        )
 
     if accepted or alerts_created:
         publish_organization_update(agent.organization_id)

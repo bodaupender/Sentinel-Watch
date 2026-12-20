@@ -106,6 +106,7 @@ class SentinelWatchAgent:
         # Initialize HTTP client
         http_config = HTTPClientConfig.from_agent_config(self.config)
         self._http_client = HTTPClient(http_config)
+        self._http_client.set_credential_recovery_callback(self._recover_credentials)
 
         # Check/perform agent registration
         await self._ensure_agent_registered()
@@ -184,14 +185,22 @@ class SentinelWatchAgent:
         )
         return True
 
-    async def _register_agent(self) -> None:
+    async def _recover_credentials(self) -> bool:
+        """Re-enroll after a failed token refresh so the agent is not stuck at 401."""
+        if not self.config.agent.enrollment_token:
+            return False
+        logger.warning("agent_credentials_lost", action="attempt_re_enrollment")
+        await self._register_agent(force=True)
+        return bool(self._http_client and self._http_client.has_agent_credentials)
+
+    async def _register_agent(self, force: bool = False) -> None:
         """Register agent with backend and store certificate."""
         try:
             # Get or create identity
             identity = self.identity_manager.get_or_create_identity(self.config.agent.enrollment_token)
 
             # If already registered, check if we need to re-register
-            if identity.get("agent_id") and not identity.get("needs_re_enrollment"):
+            if not force and identity.get("agent_id") and not identity.get("needs_re_enrollment"):
                 logger.info("agent_already_registered", agent_id=identity["agent_id"])
                 if self._activate_stored_credentials(identity):
                     return
@@ -248,6 +257,7 @@ class SentinelWatchAgent:
                         agent_refresh_token,
                         lambda access, refresh: self.identity_manager.update_agent_token(agent_id, access, refresh),
                     )
+                    self._http_client.set_credential_recovery_callback(self._recover_credentials)
                     self._apply_server_config(
                         response.get("config"), response.get("config_version")
                     )

@@ -142,7 +142,7 @@ try {
         $oldAgentPid = 0
         [void][int]::TryParse((Get-Content -LiteralPath $agentPidPath -Raw).Trim(), [ref]$oldAgentPid)
         $oldAgent = if ($oldAgentPid -gt 0) { Get-CimInstance Win32_Process -Filter "ProcessId = $oldAgentPid" -ErrorAction SilentlyContinue }
-        if ($oldAgent -and $oldAgent.CommandLine.IndexOf('sentinelwatch_agent.main', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        if ($oldAgent -and $oldAgent.CommandLine -and $oldAgent.CommandLine.IndexOf('sentinelwatch_agent.main', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
             $agentReady = $true
             Write-Host "Endpoint agent is already running (PID $oldAgentPid); reusing it." -ForegroundColor DarkGray
         } else { Remove-Item -LiteralPath $agentPidPath -Force }
@@ -171,7 +171,7 @@ try {
     foreach ($entry in $startedProcesses) {
         $processId = $entry.Process.Id
         $current = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction SilentlyContinue
-        if ($current -and ($current.CommandLine.IndexOf($projectRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or ($entry.Name -eq 'agent' -and $current.CommandLine.IndexOf('sentinelwatch_agent.main', [StringComparison]::OrdinalIgnoreCase) -ge 0))) {
+        if ($current -and $current.CommandLine -and ($current.CommandLine.IndexOf($projectRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or ($entry.Name -eq 'agent' -and $current.CommandLine.IndexOf('sentinelwatch_agent.main', [StringComparison]::OrdinalIgnoreCase) -ge 0))) {
             & taskkill.exe /T /F /PID $processId | Out-Null
         }
         $pidPath = Join-Path $runDir "$($entry.Name).pid"
