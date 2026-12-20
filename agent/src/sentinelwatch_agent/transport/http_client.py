@@ -81,6 +81,10 @@ class HTTPClient:
         self._agent_token: Optional[str] = None
         self._agent_refresh_token: Optional[str] = None
         self._credential_refresh_callback = None
+        # Optional async callback set by the agent. It is called when a token
+        # refresh fails, so the agent can re-enroll and avoid staying locked
+        # out with HTTP 401 until someone repairs the endpoint by hand.
+        self._credential_recovery_callback = None
         # Set whenever a backend request succeeds. While the telemetry circuit
         # is open the flush loop waits on this instead of a stale backoff, so a
         # heartbeat or config-poll success also unblocks telemetry quickly.
@@ -95,6 +99,10 @@ class HTTPClient:
         self._agent_token = access_token
         self._agent_refresh_token = refresh_token
         self._credential_refresh_callback = on_refresh
+
+    def set_credential_recovery_callback(self, callback) -> None:
+        """Set an async callback that tries to restore credentials."""
+        self._credential_recovery_callback = callback
 
     @property
     def has_agent_credentials(self) -> bool:
@@ -317,8 +325,18 @@ class HTTPClient:
                         return None, error
 
                     elif response.status == 401:
-                        if not url.endswith("/token/refresh") and await self._refresh_agent_credentials():
-                            continue
+                        if not url.endswith(("/token/refresh", "/register")):
+                            refreshed = await self._refresh_agent_credentials()
+                            if not refreshed and self._credential_recovery_callback:
+                                try:
+                                    refreshed = bool(await self._credential_recovery_callback())
+                                except Exception as exc:  # noqa: BLE001
+                                    self.logger.warning(
+                                        "agent_credential_recovery_failed",
+                                        error_type=type(exc).__name__,
+                                    )
+                            if refreshed:
+                                continue
                         # Authentication error
                         circuit_breaker.record_failure()
                         return None, CollectionError(
