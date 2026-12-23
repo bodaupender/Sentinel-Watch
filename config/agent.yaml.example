@@ -35,6 +35,15 @@ tls:
   # Certificate pin SHA256 (optional)
   pin_sha256: ""
 
+# Configuration integrity: verify Ed25519 signatures from the backend.
+# Leave signing_public_key empty only if TLS alone is acceptable for your deployment.
+# Set require_signature to true in production: the agent then fails closed and
+# rejects unsigned server configuration (requires signing_public_key).
+config_integrity:
+  signing_public_key: ""
+  key_id: ""
+  require_signature: false
+
 # Agent identity configuration
 agent:
   # Agent ID (set automatically after registration)

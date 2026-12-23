@@ -83,7 +83,7 @@ def _default_state() -> Dict[str, Any]:
         "last_started_at": None,
         "updated_at": None,
         "restart_count": 0,
-        "counters": {name: 0 for name in COUNTER_NAMES},
+        "counters": dict.fromkeys(COUNTER_NAMES, 0),
     }
 
 
@@ -117,7 +117,8 @@ class MetricsStore:
 
     # ------------------------------------------------------------------ load
     def _load(self) -> Dict[str, Any]:
-        assert self.path is not None
+        if self.path is None:
+            return _default_state()
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
                 raw = json.load(handle)

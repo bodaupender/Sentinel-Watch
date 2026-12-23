@@ -5,12 +5,11 @@ Loads configuration from YAML file with environment variable overrides.
 All environment variables use prefix: SW_AGENT_
 """
 
-import os
 from pathlib import Path
 from typing import Any, Optional
 
 from ruamel.yaml import YAML
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -71,6 +70,29 @@ class TLSConfig(BaseModel):
     store_name: str = "MY"
     store_location: str = "CurrentUser"
     pin_sha256: str = ""
+
+
+class ConfigIntegrityConfig(BaseModel):
+    """Trust anchor for server-delivered configuration signatures.
+
+    Set ``signing_public_key`` to the backend's Ed25519 public key (base64url,
+    hex or PEM) and matching ``key_id``. While the key is empty, the agent
+    cannot verify signatures and relies on TLS alone (legacy behaviour).
+    Set ``require_signature: true`` to fail closed: configuration load fails
+    when no public key is supplied, and unsigned server config is rejected.
+    """
+
+    signing_public_key: str = ""
+    key_id: str = ""
+    require_signature: bool = False
+
+    @model_validator(mode="after")
+    def _require_key_when_enforced(self) -> "ConfigIntegrityConfig":
+        if self.require_signature and not self.signing_public_key.strip():
+            raise ValueError(
+                "config_integrity.require_signature=true requires signing_public_key"
+            )
+        return self
 
 
 class AgentIdentityConfig(BaseModel):
@@ -292,6 +314,7 @@ class AgentConfig(BaseSettings):
 
     backend: BackendConfig = Field(default_factory=BackendConfig)
     tls: TLSConfig = Field(default_factory=TLSConfig)
+    config_integrity: ConfigIntegrityConfig = Field(default_factory=ConfigIntegrityConfig)
     agent: AgentIdentityConfig = Field(default_factory=AgentIdentityConfig)
     collection: CollectionConfig = Field(default_factory=CollectionConfig)
     batching: BatchingConfig = Field(default_factory=BatchingConfig)
@@ -305,6 +328,9 @@ class AgentConfig(BaseSettings):
     service_install: ServiceInstallConfig = Field(default_factory=ServiceInstallConfig)
     data_dir: str = "data"
     features: FeatureFlagsConfig = Field(default_factory=FeatureFlagsConfig)
+    # Resolved path of the YAML file actually loaded (not serialized). Used by
+    # the integrity monitor so a custom --config file is also tamper-monitored.
+    _source_path: Optional[Path] = PrivateAttr(default=None)
 
     @classmethod
     def load_from_file(cls, config_path: str | Path) -> "AgentConfig":
@@ -314,7 +340,9 @@ class AgentConfig(BaseSettings):
             raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
         data = load_yaml(path)
-        return cls(**data)
+        config = cls(**data)
+        config._source_path = path.resolve()
+        return config
 
     @classmethod
     def load(cls, config_path: Optional[str | Path] = None) -> "AgentConfig":

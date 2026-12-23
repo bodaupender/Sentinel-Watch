@@ -6,22 +6,14 @@ and alert generation. This is the reusable engine that processes
 telemetry and produces structured detection results.
 """
 
-import asyncio
-import json
-import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
 from .rule_model import (
-    DetectionRule,
-    DetectionResult,
-    DetectionEngine,
     RuleCategory,
-    RuleSeverity,
-    RuleStatus,
     AlertSeverity,
 )
 
@@ -197,7 +189,6 @@ class DetectionFramework:
 
     def get_statistics(self) -> Dict[str, Any]:
         """Get framework statistics."""
-        total_alerts = len(self.alert_history)
         by_severity = {
             s.value: sum(1 for a in self.alert_history if a.severity == s)
             for s in AlertSeverity
@@ -213,7 +204,3 @@ class DetectionFramework:
             "total_rules": len(self.engine.rules),
             "active_rules": len(self.engine._enabled_rules),
         }
-
-
-# Add timedelta import
-from datetime import timedelta

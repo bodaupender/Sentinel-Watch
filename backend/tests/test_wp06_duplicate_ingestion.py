@@ -16,7 +16,6 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
-from sentinelwatch_backend.api.deps import get_current_analyst, get_current_organization
 from sentinelwatch_backend.auth import create_access_token
 from sentinelwatch_backend.auth.jwt import AGENT_TOKEN_TYPE
 from sentinelwatch_backend.database import get_db

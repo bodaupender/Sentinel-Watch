@@ -66,7 +66,7 @@ async def _create_owner() -> None:
             username = input("Owner username: ").strip()
             email = input("Owner email: ").strip().lower()
             full_name = input("Owner full name: ").strip() or None
-            password = getpass.getpass("Owner password (12–128 characters): ")
+            password = getpass.getpass("Owner password (12-128 characters): ")
             confirmation = getpass.getpass("Confirm password: ")
             if password != confirmation:
                 raise ValueError("Passwords do not match.")

@@ -5,19 +5,20 @@ Implements alert lifecycle: NEW → TRIAGED → INVESTIGATING → RESOLVED
 """
 
 from typing import Optional, List
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, desc, or_, select
 
 from ...database import get_db
 from ...models import Alert, Evidence, Agent, User, AuditLog, Organization
-from ...models.audit import AuditActorType
-from ...detection_rules import DetectionEngine, ALL_RULES
-from ..deps import get_current_user, get_current_analyst, get_current_organization
+from ...models.audit import AuditActorType, AuditResult
+from ..deps import get_current_analyst, get_current_organization
 from ...logging import get_logger
+from ...security.audit import record_audit_event
+from ...security.evidence_integrity import verify_evidence_integrity
 from ...realtime import publish_organization_update
 
 logger = get_logger(__name__)
@@ -85,6 +86,9 @@ class AlertEvidenceResponse(BaseModel):
     threat_intel: Optional[dict]
     collected_at: datetime
     size_bytes: int
+    sha256: Optional[str] = None
+    integrity_verified: Optional[bool] = None
+    integrity_status: str = "legacy_unverified"
 
     class Config:
         from_attributes = True
@@ -192,11 +196,12 @@ async def get_alert(
 @router.get("/{alert_id}/evidence", response_model=AlertEvidenceResponse)
 async def get_alert_evidence(
     alert_id: str,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_analyst),
     organization: Organization = Depends(get_current_organization),
 ):
-    """Get evidence for an alert."""
+    """Get evidence for an alert with an integrity verification result."""
     alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
     if not alert:
         raise HTTPException(
@@ -217,7 +222,40 @@ async def get_alert_evidence(
             detail="Evidence not found"
         )
 
-    return evidence
+    verified, integrity_status = verify_evidence_integrity(evidence.raw_records, evidence.sha256)
+    audit_result = AuditResult.FAILURE if verified is False else AuditResult.SUCCESS
+    if verified is False:
+        logger.warning(
+            "evidence_integrity_failure",
+            alert_id=alert.id,
+            evidence_id=evidence.id,
+            integrity_status=integrity_status,
+        )
+    record_audit_event(
+        db,
+        action="evidence.accessed",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=getattr(current_user, "id", None),
+        actor_name=getattr(current_user, "username", None),
+        resource_type="evidence",
+        resource_id=evidence.id,
+        details={
+            "alert_id": alert.id,
+            "integrity_verified": verified,
+            "integrity_status": integrity_status,
+        },
+        result=audit_result,
+        request=http_request,
+    )
+    await db.commit()
+    return AlertEvidenceResponse.model_validate(evidence).model_copy(
+        update={
+            "sha256": evidence.sha256,
+            "integrity_verified": verified,
+            "integrity_status": integrity_status,
+        }
+    )
 
 
 @router.post("/bulk/triage", response_model=List[AlertResponse])

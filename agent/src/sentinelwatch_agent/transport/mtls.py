@@ -5,9 +5,8 @@ Handles client certificate generation, CSR creation, and certificate
 storage using Windows Certificate Store.
 """
 
-import base64
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -16,7 +15,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-from ..config import AgentConfig, get_config
+from ..config import AgentConfig
 from ..logging import get_logger
 
 
@@ -134,33 +133,54 @@ class CertificateManager:
         self,
         cert: x509.Certificate,
         ca_certs: list,
+        intermediates: Optional[list] = None,
     ) -> Tuple[bool, Optional[str]]:
-        """
-        Verify certificate chain against trusted CAs.
+        """Verify an agent client certificate chain against trusted CAs.
+
+        Uses the client-certificate verifier (not the server verifier, which
+        requires a DNS name and rejects agent certificates). Revocation is not
+        checked here because no CRL/OCSP source is configured; callers that
+        need revocation must supply that check separately.
 
         Returns:
             Tuple of (is_valid, error_message)
         """
         try:
-            # Build certificate store
             from cryptography.x509.verification import PolicyBuilder, Store
 
-            store = Store([ca for ca in ca_certs])
-            builder = PolicyBuilder().store(store)
-            verifier = builder.build_server_verifier()
-
-            # Verify
-            chain = [cert]  # In real implementation, would include intermediate certs
-            verifier.verify(cert, chain)
-
+            store = Store(list(ca_certs))
+            verifier = PolicyBuilder().store(store).build_client_verifier()
+            verifier.verify(cert, list(intermediates or []))
             return True, None
         except Exception as e:
             return False, str(e)
 
     def is_certificate_valid(self, cert: x509.Certificate) -> bool:
-        """Check if certificate is currently valid (not expired, not revoked)."""
+        """Check the certificate validity window (not before/after)."""
         now = datetime.now(timezone.utc)
         return cert.not_valid_before_utc <= now <= cert.not_valid_after_utc
+
+    @staticmethod
+    def normalize_fingerprint(value: str) -> str:
+        """Normalize a SHA-256 fingerprint to lowercase hex without separators."""
+        return "".join(ch for ch in (value or "").lower() if ch in "0123456789abcdef")
+
+    def verify_client_certificate(
+        self,
+        cert: x509.Certificate,
+        ca_certs: list,
+        expected_fingerprint: str = "",
+        intermediates: Optional[list] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Run validity, chain and optional pin checks for an agent cert."""
+        if not self.is_certificate_valid(cert):
+            return False, "certificate_expired_or_not_yet_valid"
+        if expected_fingerprint:
+            actual = self.normalize_fingerprint(self.get_certificate_fingerprint(cert))
+            expected = self.normalize_fingerprint(expected_fingerprint)
+            if len(expected) != 64 or actual != expected:
+                return False, "certificate_fingerprint_mismatch"
+        return self.verify_certificate_chain(cert, ca_certs, intermediates=intermediates)
 
     def days_until_expiry(self, cert: x509.Certificate) -> int:
         """Get days until certificate expires."""
@@ -390,7 +410,3 @@ def create_self_signed_cert(
         private_key=private_key,
         algorithm=hashes.SHA256(),
     )
-
-
-# Import timedelta for self-signed cert creation
-from datetime import timedelta

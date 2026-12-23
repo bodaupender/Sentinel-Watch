@@ -12,11 +12,10 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import psutil
-import winreg
 
 from .base import BaseCollector, CollectionResult
-from ..config import AgentConfig, get_config
-from ..logging import get_logger, LogContext
+from ..config import AgentConfig
+from ..logging import LogContext
 from ..models import (
     ServiceTelemetry,
     ServiceConfigInfo,
@@ -343,8 +342,11 @@ class ServiceCollector(BaseCollector[ServiceTelemetry]):
 
             def compute():
                 sha256_hash = hashlib.sha256()
-                md5_hash = hashlib.md5()
-                sha1_hash = hashlib.sha1()
+                # MD5 and SHA-1 are compatibility fingerprints for the existing
+                # inventory format. They are not security controls; SHA-256 is
+                # the hash used for integrity decisions.
+                md5_hash = hashlib.md5(usedforsecurity=False)
+                sha1_hash = hashlib.sha1(usedforsecurity=False)
 
                 with open(clean_path, "rb") as f:
                     for chunk in iter(lambda: f.read(8192), b""):

@@ -27,12 +27,12 @@ class SentinelWatchWindowsService(win32serviceutil.ServiceFramework):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_requested: asyncio.Event | None = None
 
-    def SvcStop(self):  # noqa: N802 - pywin32 callback name
+    def SvcStop(self):
         self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
         if self._loop and self._stop_requested:
             self._loop.call_soon_threadsafe(self._stop_requested.set)
 
-    def SvcDoRun(self):  # noqa: N802 - pywin32 callback name
+    def SvcDoRun(self):
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         try:

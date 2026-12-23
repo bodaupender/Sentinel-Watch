@@ -11,9 +11,8 @@ import logging
 import ntpath
 import os
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Optional, List, Dict, Any, ClassVar, Set, Tuple
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Optional, List, Dict, Any, Set, Tuple
 from enum import Enum
 from pydantic import BaseModel, Field, validator
 
@@ -22,6 +21,9 @@ from pydantic import BaseModel, Field, validator
 # original error, masking it. condition_evaluator does not import this module at
 # runtime, so this import introduces no cycle.
 from .condition_evaluator import ConditionEvaluationError
+
+if TYPE_CHECKING:
+    from .baseline import BaselineStore
 
 logger = logging.getLogger(__name__)
 
@@ -900,120 +902,3 @@ def _evidence_signature(result: "DetectionResult") -> str:
         return json.dumps(payload, sort_keys=True, default=str)
     except (TypeError, ValueError):  # pragma: no cover - defensive
         return repr(payload)
-
-
-class DetectionFramework:
-    """High-level detection framework managing rules, execution, and results."""
-
-    def __init__(self, engine: "DetectionEngine", name: str = "SentinelWatch Detection"):
-        self.engine = engine
-        self.name = name
-        self.evidence_store: Dict[str, List] = defaultdict(list)
-        self.correlation_info: Dict[str, Any] = defaultdict(dict)
-        self.alert_history: List = []
-        self.suppression_cache: Dict[str, datetime] = {}
-
-    def evaluate_telemetry(self, telemetry: Dict[str, Any]) -> Tuple[List, List]:
-        """Evaluate all active rules against telemetry and generate alerts."""
-        results = self.engine.evaluate(telemetry)
-        alerts = []
-
-        for result in results:
-            # Generate alert from result
-            alert_id = f"alert-{result.rule_id}-{int(datetime.now().timestamp())}"
-            alert = {
-                "alert_id": alert_id,
-                "rule_id": result.rule_id,
-                "hostname": telemetry.get("hostname", "unknown"),
-                "detection_category": (
-                    self.engine.rules[result.rule_id].category
-                    if result.rule_id in self.engine.rules
-                    else "process"
-                ),
-                "severity": result.severity,
-                "confidence": result.confidence,
-                "risk_score": result.risk_score,
-                "affected_entity": result.affected_entity,
-                "evidence": result.evidence,
-                "mitre_technique": result.mitre_technique,
-                "description": result.description,
-                "status": "new",
-            }
-
-            # Record every scalar evidence field. Evidence used to be flattened
-            # from the top level only, so a nested ``fields`` mapping (the shape
-            # the engine now produces) yielded nothing.
-            evidence_fields = result.evidence or {}
-            nested = evidence_fields.get("fields")
-            if isinstance(nested, dict):
-                evidence_fields = {**evidence_fields, **nested}
-            for key, value in evidence_fields.items():
-                if key == "fields":
-                    continue
-                if isinstance(value, (str, int, float, bool)):
-                    self.evidence_store[alert_id].append(
-                        {
-                            "field_name": key,
-                            "field_value": value,
-                            "source": telemetry.get("source", "unknown"),
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        }
-                    )
-
-            # Suppression and correlation apply to the alert itself, not to the
-            # presence of evidence; gating them on evidence meant an alert with
-            # no scalar evidence could never be suppressed.
-            if self._is_suppressed(alert_id):
-                continue
-
-            self._correlate_alert(alert, telemetry)
-            self.alert_history.append(alert)
-            alerts.append(alert)
-
-        return results, alerts
-
-    def _is_suppressed(self, alert_id: str) -> bool:
-        """Check if an alert is suppressed."""
-        if alert_id in self.suppression_cache:
-            expiry = self.suppression_cache[alert_id]
-            if datetime.now(timezone.utc) > expiry:
-                del self.suppression_cache[alert_id]
-                return False
-            return True
-        return False
-
-    def suppress_alert(self, alert_id: str, expiry_minutes: int = 360) -> None:
-        """Suppress an alert with expiry."""
-        self.suppression_cache[alert_id] = datetime.now(timezone.utc) + timedelta(minutes=expiry_minutes)
-
-    def _correlate_alert(self, alert, telemetry: Dict[str, Any]) -> None:
-        """Correlate alert with related events."""
-        event_ids = telemetry.get("event_ids", [])
-        if event_ids:
-            # In production, would extend alert's related_event_ids
-            pass
-
-    def get_alert(self, alert_id: str) -> Optional[Dict]:
-        """Get an alert by ID."""
-        for alert in []:  # placeholder - would iterate alert_history
-            if alert.get("alert_id") == alert_id:
-                return alert
-        return None
-
-    def get_alerts_by_severity(self, severity: str) -> List:
-        """Get alerts by severity."""
-        return [a for a in [] if a.get("severity") == severity]
-
-    def get_alerts_by_rule(self, rule_id: str) -> List:
-        """Get alerts by rule ID."""
-        return [a for a in [] if a.get("rule_id") == rule_id]
-
-    def get_statistics(self) -> Dict[str, Any]:
-        """Get framework statistics."""
-        return {
-            "total_alerts": 0,
-            "by_severity": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
-            "by_status": {"new": 0, "investigating": 0, "true_positive": 0, "false_positive": 0, "resolved": 0},
-            "total_rules": len(self.engine.rules) if hasattr(self.engine, 'rules') else 0,
-            "active_rules": len(self.engine._enabled_rules) if hasattr(self.engine, '_enabled_rules') else 0,
-        }

@@ -6,17 +6,17 @@ Manages secure enrollment tokens for agent registration.
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func, desc, or_, select
+from sqlalchemy import desc, select
 
 from ...database import get_db
 from ...models import EnrollmentToken, Organization, User
-from ...config import get_config
-from ...auth import decode_token
+from ...models.audit import AuditActorType
 from ..deps import get_current_user, get_current_organization_admin
 from ...logging import get_logger
+from ...security.audit import record_audit_event
 
 router = APIRouter(prefix="/enrollment-tokens", tags=["enrollment-tokens"])
 
@@ -96,13 +96,12 @@ async def get_current_admin_user(
 @router.post("", response_model=EnrollmentTokenCreateResponse, status_code=status.HTTP_201_CREATED)
 async def create_enrollment_token(
     token_data: EnrollmentTokenCreate,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin_user),
     organization: Organization = Depends(get_current_organization_admin),
 ):
     """Create a new enrollment token."""
-    config = get_config()
-
     # Generate token
     token = EnrollmentToken.generate_token(32)
     token_hash = EnrollmentToken.hash_token(token)
@@ -128,6 +127,24 @@ async def create_enrollment_token(
     )
 
     db.add(enrollment_token)
+    await db.flush()
+    record_audit_event(
+        db,
+        action="enrollment_token.created",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="enrollment_token",
+        resource_id=enrollment_token.id,
+        details={
+            "name": enrollment_token.name,
+            "token_prefix": enrollment_token.token_prefix,
+            "expires_at": enrollment_token.expires_at.isoformat() if enrollment_token.expires_at else None,
+            "max_uses": enrollment_token.max_uses,
+        },
+        request=http_request,
+    )
     await db.commit()
     await db.refresh(enrollment_token)
 
@@ -163,8 +180,6 @@ async def list_enrollment_tokens(
         query = query.filter(EnrollmentToken.status == status)
     if search:
         query = query.filter(EnrollmentToken.name.ilike(f"%{search}%"))
-
-    total = await db.scalar(select(func.count()).select_from(query.subquery())) or 0
 
     query = query.order_by(desc(EnrollmentToken.created_at)).offset(skip).limit(limit)
     result = await db.execute(query)
@@ -236,6 +251,7 @@ async def get_enrollment_token(
 async def update_enrollment_token(
     token_id: str,
     update_data: EnrollmentTokenUpdate,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin_user),
     organization: Organization = Depends(get_current_organization_admin),
@@ -269,6 +285,22 @@ async def update_enrollment_token(
         token.max_uses = update_data.max_uses
 
     token.updated_at = datetime.now(timezone.utc)
+    record_audit_event(
+        db,
+        action="enrollment_token.updated",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="enrollment_token",
+        resource_id=token.id,
+        details={
+            "changed_fields": sorted(update_data.model_dump(exclude_none=True).keys()),
+            "max_uses": token.max_uses,
+            "expires_at": token.expires_at.isoformat() if token.expires_at else None,
+        },
+        request=http_request,
+    )
     await db.commit()
     await db.refresh(token)
 
@@ -298,6 +330,7 @@ async def update_enrollment_token(
 async def revoke_enrollment_token(
     token_id: str,
     revoke_data: dict,  # {reason: str}
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin_user),
     organization: Organization = Depends(get_current_organization_admin),
@@ -322,6 +355,18 @@ async def revoke_enrollment_token(
 
     reason = revoke_data.get("reason", "Revoked by admin")
     token.revoke(current_user.username, reason)
+    record_audit_event(
+        db,
+        action="enrollment_token.revoked",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="enrollment_token",
+        resource_id=token.id,
+        details={"reason": reason},
+        request=http_request,
+    )
     await db.commit()
 
     logger.info("enrollment_token_revoked", token_id=token.id, revoked_by=current_user.username, reason=reason)
@@ -332,6 +377,7 @@ async def revoke_enrollment_token(
 @router.delete("/{token_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_enrollment_token(
     token_id: str,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin_user),
     organization: Organization = Depends(get_current_organization_admin),
@@ -349,6 +395,18 @@ async def delete_enrollment_token(
         )
 
     token.deleted_at = datetime.now(timezone.utc)
+    record_audit_event(
+        db,
+        action="enrollment_token.deleted",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="enrollment_token",
+        resource_id=token.id,
+        details={"token_prefix": token.token_prefix},
+        request=http_request,
+    )
     await db.commit()
 
     logger.info("enrollment_token_deleted", token_id=token_id, deleted_by=current_user.username)

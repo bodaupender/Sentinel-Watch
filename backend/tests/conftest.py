@@ -14,7 +14,7 @@ from sqlalchemy import event
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from sentinelwatch_backend.config import BackendConfig, set_config
-from sentinelwatch_backend.database import Base, get_engine, init_database
+from sentinelwatch_backend.database import Base
 from sentinelwatch_backend.main import create_app
 # Import models to register them with SQLAlchemy Base
 from sentinelwatch_backend.models.agent import Agent  # noqa: F401
@@ -52,7 +52,7 @@ async def test_engine(test_config: BackendConfig):
     # (``database.py``), so the suite now exercises the same constraint
     # behaviour as the product.
     @event.listens_for(engine.sync_engine, "connect")
-    def _sqlite_foreign_keys(dbapi_connection, connection_record):  # noqa: ANN001
+    def _sqlite_foreign_keys(dbapi_connection, connection_record):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()

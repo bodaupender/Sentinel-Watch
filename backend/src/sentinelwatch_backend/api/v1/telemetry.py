@@ -2,7 +2,7 @@
 Telemetry API endpoints for SentinelWatch Backend.
 """
 
-from typing import Optional, List
+from typing import Optional
 from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Response
@@ -13,7 +13,6 @@ from sqlalchemy import and_, func, desc, select, or_, false
 from ...database import get_db
 from ...models import ProcessTelemetry, ServiceTelemetry, StartupInventory, EventLogEntry, Agent, Organization, User
 from ..deps import get_current_user, get_current_analyst, get_current_organization
-from ...logging import get_logger
 
 router = APIRouter(prefix="/telemetry", tags=["telemetry"])
 
@@ -544,7 +543,7 @@ async def list_events(
         agents_result = await db.execute(select(Agent.id, Agent.hostname).where(
             Agent.id.in_(agent_ids), Agent.organization_id == organization.id, Agent.deleted_at.is_(None)
         ))
-        hostnames = {agent_id: hostname for agent_id, hostname in agents_result.all()}
+        hostnames = dict(agents_result.all())
     data = [{
         "id": row.id,
         "agent_id": row.agent_id,

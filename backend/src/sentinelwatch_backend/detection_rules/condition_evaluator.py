@@ -681,7 +681,7 @@ def extract_field_names(condition: str) -> List[str]:
         return []
 
     names: List[str] = []
-    for index, token in enumerate(tokens):
+    for token in tokens:
         if token.kind != "ident":
             continue
         lowered = token.value.lower()

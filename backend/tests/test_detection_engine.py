@@ -1,9 +1,9 @@
 """Tests for DetectionEngine — wiring to ConditionEvaluator."""
-from datetime import datetime, timezone
 
 import pytest
 
 from sentinelwatch_backend.detection_rules import ALL_RULES, DetectionEngine
+from sentinelwatch_backend.detection_rules.condition_evaluator import ConditionEvaluationError
 from sentinelwatch_backend.detection_rules.rule_model import DetectionRule
 
 
@@ -184,7 +184,7 @@ class TestErrorPropagation:
         not return silently False."""
         bad_rule = _make_rule("BAD", "(process_name", enabled=True)
         engine = _make_engine([bad_rule])
-        with pytest.raises(Exception):
+        with pytest.raises(ConditionEvaluationError):
             engine.evaluate({"process_name": "test"})
 
     def test_ok_conditions_still_work(self, engine):

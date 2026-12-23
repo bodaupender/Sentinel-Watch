@@ -2,8 +2,7 @@
 Tests for SentinelWatch Agent health monitoring.
 """
 
-import time
-from datetime import datetime, timezone
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import pytest

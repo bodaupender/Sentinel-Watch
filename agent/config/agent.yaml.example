@@ -19,6 +19,11 @@
     "store_location": "CurrentUser",
     "pin_sha256": ""
   },
+  "config_integrity": {
+    "signing_public_key": "",
+    "key_id": "",
+    "require_signature": false
+  },
   "agent": {
     "id": "",
     "enrollment_token": "",
@@ -26,7 +31,7 @@
     "tags": ""
   },
   "collection": {
-         "process": 30,
+    "process": 30,
     "service": 30,
     "startup": 3600,
     "eventlog": 10,

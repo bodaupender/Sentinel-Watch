@@ -5,7 +5,7 @@ import base64
 import os
 import tempfile
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import pytest
 
@@ -369,7 +369,7 @@ class TestIdentityIntegration:
     def test_re_enrollment_workflow(self, identity_manager):
         """Test re-enrollment after VM copy."""
         # 1. Initial enrollment
-        identity = identity_manager.get_or_create_identity("token-1")
+        identity_manager.get_or_create_identity("token-1")
         identity_manager.update_after_registration("agent-original")
 
         # 2. Simulate VM copy - fingerprint changes

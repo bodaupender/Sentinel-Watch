@@ -1,7 +1,14 @@
 # SentinelWatch Configuration Guide
 
-**Version:** 1.0
-**Date:** 2026-11-12
+**Version:** 1.1
+**Date:** 2026-12-23
+
+> **Status note.** This guide includes target deployment patterns. The verified
+> local settings are in `backend/config/backend.yaml.example` and
+> `agent/config/agent.yaml.example`. Use
+> [FINAL_DEPLOYMENT_CHECKLIST.md](FINAL_DEPLOYMENT_CHECKLIST.md) for the current
+> security checks. A production PostgreSQL deployment and live mTLS were not
+> executed.
 
 ---
 
@@ -103,6 +110,9 @@ tls:
   key_file: "/etc/sentinelwatch/certs/server.key"
   ca_file: "/etc/sentinelwatch/certs/ca.crt"
   require_client_cert: true
+  client_certificate_header: "X-Client-Cert-Fingerprint"
+  # Only a proxy listed here may supply the fingerprint header.
+  trusted_proxy_ips: ["127.0.0.1"]
 
 cors:
   allow_all: false
@@ -354,7 +364,7 @@ The backend serves agent configuration via `/agent/v1/config/poll`. Key settings
 ```yaml
 agent_config:
   collection_intervals:
-    process: 5
+    process: 30
     service: 30
     startup: 3600
     eventlog: 10

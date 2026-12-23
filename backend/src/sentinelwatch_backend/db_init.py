@@ -15,8 +15,6 @@ from pathlib import Path
 from typing import Optional
 
 from alembic.config import Config as AlembicConfig
-from sqlalchemy import inspect, text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from .config import get_config
 from .database import Base
@@ -76,7 +74,7 @@ def migrations_pending(database_url: str) -> bool:
         from alembic.script import ScriptDirectory
 
         head = ScriptDirectory.from_config(_build_alembic_cfg(database_url)).get_current_head()
-    except Exception as exc:  # noqa: BLE001 - never block startup on a lookup error
+    except Exception as exc:  # never block startup on a lookup error
         logger.warning("migration_head_lookup_failed", error=str(exc))
         return True
 
@@ -111,6 +109,7 @@ async def _run_migrations_via_subprocess(database_url: str) -> bool:
     env = dict(os.environ)
     # env.py reads this so the explicit URL wins over config/backend.yaml.
     env["SW_ALEMBIC_DB_URL"] = database_url
+    # Fixed argv, no shell: the URL is passed only through the environment.
     result = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=str(_PROJECT_ROOT),
@@ -118,6 +117,7 @@ async def _run_migrations_via_subprocess(database_url: str) -> bool:
         text=True,
         timeout=120,
         env=env,
+        check=False,
     )
     if result.returncode == 0:
         logger.info("database_initialized")
@@ -132,7 +132,7 @@ async def _run_migrations_via_subprocess(database_url: str) -> bool:
 
 def get_environment_database_path(config) -> Path:
     """Get environment-specific database path."""
-    env = config.server.debug and "development" or os.getenv("ENVIRONMENT", "production").lower()
+    env = "development" if config.server.debug else os.getenv("ENVIRONMENT", "production").lower()
 
     db_file = _resolve_sqlite_path(config.database.url)
 

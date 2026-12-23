@@ -25,12 +25,9 @@ startup   startup_source, startup_name, startup_entry, startup_command,
           observed_entity_count, baseline_size
 """
 
-from typing import Dict, Any, Optional, List
-from pydantic import BaseModel, Field
 
 from .rule_model import (
-    DetectionRule, DetectionResult, RuleCategory, RuleSeverity,
-    RuleStatus, RuleType
+    DetectionRule
 )
 
 
@@ -531,6 +528,155 @@ CORRELATION_LOGON_PROCESS = DetectionRule(
     suppression_expiry=None,
 )
 
+# --- Rule: System Process Spawning Script Interpreter or Shell ---
+
+SYSTEM_PARENT_SCRIPT_SHELL = DetectionRule(
+    rule_id="PR-011",
+    rule_name="System Process Spawning Script Interpreter or Shell",
+    description="Detects core Windows system processes spawning shells or script interpreters",
+    category="process",
+    severity="high",
+    confidence=70.0,
+    condition=(
+        'parent_process_name in ["services.exe", "svchost.exe", "lsass.exe", "wininit.exe", '
+        '"spoolsv.exe", "w3wp.exe", "sqlservr.exe"] and '
+        'process_name in ["powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", '
+        '"mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe"]'
+    ),
+    mitre_techniques=["T1059.001", "T1059.003", "T1218"],
+    evidence_requirements=["parent_process_name", "process_name", "process_cmdline", "process_exe", "process_pid", "process_username"],
+    investigation_guidance="Service or system processes normally start executables, not interactive shells or script hosts. Inspect the parent process, service identity and full command line.",
+    version=1,
+    enabled=True,
+    false_positive_rate=0.08,
+    false_positive_justification="Some third-party services and patches use cmd.exe or PowerShell wrappers during maintenance.",
+    suppression_expiry=None,
+)
+
+# --- Rule: Credential Dumping Tool or LSASS Access ---
+
+CREDENTIAL_DUMPING_ACTIVITY = DetectionRule(
+    rule_id="PR-012",
+    rule_name="Credential Dumping Tool or LSASS Access",
+    description="Detects command lines associated with credential dumping tools or LSASS memory access",
+    category="process",
+    severity="critical",
+    confidence=90.0,
+    condition=(
+        'process_cmdline matches regex "(?i)(mimikatz|pypykatz|lazagne|secretsdump|'
+        'procdump[^|]*lsass|comsvcs[.]dll[^|]*(minidump|#24|#.24)|'
+        'ntdsutil[^|]*(ifm|create full)|reg[ ]+save[^|]*(sam|system|security))"'
+    ),
+    mitre_techniques=["T1003", "T1003.001", "T1003.002", "T1003.003"],
+    evidence_requirements=["process_cmdline", "process_name", "process_exe", "process_pid", "process_username"],
+    investigation_guidance="Credential dumping tools read secrets from LSASS, the SAM/SECURITY hives or Active Directory. Isolate the endpoint and rotate exposed credentials.",
+    version=1,
+    enabled=True,
+    false_positive_rate=0.03,
+    false_positive_justification="Security staff or backup software may legitimately run procdump or reg save against system hives.",
+    suppression_expiry=None,
+)
+
+# --- Rule: Inhibit System Recovery or Destroy Backups ---
+
+RECOVERY_INHIBITION = DetectionRule(
+    rule_id="PR-013",
+    rule_name="Inhibit System Recovery or Destroy Backups",
+    description="Detects commands that delete shadow copies, backups or Windows recovery settings",
+    category="process",
+    severity="critical",
+    confidence=85.0,
+    condition=(
+        'process_cmdline matches regex "(?i)(vssadmin[^|]*delete[ ]+shadows|'
+        'wmic[^|]*shadowcopy[ ]+delete|wbadmin[^|]*delete|'
+        'bcdedit[^|]*recoveryenabled[ ]+no|cipher[^|]*/w[ ]|'
+        'schtasks[^|]*/delete[^|]*(backup|shadow))"'
+    ),
+    mitre_techniques=["T1490"],
+    evidence_requirements=["process_cmdline", "process_name", "process_exe", "process_pid", "process_username"],
+    investigation_guidance="Ransomware commonly deletes shadow copies and backups before encryption. Verify whether an authorized backup job ran this command.",
+    version=1,
+    enabled=True,
+    false_positive_rate=0.04,
+    false_positive_justification="Backup administrators occasionally delete expired shadow copies or wipe free space with cipher.",
+    suppression_expiry=None,
+)
+
+# --- Rule: Event Log or Firewall Tampering ---
+
+SECURITY_CONTROL_TAMPERING = DetectionRule(
+    rule_id="PR-014",
+    rule_name="Event Log or Firewall Tampering",
+    description="Detects commands that clear event logs or disable endpoint security controls",
+    category="process",
+    severity="high",
+    confidence=80.0,
+    condition=(
+        'process_cmdline matches regex "(?i)(wevtutil[^|]*(cl|clear-log)|'
+        'auditpol[^|]*/clear|netsh[^|]*advfirewall[^|]*state[ ]+off|'
+        'netsh[^|]*firewall[^|]*(opmode[ ]+disable|delete[ ]+rule)|'
+        'sc[ ]+(stop|delete)[ ]+(windefend|mpssvc)|'
+        'reg[ ]+add[^|]*(disableantispyware|disablerealtimemonitoring))"'
+    ),
+    mitre_techniques=["T1070.001", "T1562.001", "T1562.004"],
+    evidence_requirements=["process_cmdline", "process_name", "process_exe", "process_pid", "process_username"],
+    investigation_guidance="Clearing logs or disabling firewall/antivirus services hides attacker activity. Confirm the change against approved maintenance windows.",
+    version=1,
+    enabled=True,
+    false_positive_rate=0.06,
+    false_positive_justification="Approved troubleshooting guides sometimes clear logs or reset firewall profiles.",
+    suppression_expiry=None,
+)
+
+# --- Rule: Lateral Movement Tooling ---
+
+LATERAL_MOVEMENT_ACTIVITY = DetectionRule(
+    rule_id="PR-015",
+    rule_name="Lateral Movement Tool or Remote Execution",
+    description="Detects remote execution and lateral movement tools in process command lines",
+    category="process",
+    severity="high",
+    confidence=75.0,
+    condition=(
+        'process_cmdline matches regex "(?i)(psexec|paexec|wmic[^|]*/node:|'
+        'winrs[^|]*-r:|schtasks[^|]*/s[ ]|'
+        'invoke-command[^|]*-computername|enter-pssession)"'
+    ),
+    mitre_techniques=["T1021.002", "T1047", "T1053.005", "T1059.001"],
+    evidence_requirements=["process_cmdline", "process_name", "process_exe", "process_pid", "process_username"],
+    investigation_guidance="Remote execution tools are used to move between hosts. Identify the source session, target host and account used.",
+    version=1,
+    enabled=True,
+    false_positive_rate=0.10,
+    false_positive_justification="IT administrators use PsExec, WinRM and scheduled tasks for legitimate remote management.",
+    suppression_expiry=None,
+)
+
+# --- Rule: Administrative and Domain Reconnaissance ---
+
+ADMIN_RECONNAISSANCE = DetectionRule(
+    rule_id="PR-016",
+    rule_name="Administrative and Domain Reconnaissance",
+    description="Detects domain enumeration and administrative reconnaissance commands",
+    category="process",
+    severity="medium",
+    confidence=65.0,
+    condition=(
+        'process_cmdline matches regex "(?i)(whoami[^|]*/all|'
+        'net[ ]+group[^|]*(domain admins|enterprise admins)|'
+        'nltest[^|]*/(domain_trusts|dclist|all_trusts)|'
+        'dsquery[ ]|adfind[ ]|reg[ ]+query[ ]+hklm.sam.sam|gpresult[ ]+/z)"'
+    ),
+    mitre_techniques=["T1087.002", "T1069.002", "T1482"],
+    evidence_requirements=["process_cmdline", "process_name", "process_exe", "process_pid", "process_username"],
+    investigation_guidance="Domain and privilege enumeration often precedes lateral movement. Check whether the command is part of an approved audit or onboarding script.",
+    version=1,
+    enabled=True,
+    false_positive_rate=0.12,
+    false_positive_justification="Domain administrators and audit scripts legitimately run gpresult, nltest and group queries.",
+    suppression_expiry=None,
+)
+
 # All rules grouped for easy loading
 ALL_SERVICE_RULES = [
     UNQUOTED_SERVICE_PATH,
@@ -551,6 +697,12 @@ ALL_PROCESS_RULES = [
     SUSPICIOUS_COMMAND_LINE,
     PROCESS_BASELINE_DEVIATION,
     UNEXPECTED_PROCESS_EXECUTION,
+    SYSTEM_PARENT_SCRIPT_SHELL,
+    CREDENTIAL_DUMPING_ACTIVITY,
+    RECOVERY_INHIBITION,
+    SECURITY_CONTROL_TAMPERING,
+    LATERAL_MOVEMENT_ACTIVITY,
+    ADMIN_RECONNAISSANCE,
 ]
 
 ALL_STARTUP_RULES = [

@@ -2,8 +2,6 @@
 Tests for SentinelWatch Backend configuration.
 """
 
-import os
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -157,7 +155,7 @@ class TestBackendConfig:
 
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            config = BackendConfig(auth={"jwt_secret": "CHANGE_ME_IN_PRODUCTION_USE_STRONG_RANDOM_KEY"})
+            BackendConfig(auth={"jwt_secret": "CHANGE_ME_IN_PRODUCTION_USE_STRONG_RANDOM_KEY"})
 
             # Should have issued a warning
             assert len(w) == 1

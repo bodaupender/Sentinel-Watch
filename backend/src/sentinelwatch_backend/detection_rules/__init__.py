@@ -11,7 +11,6 @@ from .rule_model import (
     RuleType,
     AlertSeverity,
     DetectionEngine,
-    DetectionFramework,
 )
 
 from .framework import (
@@ -49,6 +48,12 @@ from .process_detections import (
     SUSPICIOUS_COMMAND_LINE,
     PROCESS_BASELINE_DEVIATION,
     UNEXPECTED_PROCESS_EXECUTION,
+    SYSTEM_PARENT_SCRIPT_SHELL,
+    CREDENTIAL_DUMPING_ACTIVITY,
+    RECOVERY_INHIBITION,
+    SECURITY_CONTROL_TAMPERING,
+    LATERAL_MOVEMENT_ACTIVITY,
+    ADMIN_RECONNAISSANCE,
     STARTUP_UNEXPECTED_ENTRY,
     STARTUP_NEW_ENTRY,
     STARTUP_PATH_ANOMALY,
@@ -79,7 +84,6 @@ __all__ = [
     "EvidenceItem",
     "AlertBase",
     "CorrelationInfo",
-    "DetectionFramework",
     # Baseline
     "BaselineStore",
     "get_baseline_store",
@@ -104,6 +108,12 @@ __all__ = [
     "SUSPICIOUS_COMMAND_LINE",
     "PROCESS_BASELINE_DEVIATION",
     "UNEXPECTED_PROCESS_EXECUTION",
+    "SYSTEM_PARENT_SCRIPT_SHELL",
+    "CREDENTIAL_DUMPING_ACTIVITY",
+    "RECOVERY_INHIBITION",
+    "SECURITY_CONTROL_TAMPERING",
+    "LATERAL_MOVEMENT_ACTIVITY",
+    "ADMIN_RECONNAISSANCE",
     "STARTUP_UNEXPECTED_ENTRY",
     "STARTUP_NEW_ENTRY",
     "STARTUP_PATH_ANOMALY",

@@ -3,7 +3,7 @@ Startup Inventory Telemetry Models for SentinelWatch Agent.
 """
 
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Optional
 from enum import Enum
 
 from pydantic import BaseModel, Field, ConfigDict

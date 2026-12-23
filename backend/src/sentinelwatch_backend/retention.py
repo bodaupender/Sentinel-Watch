@@ -186,7 +186,6 @@ async def run_retention_cleanup(
     Deletion order is telemetry, then evidence, then alerts, then audit logs.
     Each table uses its own predicate and its own committed batches.
     """
-    owner_factory = session_factory is None
     if session_factory is None:
         from .database import get_session_factory
 
@@ -295,7 +294,7 @@ async def run_retention_cleanup(
                     max_batches=max_batches,
                     dry_run=effective_dry_run,
                 )
-            except Exception as exc:  # noqa: BLE001 - one table must not abort the run
+            except Exception as exc:  # one table must not abort the run
                 await session.rollback()
                 logger.error("retention_table_failed", table=table, error=str(exc))
                 report.results.append(
@@ -379,7 +378,7 @@ class RetentionScheduler:
         task.cancel()
         try:
             await task
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001 - shutdown must not raise
+        except (asyncio.CancelledError, Exception):  # shutdown must not raise
             pass
         logger.info("retention_scheduler_stopped")
 
@@ -393,5 +392,5 @@ class RetentionScheduler:
                 pass
             try:
                 await run_retention_cleanup(self._session_factory, policy=self._policy)
-            except Exception as exc:  # noqa: BLE001 - keep the job alive
+            except Exception as exc:  # keep the job alive
                 logger.error("retention_run_failed", error=str(exc))

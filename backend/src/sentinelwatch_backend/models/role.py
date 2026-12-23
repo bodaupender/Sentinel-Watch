@@ -3,7 +3,7 @@ Role model for SentinelWatch Backend.
 """
 
 import uuid
-from sqlalchemy import String, Text, Boolean, DateTime, ForeignKey
+from sqlalchemy import String, Text, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from datetime import datetime, timezone
 

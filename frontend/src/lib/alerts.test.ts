@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseAlertListResponse, selectRecentAlerts } from './alerts'
+import { getEvidenceIntegrityNotice, parseAlertListResponse, selectRecentAlerts } from './alerts'
 import { MalformedResponseError } from './apiError'
 
 const envelope = {
@@ -62,5 +62,32 @@ describe('selectRecentAlerts', () => {
 
   it('returns an empty list for a successful empty response', () => {
     expect(selectRecentAlerts({ data: [], total: 0 }, 5)).toEqual([])
+  })
+})
+
+describe('getEvidenceIntegrityNotice', () => {
+  it('marks verified evidence as safe and shows the digest', () => {
+    const notice = getEvidenceIntegrityNotice({ integrity_status: 'verified', integrity_verified: true, sha256: 'a'.repeat(64) })
+    expect(notice.tone).toBe('verified')
+    expect(notice.message).toContain('a'.repeat(64))
+  })
+
+  it('marks legacy evidence as a warning, not a failure', () => {
+    const notice = getEvidenceIntegrityNotice({ integrity_status: 'legacy_unverified', integrity_verified: null })
+    expect(notice.tone).toBe('warning')
+    expect(notice.title).toMatch(/legacy/i)
+  })
+
+  it('marks a digest mismatch as a danger that cannot be hidden', () => {
+    for (const status of ['mismatch', 'invalid_stored_hash', 'unhashable_evidence']) {
+      const notice = getEvidenceIntegrityNotice({ integrity_status: status, integrity_verified: false })
+      expect(notice.tone).toBe('danger')
+      expect(notice.title).toMatch(/failed/i)
+    }
+  })
+
+  it('warns when the server returns no integrity fields', () => {
+    expect(getEvidenceIntegrityNotice(undefined).tone).toBe('warning')
+    expect(getEvidenceIntegrityNotice({}).tone).toBe('warning')
   })
 })

@@ -45,6 +45,10 @@ Out of scope:
   interaction.
 - Denial-of-service issues that require unrealistic resource exhaustion.
 
+## Implemented Security Controls
+
+See [docs/security/ENTERPRISE_SECURITY_CONTROLS.md](docs/security/ENTERPRISE_SECURITY_CONTROLS.md) for the implemented controls, configuration options, deployment prerequisites and known limitations (including that end-to-end mTLS requires deployment provisioning and that agent tamper detection is not prevention). Executed verification results are recorded in [deliverables/ENTERPRISE_SECURITY_IMPLEMENTATION_REPORT_2026-12-23.md](deliverables/ENTERPRISE_SECURITY_IMPLEMENTATION_REPORT_2026-12-23.md) and [deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md](deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md).
+
 ## Security Expectations for Deployments
 
 - Set a strong, randomly generated `SW_BACKEND_AUTH__JWT_SECRET` in every real
@@ -52,7 +56,11 @@ Out of scope:
 - Keep `SW_BACKEND_SERVER__DEBUG=false` in staging and production (debug mode is for
   local development only).
 - Serve the backend over HTTPS with valid certificates; agent-to-backend traffic should
-  use TLS (including mTLS where policy requires it).
+  use TLS. End-to-end mTLS is not operational until certificates are issued, enrolled,
+  rotated and verified by a trusted reverse proxy or TLS server listed in
+  `tls.trusted_proxy_ips` (when the proxy header is used).
+- Set `config_integrity.signing_public_key` and `config_integrity.require_signature: true`
+  on agents in production so unsigned server configuration is rejected.
 - Never commit real credentials. Use the placeholders in `.env.example` /
   `backend/config/backend.yaml.example` and replace them per deployment.
 - Report suspected credential exposure immediately; rotate the affected secrets.

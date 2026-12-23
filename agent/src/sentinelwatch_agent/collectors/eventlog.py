@@ -6,7 +6,6 @@ bookmark tracking, and duplicate prevention.
 """
 
 import asyncio
-import hashlib
 import json
 import os
 import time
@@ -27,9 +26,9 @@ except (ImportError, OSError) as import_error:
     _EVENT_LOG_IMPORT_ERROR = type(import_error).__name__
 
 from .base import BaseCollector, CollectionResult
-from ..config import AgentConfig, get_config
-from ..logging import get_logger, LogContext
-from ..models import WindowsEventTelemetry, EventLogChannel, RECOMMENDED_EVENT_IDS
+from ..config import AgentConfig
+from ..logging import LogContext
+from ..models import WindowsEventTelemetry, RECOMMENDED_EVENT_IDS
 from ..models.health import RetryPolicy, CollectionError
 
 
@@ -106,12 +105,6 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
             os.replace(tmp_path, self._bookmark_file)
         except Exception as e:
             self.logger.warning("bookmark_save_failed", error=str(e))
-
-    def get_collection_interval(self) -> int:
-        """Get event log collection interval from config."""
-        if self.config:
-            return self.config.collection.eventlog
-        return 10
 
     async def collect(self) -> CollectionResult[WindowsEventTelemetry]:
         """Collect events from configured Windows Event Log channels."""

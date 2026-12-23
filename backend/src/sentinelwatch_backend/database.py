@@ -138,19 +138,8 @@ async def init_database() -> None:
         autoflush=False,
     )
 
-    # Import all models to register them
-    from .models import (  # noqa: F401
-        Agent,
-        Alert,
-        ApiKey,
-        AuditLog,
-        Evidence,
-        ProcessTelemetry,
-        Rule,
-        ServiceTelemetry,
-        StartupInventory,
-        User,
-    )
+    # Import the models package to register every ORM model with Base.
+    from . import models  # noqa: F401
 
     # Create tables (in development; production uses migrations)
     if config.server.debug:

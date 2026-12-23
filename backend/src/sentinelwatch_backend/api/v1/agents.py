@@ -2,7 +2,7 @@
 Agent/Endpoint API endpoints for SentinelWatch Backend.
 """
 
-from typing import Optional, List
+from typing import Optional
 import secrets
 from copy import deepcopy
 from datetime import datetime, timezone, timedelta
@@ -13,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, desc, asc, or_
 
 from ...database import get_db
-from ...models import Agent, Organization, ProcessTelemetry, ServiceTelemetry, StartupInventory, EventLogEntry, User
+from ...models import Agent, Organization, User
+from ...models.audit import AuditActorType
 from ...models.agent_status import (
     AgentStatus,
     ONLINE_THRESHOLD_SECONDS,
@@ -21,8 +22,10 @@ from ...models.agent_status import (
     normalize_agent_status,
 )
 from ...config import get_config
-from ...logging import get_logger
-from ..deps import get_current_user, get_current_analyst, get_current_organization, get_current_organization_admin
+from ...logging import get_logger, audit_log
+from ...security.audit import record_audit_event
+from ..deps import get_current_user, get_current_organization, get_current_organization_admin
+from .agent_communication import _sign_config_for_agent
 from ...realtime import publish_organization_update
 from sqlalchemy import select
 
@@ -317,7 +320,7 @@ async def get_agent_config(
         startup=agent_config["startup"],
         redaction=agent_config["redaction"],
         config_version=config_version,
-        signature="placeholder",  # Would be signed in production
+        signature=_sign_config_for_agent(agent_config, config_version),
     )
 
 
@@ -325,6 +328,7 @@ async def get_agent_config(
 async def update_agent_config(
     agent_id: str,
     config_update: AgentConfigUpdate,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
     organization: Organization = Depends(get_current_organization_admin),
@@ -361,18 +365,41 @@ async def update_agent_config(
     if config_update.redaction:
         updated_config["redaction"].update(config_update.redaction)
 
+    previous_version = agent.config_version
     agent.assigned_config = updated_config
     agent.config_version = max(agent.config_version + 1, get_config().agent_config.version + 1)
     agent.config_applied_at = datetime.now(timezone.utc)
+    record_audit_event(
+        db,
+        action="agent.config_changed",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="agent",
+        resource_id=agent.id,
+        details={
+            "previous_version": previous_version,
+            "new_version": agent.config_version,
+            "changed_sections": sorted(config_update.model_dump(exclude_none=True).keys()),
+        },
+        request=http_request,
+    )
     await db.commit()
 
-    # Sign config (placeholder)
-    import json
-    config_json = json.dumps(updated_config, sort_keys=True)
-    signature = "placeholder_signature"  # Would use Ed25519 in production
+    # Sign the same payload the agent receives at config poll.
+    signature = _sign_config_for_agent(updated_config, agent.config_version)
 
     logger.info("agent_config_updated", agent_id=agent_id, updated_by=current_user.id)
-
+    audit_log(
+        action="config.agent.change",
+        actor_type="user",
+        actor_id=current_user.id,
+        resource_type="agent",
+        resource_id=agent.id,
+        ip_address=http_request.client.host if http_request.client else "",
+        details={"config_version": agent.config_version},
+    )
     return AgentConfigResponse(
         collection_intervals=updated_config["collection_intervals"],
         batching=updated_config["batching"],
@@ -390,6 +417,7 @@ async def update_agent_config(
 @router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_agent(
     agent_id: str,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
     organization: Organization = Depends(get_current_organization_admin),
@@ -405,14 +433,35 @@ async def delete_agent(
             detail="Agent not found"
         )
 
-    # Soft delete
+    # Soft delete; bumping credential_version revokes outstanding agent tokens.
     agent.deleted_at = datetime.now(timezone.utc)
     agent.status = "offline"
     agent.credential_version += 1
+    record_audit_event(
+        db,
+        action="agent.revoked",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="agent",
+        resource_id=agent.id,
+        details={"hostname": agent.hostname, "credential_version": agent.credential_version},
+        request=http_request,
+    )
     await db.commit()
     publish_organization_update(organization.id)
 
     logger.info("agent_deleted", agent_id=agent_id, deleted_by=current_user.id)
+    audit_log(
+        action="agent.revoke",
+        actor_type="user",
+        actor_id=current_user.id,
+        resource_type="agent",
+        resource_id=agent_id,
+        ip_address=http_request.client.host if http_request.client else "",
+        details={"hostname": agent.hostname},
+    )
 
 
 @router.get("/{agent_id}/health", response_model=dict)

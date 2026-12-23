@@ -94,13 +94,46 @@ class DatabaseConfig(BaseModel):
 
 
 class TLSConfig(BaseModel):
-    """TLS/SSL configuration."""
+    """TLS/SSL configuration.
+
+    ``client_certificate_header`` names a reverse-proxy header that carries a
+    *verified* client-certificate SHA-256 fingerprint. The header is trusted
+    only when the direct network peer is listed in ``trusted_proxy_ips`` (IP
+    addresses or CIDR ranges), and the proxy must strip client-supplied copies.
+    A header from any other peer is ignored. When ``require_client_cert`` is
+    true and no trusted channel is configured, the agent endpoints deny
+    requests instead of guessing.
+    """
 
     enabled: bool = False
     cert_file: str = ""
     key_file: str = ""
     ca_file: str = ""
     require_client_cert: bool = False
+    client_certificate_header: str = ""
+    trusted_proxy_ips: list[str] = Field(default_factory=list)
+
+
+class ConfigSigningConfig(BaseModel):
+    """Asymmetric signing of configurations delivered to agents.
+
+    When an Ed25519 private key is configured, config responses carry an
+    ``ed25519:<key_id>:<signature>`` value and the agent verifies it with the
+    matching public key. Without a key the backend keeps the legacy HMAC value
+    for compatibility.
+    """
+
+    ed25519_private_key: str = ""
+    ed25519_private_key_file: str = ""
+    key_id: str = "default"
+
+
+class AgentMonitoringConfig(BaseModel):
+    """Heartbeat liveness checks for endpoint agents."""
+
+    liveness_check_enabled: bool = True
+    liveness_check_interval_seconds: int = Field(default=60, ge=10, le=3600)
+    offline_alert_after_seconds: int = Field(default=900, ge=180, le=86400)
 
 
 class AuthConfig(BaseModel):
@@ -363,6 +396,8 @@ class BackendConfig(BaseSettings):
     server: ServerConfig = Field(default_factory=ServerConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     tls: TLSConfig = Field(default_factory=TLSConfig)
+    config_signing: ConfigSigningConfig = Field(default_factory=ConfigSigningConfig)
+    agent_monitoring: AgentMonitoringConfig = Field(default_factory=AgentMonitoringConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     rate_limiting: RateLimitingConfig = Field(default_factory=RateLimitingConfig)
     cors: CORSConfig = Field(default_factory=CORSConfig)

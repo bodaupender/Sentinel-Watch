@@ -2,19 +2,24 @@
 Reports API endpoints for SentinelWatch Backend.
 """
 
-from typing import Optional, List
+from typing import Optional
 from datetime import datetime, timezone, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, Query
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select, desc
 
 from ...database import get_db
-from ...models import Alert, Agent, AgentCredential, ProcessTelemetry, ServiceTelemetry, EventLogEntry, AuditLog, Organization, User
-from ..deps import get_current_user, get_current_analyst, get_current_organization
-from .agents import _reported_status
 from ...logging import get_logger
+from ...models import Alert, Agent, AgentCredential, Organization, User
+from ...models.audit import AuditActorType, AuditResult
+from ...security.audit import record_audit_event
+from ...security.evidence_integrity import verify_evidence_integrity
+from ..deps import get_current_analyst, get_current_organization
+from .agents import _reported_status
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 
@@ -161,11 +166,13 @@ async def get_endpoint_report(
 @router.get("/investigation/{alert_id}", response_model=dict)
 async def export_investigation(
     alert_id: str,
+    http_request: Request = None,
+    response: Response = None,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_analyst),
     organization: Organization = Depends(get_current_organization),
 ):
-    """Export investigation data for an alert."""
+    """Export investigation data for an alert with evidence integrity checks."""
     from ...models import Evidence, EventLogEntry, AuditLog
 
     # The tenant guard and the hostname are resolved in one statement. Reading
@@ -190,6 +197,19 @@ async def export_investigation(
     evidence = (await db.execute(
         select(Evidence).where(Evidence.alert_id == alert.id)
     )).scalar_one_or_none()
+    if evidence is not None:
+        evidence_verified, evidence_status = verify_evidence_integrity(
+            evidence.raw_records, evidence.sha256
+        )
+    else:
+        evidence_verified, evidence_status = None, "missing"
+    if evidence_verified is False:
+        logger.warning(
+            "evidence_integrity_failure",
+            alert_id=alert.id,
+            evidence_id=evidence.id if evidence else None,
+            integrity_status=evidence_status,
+        )
 
     related_events = (await db.execute(
         select(EventLogEntry).where(
@@ -201,10 +221,41 @@ async def export_investigation(
 
     investigation_notes = (await db.execute(
         select(AuditLog).where(
+            AuditLog.organization_id == organization.id,
             AuditLog.resource_type == "alert",
             AuditLog.resource_id == alert_id,
         )
     )).scalars().all()
+
+    record_audit_event(
+        db,
+        action="report.investigation.export",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=getattr(current_user, "id", None),
+        actor_name=getattr(current_user, "username", None),
+        resource_type="alert",
+        resource_id=alert.id,
+        details={
+            "alert_id": alert.id,
+            "evidence_id": evidence.id if evidence else None,
+            "evidence_integrity_status": evidence_status,
+            "evidence_integrity_verified": evidence_verified,
+            "related_events": len(related_events),
+        },
+        result=AuditResult.FAILURE if evidence_verified is False else AuditResult.SUCCESS,
+        request=http_request,
+    )
+    await db.commit()
+
+    # The JSON response shape is pinned by existing clients/tests; integrity
+    # metadata is carried in headers instead of adding new JSON keys.
+    if response is not None:
+        response.headers["X-Evidence-Integrity"] = evidence_status
+        response.headers["X-Evidence-Integrity-Verified"] = (
+            "" if evidence_verified is None else str(evidence_verified).lower()
+        )
+        response.headers["X-Evidence-SHA256"] = evidence.sha256 if evidence and evidence.sha256 else ""
 
     return {
         "alert_id": alert.id,
@@ -242,6 +293,7 @@ async def export_investigation(
 
 @router.get("/alerts/export")
 async def export_alerts_csv(
+    http_request: Request = None,
     start_time: Optional[datetime] = Query(None),
     end_time: Optional[datetime] = Query(None),
     severity: Optional[str] = Query(None),
@@ -299,6 +351,20 @@ async def export_alerts_csv(
             alert.resolution or "",
             alert.assignee or "",
         ])
+
+    record_audit_event(
+        db,
+        action="report.alerts.export",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=getattr(current_user, "id", None),
+        actor_name=getattr(current_user, "username", None),
+        resource_type="report",
+        resource_id="alerts_csv",
+        details={"row_count": len(alert_rows), "format": "csv"},
+        request=http_request,
+    )
+    await db.commit()
 
     output.seek(0)
     return StreamingResponse(

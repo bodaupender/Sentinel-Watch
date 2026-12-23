@@ -12,7 +12,7 @@ import struct
 import time
 import urllib.parse
 
-from fastapi import APIRouter, Depends, HTTPException, status, Response, Request, Form, Cookie
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Response, Form, Cookie
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,18 +21,19 @@ from sqlalchemy import func, select
 from ...config import get_config
 from ...database import get_db
 from ...models import User, Role
+from ...models.audit import AuditActorType
 from ...models.organization import Organization, OrganizationMembership, OrganizationRole
 from ...models.user import UserRole, UserStatus
-from ...logging import get_logger
+from ...logging import get_logger, audit_log
+from ...security.audit import record_audit_event
 from ...auth import (
     hash_password,
     verify_password,
     create_access_token,
     create_refresh_token,
     decode_token,
-    TokenData,
 )
-from ...auth.jwt import REFRESH_TOKEN_TYPE, InvalidTokenError
+from ...auth.jwt import REFRESH_TOKEN_TYPE
 
 logger = get_logger(__name__)
 
@@ -161,7 +162,7 @@ class UserRegistration(BaseModel):
     password: str = Field(min_length=12, max_length=128)
 
 # Re-export consolidated dependencies so existing imports continue to work
-from ...api.deps import get_current_user, get_current_analyst, get_current_admin, get_current_organization
+from ...api.deps import get_current_user, get_current_admin, get_current_organization  # noqa: E402 - re-export kept after schemas for backward compatibility
 
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def register_user(
@@ -224,21 +225,48 @@ async def register_user(
         created_at=user.created_at,
     )
 
+def _client_context(http_request: Request) -> tuple[str, str]:
+    """Return (client IP, user agent) for audit logs and last_login_ip."""
+    client_ip = http_request.client.host if http_request.client else ""
+    user_agent = (http_request.headers.get("user-agent") or "")[:512]
+    return client_ip, user_agent
+
+
+def _register_failed_attempt(user: User) -> bool:
+    """Increment failed attempts; return True when this attempt locks the account."""
+    user.failed_login_attempts += 1
+    if user.failed_login_attempts >= 5:
+        user.locked_until = datetime.now(timezone.utc) + timedelta(minutes=15)
+        return True
+    return False
+
+
 @router.post("/login", response_model=Token)
 async def login(
     response: Response,
+    http_request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     mfa_code: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_db),
 ):
     """Authenticate user and return access/refresh tokens."""
     config = get_config()
+    client_ip, user_agent = _client_context(http_request)
 
     result = await db.execute(select(User).where(User.username == form_data.username))
     user = result.scalar_one_or_none()
 
     if not user:
         logger.warning("login_failed_user_not_found", username=form_data.username)
+        audit_log(
+            action="auth.login",
+            actor_type="user",
+            actor_id=form_data.username,
+            result="failure",
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details={"reason": "unknown_user"},
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
@@ -247,42 +275,124 @@ async def login(
 
     if not user.is_active:
         logger.warning("login_failed_user_inactive", username=form_data.username)
+        audit_log(
+            action="auth.login",
+            actor_type="user",
+            actor_id=user.id,
+            resource_type="user",
+            resource_id=user.id,
+            result="failure",
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details={"reason": "inactive_account"},
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User account is disabled"
         )
 
+    if user.locked_until is not None and not user.is_locked:
+        # The previous lockout window has expired: start a fresh attempt count.
+        user.failed_login_attempts = 0
+        user.locked_until = None
+
     if user.is_locked:
         logger.warning("login_failed_user_locked", username=form_data.username)
+        audit_log(
+            action="auth.login",
+            actor_type="user",
+            actor_id=user.id,
+            resource_type="user",
+            resource_id=user.id,
+            result="failure",
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details={"reason": "account_locked"},
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account locked due to failed login attempts"
         )
 
     if not verify_password(form_data.password, user.password_hash):
-        user.failed_login_attempts += 1
-        if user.failed_login_attempts >= 5:
-            user.locked_until = datetime.now(timezone.utc) + timedelta(minutes=15)
+        locked_now = _register_failed_attempt(user)
         await db.commit()
 
         logger.warning("login_failed_invalid_password", username=form_data.username)
+        audit_log(
+            action="auth.login",
+            actor_type="user",
+            actor_id=user.id,
+            resource_type="user",
+            resource_id=user.id,
+            result="failure",
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details={
+                "reason": "invalid_password",
+                "failed_attempts": user.failed_login_attempts,
+                "account_locked": locked_now,
+            },
+        )
+        if locked_now:
+            audit_log(
+                action="auth.account_locked",
+                actor_type="system",
+                actor_id="login-lockout",
+                resource_type="user",
+                resource_id=user.id,
+                result="success",
+                ip_address=client_ip,
+                user_agent=user_agent,
+                details={"failed_attempts": user.failed_login_attempts},
+            )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Reset failed attempts on successful login
+    # MFA verification happens before the failure counter is reset, so invalid
+    # codes count toward lockout and a stolen password alone cannot reset it.
+    if user.mfa_enabled:
+        if not mfa_code or not user.mfa_secret or not _valid_totp(user.mfa_secret, mfa_code):
+            locked_now = _register_failed_attempt(user)
+            await db.commit()
+            logger.warning("login_failed_invalid_mfa", username=form_data.username)
+            audit_log(
+                action="auth.login",
+                actor_type="user",
+                actor_id=user.id,
+                resource_type="user",
+                resource_id=user.id,
+                result="failure",
+                ip_address=client_ip,
+                user_agent=user_agent,
+                details={
+                    "reason": "invalid_mfa_code",
+                    "failed_attempts": user.failed_login_attempts,
+                    "account_locked": locked_now,
+                },
+            )
+            if locked_now:
+                audit_log(
+                    action="auth.account_locked",
+                    actor_type="system",
+                    actor_id="login-lockout",
+                    resource_type="user",
+                    resource_id=user.id,
+                    result="success",
+                    ip_address=client_ip,
+                    user_agent=user_agent,
+                    details={"failed_attempts": user.failed_login_attempts},
+                )
+            raise HTTPException(status_code=401, detail="A valid authenticator code is required", headers={"WWW-Authenticate": "Bearer"})
+
+    # Reset failed attempts only after every authentication factor succeeded.
     user.failed_login_attempts = 0
     user.locked_until = None
     user.last_login = datetime.now(timezone.utc)
-    user.last_login_ip = "127.0.0.1"  # Would get from request in production
-    await db.commit()
-
-    # Check MFA if enabled
-    if user.mfa_enabled:
-        if not mfa_code or not user.mfa_secret or not _valid_totp(user.mfa_secret, mfa_code):
-            raise HTTPException(status_code=401, detail="A valid authenticator code is required", headers={"WWW-Authenticate": "Bearer"})
+    user.last_login_ip = client_ip or None
 
     # Create tokens
     access_token = create_access_token(
@@ -301,6 +411,17 @@ async def login(
     await db.commit()
 
     logger.info("login_success", user_id=user.id, username=user.username)
+    audit_log(
+        action="auth.login",
+        actor_type="user",
+        actor_id=user.id,
+        resource_type="user",
+        resource_id=user.id,
+        result="success",
+        ip_address=client_ip,
+        user_agent=user_agent,
+        details={"mfa_used": bool(user.mfa_enabled), "role": str(getattr(user.role, "value", user.role))},
+    )
 
     # The refresh token travels only as an HttpOnly cookie.
     _set_refresh_cookie(response, refresh_token, config)
@@ -335,7 +456,7 @@ async def refresh_token(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid refresh token"
-        )
+        ) from None
     if not user_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -387,6 +508,7 @@ async def refresh_token(
 @router.post("/logout")
 async def logout(
     response: Response,
+    http_request: Request,
     token_data: Optional[TokenRefresh] = None,
     refresh_cookie: Optional[str] = Cookie(None, alias="refresh_token"),
     current_user: User = Depends(get_current_user),
@@ -394,6 +516,7 @@ async def logout(
 ):
     """Logout current user."""
     config = get_config()
+    client_ip, user_agent = _client_context(http_request)
     raw_refresh_token = token_data.refresh_token if token_data else refresh_cookie
     if raw_refresh_token:
         current_user.refresh_tokens = [
@@ -405,6 +528,16 @@ async def logout(
     _clear_refresh_cookie(response, config)
 
     logger.info("logout_success", user_id=current_user.id)
+    audit_log(
+        action="auth.logout",
+        actor_type="user",
+        actor_id=current_user.id,
+        resource_type="user",
+        resource_id=current_user.id,
+        ip_address=client_ip,
+        user_agent=user_agent,
+        result="success",
+    )
 
     return {"message": "Successfully logged out"}
 
@@ -449,6 +582,7 @@ async def update_current_user_profile(
 @router.post("/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def create_user(
     user_data: UserCreate,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin),
     organization: Organization = Depends(get_current_organization),
@@ -498,6 +632,19 @@ async def create_user(
         user,
         OrganizationMembership(user=user, organization=organization, role=membership_role),
     ])
+    await db.flush()
+    record_audit_event(
+        db,
+        action="user.created",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="user",
+        resource_id=user.id,
+        details={"username": user.username, "role": role.value, "membership_role": membership_role.value},
+        request=http_request,
+    )
     await db.commit()
     await db.refresh(user)
 
@@ -580,6 +727,7 @@ async def get_user(
 async def update_user(
     user_id: str,
     user_data: UserCreate,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin),
     organization: Organization = Depends(get_current_organization),
@@ -597,6 +745,7 @@ async def update_user(
             detail="User not found"
         )
 
+    previous_role = user.role
     user.username = user_data.username
     user.email = user_data.email
     user.full_name = user_data.full_name
@@ -621,6 +770,24 @@ async def update_user(
         UserRole.VIEWER: OrganizationRole.VIEWER,
     }[role]
     user.updated_at = datetime.now(timezone.utc)
+    record_audit_event(
+        db,
+        action="user.updated",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="user",
+        resource_id=user.id,
+        details={
+            "username": user.username,
+            "previous_role": str(getattr(previous_role, "value", previous_role)),
+            "new_role": role.value,
+            "membership_role": membership.role.value if hasattr(membership.role, "value") else str(membership.role),
+            "password_reset": bool(user_data.password),
+        },
+        request=http_request,
+    )
 
     await db.commit()
     await db.refresh(user)
@@ -642,6 +809,7 @@ async def update_user(
 @router.delete("/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_user(
     user_id: str,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin),
     organization: Organization = Depends(get_current_organization),
@@ -678,6 +846,18 @@ async def delete_user(
     if not other_memberships:
         user.status = UserStatus.INACTIVE
         user.deleted_at = datetime.now(timezone.utc)
+    record_audit_event(
+        db,
+        action="user.deleted",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="user",
+        resource_id=user.id,
+        details={"username": user.username, "account_deactivated": not bool(other_memberships)},
+        request=http_request,
+    )
     await db.commit()
 
     logger.info("user_deleted", user_id=user_id, deleted_by=current_user.id)
@@ -701,6 +881,14 @@ async def verify_mfa(body: CodeRequest, db: AsyncSession = Depends(get_db), curr
         raise HTTPException(status_code=400, detail="Invalid authenticator code")
     current_user.mfa_enabled = True
     await db.commit()
+    audit_log(
+        action="auth.mfa_enabled",
+        actor_type="user",
+        actor_id=current_user.id,
+        resource_type="user",
+        resource_id=current_user.id,
+        result="success",
+    )
     return {"mfa_enabled": True}
 
 
@@ -712,12 +900,32 @@ async def disable_mfa(body: CodeRequest, db: AsyncSession = Depends(get_db), cur
     current_user.mfa_secret = None
     current_user.mfa_backup_codes = None
     await db.commit()
+    audit_log(
+        action="auth.mfa_disabled",
+        actor_type="user",
+        actor_id=current_user.id,
+        resource_type="user",
+        resource_id=current_user.id,
+        result="success",
+    )
     return {"mfa_enabled": False}
 
 
 @router.post("/password/change")
-async def change_password(body: PasswordChange, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def change_password(body: PasswordChange, http_request: Request, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+    client_ip, user_agent = _client_context(http_request)
     if not verify_password(body.current_password, current_user.password_hash):
+        audit_log(
+            action="auth.password_change",
+            actor_type="user",
+            actor_id=current_user.id,
+            resource_type="user",
+            resource_id=current_user.id,
+            result="failure",
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details={"reason": "current_password_incorrect"},
+        )
         raise HTTPException(status_code=400, detail="Current password is incorrect")
     if verify_password(body.new_password, current_user.password_hash):
         raise HTTPException(status_code=400, detail="Choose a different password")
@@ -725,4 +933,15 @@ async def change_password(body: PasswordChange, db: AsyncSession = Depends(get_d
     current_user.password_changed_at = datetime.now(timezone.utc)
     current_user.refresh_tokens = []
     await db.commit()
+    audit_log(
+        action="auth.password_change",
+        actor_type="user",
+        actor_id=current_user.id,
+        resource_type="user",
+        resource_id=current_user.id,
+        result="success",
+        ip_address=client_ip,
+        user_agent=user_agent,
+        details={"sessions_revoked": True},
+    )
     return {"changed": True, "sessions_revoked": True}

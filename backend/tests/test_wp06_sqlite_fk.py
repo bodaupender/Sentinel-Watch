@@ -96,7 +96,7 @@ async def test_base_engine_enables_foreign_keys(tmp_path):
     )
 
     @event.listens_for(engine.sync_engine, "connect")
-    def _fk_on(dbapi_connection, connection_record):  # noqa: ANN001
+    def _fk_on(dbapi_connection, connection_record):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()

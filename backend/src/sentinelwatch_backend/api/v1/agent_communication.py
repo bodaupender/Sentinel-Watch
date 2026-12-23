@@ -20,17 +20,22 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Header
 from pydantic import BaseModel, Field
-from sqlalchemy import DateTime, and_, case, cast, desc, func, or_, select, update
+from sqlalchemy import DateTime, and_, case, cast, func, or_, select, update
 
 from ...database import get_db
-from ...models import Agent, AgentCredential, EnrollmentToken, EnrollmentTokenStatus, ProcessTelemetry, ServiceTelemetry, StartupInventory, EventLogEntry, AgentHealth, User
-from ...models.agent_status import AgentStatus, normalize_agent_status
+from ...models import Agent, AgentCredential, EnrollmentToken, EnrollmentTokenStatus, ProcessTelemetry, ServiceTelemetry, StartupInventory, EventLogEntry
+from ...models.agent_status import AgentStatus
+from ...models.audit import AuditActorType
 from ...config import get_config
 from ...auth import decode_token, create_access_token
 from ...auth.jwt import AGENT_TOKEN_TYPE
-from ...logging import get_logger
+from ...logging import get_logger, audit_log
 from ...realtime import publish_organization_update
-from ...security.config_signing import sign_config as _sign_config
+from ...security.audit import record_audit_event
+from ...security.agent_integrity import evaluate_integrity_report, raise_integrity_alerts
+from ...security.config_signing import sign_config as _sign_config, sign_config_ed25519
+from ...security.evidence_integrity import compute_evidence_hash
+from ...security.mtls import enforce_agent_certificate
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/agent/v1", tags=["agent-communication"])
@@ -76,9 +81,23 @@ def _coerce_datetime_fields(record: Dict[str, Any], model) -> Dict[str, Any]:
 
 
 def _sign_config_for_agent(config_data: dict, version: int) -> str:
-    """Sign a config blob for this agent so it can verify integrity client-side."""
-    secret = get_config().auth.jwt_secret.encode("utf-8")
+    """Sign the config payload and version for agent-side verification.
+
+    When ``config_signing.ed25519_private_key`` (or its file) is configured,
+    the result is ``ed25519:<key_id>:<signature>`` and agents verify it with
+    the matching public key. Without a signing key the legacy HMAC-SHA256
+    hex digest is kept for compatibility with existing tests and deployments.
+    """
     payload = {"v": version, "c": config_data}
+    signing = get_config().config_signing
+    if signing.ed25519_private_key or signing.ed25519_private_key_file:
+        return sign_config_ed25519(
+            payload,
+            signing.ed25519_private_key,
+            signing.key_id or "default",
+            signing.ed25519_private_key_file,
+        )
+    secret = get_config().auth.jwt_secret.encode("utf-8")
     return _sign_config(payload, secret)
 
 
@@ -109,7 +128,6 @@ def _record_to_telemetry_dict(
     if record is None:
         return None
 
-    import json
 
     base = {}
     try:
@@ -572,8 +590,19 @@ async def register_agent(
     db: AsyncSession = Depends(get_db),
 ):
     """Register a new agent endpoint or re-enroll existing."""
-    enrollment, organization_id = await _resolve_enrollment_token(db, request.enrollment_token)
     client_ip = http_request.client.host if http_request.client else None
+    try:
+        enrollment, organization_id = await _resolve_enrollment_token(db, request.enrollment_token)
+    except HTTPException:
+        audit_log(
+            action="agent.register",
+            actor_type="agent",
+            actor_id=request.machine_guid,
+            result="failure",
+            ip_address=client_ip or "",
+            details={"reason": "invalid_or_expired_enrollment_token", "hostname": request.hostname},
+        )
+        raise
 
     # Check if agent already exists by machine_guid
     result = await db.execute(select(Agent).filter(Agent.machine_guid == request.machine_guid))
@@ -617,10 +646,31 @@ async def register_agent(
         refresh_token = await _rotate_agent_refresh_token(db, existing)
         if enrollment:
             await _consume_enrollment_token(db, enrollment, existing.id)
+        record_audit_event(
+            db,
+            action="agent.re_enrolled",
+            organization_id=existing.organization_id,
+            actor_type=AuditActorType.AGENT,
+            actor_id=existing.id,
+            actor_name=existing.hostname,
+            resource_type="agent",
+            resource_id=existing.id,
+            details={"hostname": request.hostname, "credential_version": existing.credential_version},
+            request=http_request,
+        )
         await db.commit()
         await db.refresh(existing)
         publish_organization_update(existing.organization_id)
         logger.info("agent_re_enrolled", agent_id=existing.id, hostname=request.hostname)
+        audit_log(
+            action="agent.enroll",
+            actor_type="agent",
+            actor_id=existing.id,
+            resource_type="agent",
+            resource_id=existing.id,
+            ip_address=client_ip or "",
+            details={"hostname": request.hostname, "mode": "re_enroll"},
+        )
 
         config_data, config_version = _effective_agent_config(existing)
         return AgentRegistrationResponse(
@@ -668,6 +718,18 @@ async def register_agent(
     refresh_token = await _rotate_agent_refresh_token(db, agent)
     if enrollment:
         await _consume_enrollment_token(db, enrollment, agent.id)
+    record_audit_event(
+        db,
+        action="agent.enrolled",
+        organization_id=agent.organization_id,
+        actor_type=AuditActorType.AGENT,
+        actor_id=agent.id,
+        actor_name=agent.hostname,
+        resource_type="agent",
+        resource_id=agent.id,
+        details={"hostname": request.hostname, "machine_guid": request.machine_guid},
+        request=http_request,
+    )
     await db.commit()
     await db.refresh(agent)
     publish_organization_update(agent.organization_id)
@@ -677,6 +739,15 @@ async def register_agent(
     ca_cert = None
 
     logger.info("agent_registered", agent_id=agent.id, hostname=request.hostname)
+    audit_log(
+        action="agent.enroll",
+        actor_type="agent",
+        actor_id=agent.id,
+        resource_type="agent",
+        resource_id=agent.id,
+        ip_address=client_ip or "",
+        details={"hostname": request.hostname, "mode": "new"},
+    )
 
     # Return configuration
     config_data, config_version = _effective_agent_config(agent)
@@ -714,6 +785,7 @@ async def agent_heartbeat(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired agent token"
         )
+    enforce_agent_certificate(http_request, agent)
 
     # Update agent status. The heartbeat is the authoritative liveness signal,
     # so it always writes the canonical lowercase value.
@@ -724,11 +796,39 @@ async def agent_heartbeat(
     if client_ip:
         agent.ip_address = client_ip
         agent.last_seen_ip = client_ip
+
+    # Tamper detection: compare the reported integrity block with the previous
+    # heartbeat and with the agent's own baseline report.
+    previous_health = agent.health_data if isinstance(agent.health_data, dict) else None
+    findings = evaluate_integrity_report(previous_health, request.health)
+    integrity_alerts = [
+        {"rule_id": f["rule_id"], "summary": f["summary"], "severity": f["severity"]}
+        for f in findings
+    ]
+    if findings:
+        attached_agent = agent
+        created = await raise_integrity_alerts(db, agent=attached_agent, findings=findings)
+        if created:
+            logger.warning(
+                "agent_tamper_detected",
+                agent_id=agent.id,
+                findings=[f["rule_id"] for f in findings],
+            )
+            audit_log(
+                action="agent.tamper_detected",
+                actor_type="agent",
+                actor_id=agent.id,
+                resource_type="agent",
+                resource_id=agent.id,
+                ip_address=client_ip or "",
+                details={"rule_ids": [f["rule_id"] for f in findings]},
+            )
+
     # ``health`` already carries both metric blocks (``health_metrics.session``
     # and ``health_metrics.lifetime``). Store the payload verbatim: the server
     # must never derive lifetime totals from session counters.
     agent.health_data = request.health
-    agent.health_alerts = []
+    agent.health_alerts = integrity_alerts
 
     await db.commit()
     publish_organization_update(agent.organization_id)
@@ -746,6 +846,7 @@ async def agent_heartbeat(
 @router.post("/telemetry", response_model=TelemetryBatchResponse)
 async def submit_telemetry(
     request: TelemetryBatchRequest,
+    http_request: Request = None,
     db: AsyncSession = Depends(get_db),
     authorization: Optional[str] = Header(None),
 ):
@@ -769,6 +870,8 @@ async def submit_telemetry(
         )
     if request.agent_id != agent.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agent token cannot submit for another endpoint")
+    if http_request is not None:
+        enforce_agent_certificate(http_request, agent)
 
     # Validate telemetry type
     valid_types = ["process", "service", "startup", "eventlog"]
@@ -778,22 +881,16 @@ async def submit_telemetry(
             detail=f"Invalid telemetry type. Must be one of: {valid_types}"
         )
 
-    # Decompress if needed
+    # The agent transport never compresses telemetry (WP-08) and the request
+    # schema accepts only a JSON array of records, so a compressed payload has
+    # no defined wire format. Reject it instead of expanding untrusted bytes in
+    # memory; the previous zstd branch was unreachable and had no output bound.
     batch = request.batch
     if request.compressed:
-        try:
-            import zstandard as zstd
-            dctx = zstd.ZstdDecompressor()
-            decompressed = dctx.decompress(batch)
-            # NB: no local ``import json`` here. A function-local import makes
-            # ``json`` local for the *whole* function, which broke evidence
-            # serialisation further down with "cannot access free variable".
-            batch = json.loads(decompressed)
-        except ImportError:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="zstd not available for decompression"
-            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Compressed telemetry batches are not supported",
+        )
 
     from ...telemetry_validation import (
         MAX_BATCH_RECORDS,
@@ -987,7 +1084,6 @@ async def submit_telemetry(
     findings_total = 0
     eval_seconds = 0.0
     annotate_ms = 0.0
-    loop_ms = 0.0
     commit_ms = 0.0
     # Run detection engine on accepted records
     if accepted > 0:
@@ -1097,11 +1193,14 @@ async def submit_telemetry(
                         .group_by(Alert.dedup_key)
                     )
                 ).all()
-                for key, created_at in rows:
-                    if created_at is not None:
-                        if created_at.tzinfo is None:
-                            created_at = created_at.replace(tzinfo=timezone.utc)
-                        existing_alert_times[key] = created_at
+                for key, row_created_at in rows:
+                    if row_created_at is None:
+                        continue
+                    existing_alert_times[key] = (
+                        row_created_at.replace(tzinfo=timezone.utc)
+                        if row_created_at.tzinfo is None
+                        else row_created_at
+                    )
 
         for telemetry_dict, result, rule, entity_id, dedup_key_raw, dedup_key_hash in findings:
             # Detect already-seen entity-or-rule within the dedup window. Alerts
@@ -1164,7 +1263,7 @@ async def submit_telemetry(
                     if suppression
                     else None
                 ),
-                mitre_techniques=result.mitre_technique and [result.mitre_technique] or [],
+                mitre_techniques=[result.mitre_technique] if result.mitre_technique else [],
                 mitre_tactics=rule.mitre_tactics or [],
                 correlation_key=correlation_id,
                 correlation_id=correlation_id,
@@ -1182,6 +1281,7 @@ async def submit_telemetry(
                 alert_id=alert.id,
                 telemetry_type=request.telemetry_type,
                 raw_records=evidence_records,
+                sha256=compute_evidence_hash(evidence_records),
                 size_bytes=size_bytes,
             )
             db.add(evidence)
@@ -1222,7 +1322,7 @@ async def submit_telemetry(
         _commit_started = asyncio.get_event_loop().time()
         await db.commit()
         commit_ms = (asyncio.get_event_loop().time() - _commit_started) * 1000
-    except Exception as e:
+    except Exception:
         await db.rollback()
         raise
 
@@ -1265,6 +1365,7 @@ async def submit_telemetry(
 @router.post("/config/poll", response_model=ConfigPollResponse)
 async def poll_config(
     request: ConfigPollRequest,
+    http_request: Request = None,
     db: AsyncSession = Depends(get_db),
     authorization: Optional[str] = Header(None),
 ):
@@ -1283,6 +1384,8 @@ async def poll_config(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired agent token"
         )
+    if http_request is not None:
+        enforce_agent_certificate(http_request, agent)
 
     # Check if config update available
     current_version = request.current_config_version
@@ -1305,6 +1408,7 @@ async def poll_config(
 @router.get("/health", response_model=AgentHealthResponse)
 async def get_agent_health(
     agent_id: str,
+    http_request: Request = None,
     db: AsyncSession = Depends(get_db),
     authorization: Optional[str] = Header(None),
 ):
@@ -1323,6 +1427,8 @@ async def get_agent_health(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied"
         )
+    if http_request is not None:
+        enforce_agent_certificate(http_request, agent)
 
     health = agent.health_data or {}
     return AgentHealthResponse(
@@ -1351,7 +1457,17 @@ async def re_enroll_agent(
     db: AsyncSession = Depends(get_db),
 ):
     """Handle agent re-enrollment (e.g., after VM copy, certificate expiry, etc.)."""
-    enrollment, organization_id = await _resolve_enrollment_token(db, request.enrollment_token)
+    try:
+        enrollment, organization_id = await _resolve_enrollment_token(db, request.enrollment_token)
+    except HTTPException:
+        audit_log(
+            action="agent.re_enroll",
+            actor_type="agent",
+            actor_id=request.agent_id or request.machine_guid,
+            result="failure",
+            details={"reason": "invalid_or_expired_enrollment_token"},
+        )
+        raise
 
     # Find existing agent by machine_guid
     result = await db.execute(select(Agent).filter(Agent.machine_guid == request.machine_guid))
@@ -1394,6 +1510,17 @@ async def re_enroll_agent(
     refresh_token = await _rotate_agent_refresh_token(db, existing)
     if enrollment:
         await _consume_enrollment_token(db, enrollment, existing.id)
+    record_audit_event(
+        db,
+        action="agent.re_enrolled",
+        organization_id=existing.organization_id,
+        actor_type=AuditActorType.AGENT,
+        actor_id=existing.id,
+        actor_name=existing.hostname,
+        resource_type="agent",
+        resource_id=existing.id,
+        details={"hostname": request.hostname, "credential_version": existing.credential_version},
+    )
 
     await db.commit()
     await db.refresh(existing)
@@ -1402,6 +1529,14 @@ async def re_enroll_agent(
     agent_token = _make_agent_access_token(existing)
 
     logger.info("agent_re_enrolled", agent_id=existing.id, hostname=request.hostname)
+    audit_log(
+        action="agent.enroll",
+        actor_type="agent",
+        actor_id=existing.id,
+        resource_type="agent",
+        resource_id=existing.id,
+        details={"hostname": request.hostname, "mode": "re_enroll"},
+    )
 
     config_data, config_version = _effective_agent_config(existing)
     return ReEnrollmentResponse(

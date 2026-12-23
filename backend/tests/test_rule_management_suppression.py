@@ -15,9 +15,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
-import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -852,8 +850,8 @@ class TestAlertLifecycle:
         assert "alert.reopened" in actions
 
     async def test_bulk_triage_is_audited(self, harness):
-        first = await self._one_alert(harness)
-        second_rule = await harness.create_rule(condition='process_name == "second.exe"', name="second")
+        await self._one_alert(harness)
+        await harness.create_rule(condition='process_name == "second.exe"', name="second")
         await harness.submit_process(pid=9999, name="second.exe")
         # Built-in baseline rules can also fire here; the bulk action is about
         # the two database-rule alerts this test created.
