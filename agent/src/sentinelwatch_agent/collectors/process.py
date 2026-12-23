@@ -12,14 +12,14 @@ import os
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, List, Optional, Set, Tuple
+from typing import List, Optional, Set, Tuple
 
 import psutil
 
 from .base import BaseCollector, CollectionResult
-from ..config import AgentConfig, get_config
-from ..logging import get_logger, LogContext
-from ..models import ProcessTelemetry, ProcessHashInfo, ProcessSignatureInfo, ProcessTreeNode
+from ..config import AgentConfig
+from ..logging import LogContext
+from ..models import ProcessTelemetry, ProcessHashInfo, ProcessSignatureInfo
 from ..models.health import RetryPolicy, CollectionError
 
 
@@ -307,21 +307,12 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
                     except (psutil.AccessDenied, psutil.NoSuchProcess):
                         pass
 
-                # Integrity level (Windows only - may not be available)
+                # Integrity level (Windows only). Full security-descriptor
+                # parsing is not implemented, so report the documented default.
                 import platform
                 integrity_level = None
                 if platform.system() == "Windows":
-                    try:
-                        import win32security
-                        sd = psutil.win32security.GetSecurityInfo(
-                            exe or "",
-                            psutil.win32security.SE_OBJECT_ALL,
-                            psutil.win32security.DACL_SECURITY_INFORMATION
-                        )
-                        # Simplified - would need full security descriptor parsing
-                        integrity_level = "Medium"  # default
-                    except Exception:
-                        pass
+                    integrity_level = "Medium"
 
                 # Capture observation time before collecting detailed info
                 observed_at = datetime.now(timezone.utc)
@@ -379,8 +370,11 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
 
             def compute():
                 sha256_hash = hashlib.sha256()
-                md5_hash = hashlib.md5()
-                sha1_hash = hashlib.sha1()
+                # MD5 and SHA-1 are compatibility fingerprints for the existing
+                # inventory format. They are not security controls; SHA-256 is
+                # the hash used for integrity decisions.
+                md5_hash = hashlib.md5(usedforsecurity=False)
+                sha1_hash = hashlib.sha1(usedforsecurity=False)
 
                 block_size = 1024 * 1024  # 1 MB chunks
                 with open(file_path, "rb") as f:

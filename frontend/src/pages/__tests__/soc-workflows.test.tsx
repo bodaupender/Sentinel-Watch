@@ -220,6 +220,73 @@ describe('alert investigation', () => {
     expect(screen.getAllByText('Suspicious PowerShell').length).toBeGreaterThan(0)
     expect(screen.getAllByText('T1059.001').length).toBeGreaterThan(0)
   })
+
+  it('warns the analyst when the backend reports an evidence integrity failure', async () => {
+    const alert = {
+      id: 'alert-a1',
+      agent_id: 'agent-1',
+      agent_hostname: 'host-alpha',
+      rule_id: 'rule-1',
+      rule_name: 'Suspicious PowerShell',
+      severity: 'high',
+      status: 'new',
+      mitre_techniques: ['T1059.001'],
+      mitre_tactics: ['execution'],
+      correlation_key: 'corr-1',
+      finding_count: 1,
+      summary: alertSummary.summary,
+      description: 'Encoded command executed',
+      evidence_id: 'ev-1',
+      assignee: null,
+      triage_notes: null,
+      triaged_at: null,
+      resolution: null,
+      resolution_notes: null,
+      resolved_at: null,
+      resolved_by: null,
+      created_at: now,
+      updated_at: now,
+    }
+    installDispatcher({
+      '/api/v1/alerts/alert-a1': alert,
+      '/api/v1/alerts/alert-a1/evidence': {
+        id: 'ev-1',
+        alert_id: 'alert-a1',
+        telemetry_type: 'process',
+        raw_records: [{ pid: 4242, name: 'sample.exe' }],
+        process_tree: [],
+        network_connections: [],
+        file_hashes: {},
+        threat_intel: {},
+        collected_at: now,
+        size_bytes: 32,
+        sha256: 'a'.repeat(64),
+        integrity_verified: false,
+        integrity_status: 'mismatch',
+      },
+      '/api/v1/alerts/alert-a1/history': { history: [] },
+      '/api/v1/alerts/alert-a1/notes': { notes: [] },
+      '/api/v1/ai/status': {
+        provider: 'ollama',
+        model: 'llama3',
+        available: false,
+        loaded: false,
+        message: 'Ollama is not running',
+      },
+    })
+
+    renderAt(
+      <Routes>
+        <Route path="/alert/:id" element={<AlertInvestigationPage />} />
+      </Routes>,
+      '/alert/alert-a1',
+    )
+
+    expect((await screen.findAllByText(alertSummary.summary)).length).toBeGreaterThan(0)
+    fireEvent.mouseDown(screen.getByRole('tab', { name: /^evidence$/i }), { button: 0 })
+    expect(await screen.findByText('Evidence integrity check failed')).toBeTruthy()
+    expect(screen.getByRole('alert').textContent).toMatch(/potentially altered/i)
+  })
 })
 
 describe('detection rules', () => {

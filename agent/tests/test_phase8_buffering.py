@@ -27,11 +27,11 @@ class Record:
 
 
 def _batcher(**overrides):
-    options = dict(
-        max_batch_size=10,
-        max_pending_records=1000,
-        max_pending_bytes=10 * 1024 * 1024,
-    )
+    options = {
+        "max_batch_size": 10,
+        "max_pending_records": 1000,
+        "max_pending_bytes": 10 * 1024 * 1024,
+    }
     options.update(overrides)
     return TelemetryBatcher(
         "process",

@@ -5,13 +5,12 @@ Manages alert suppression rules and allowlists.
 """
 
 from typing import Optional, List
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from sqlalchemy import func, desc
 
 from ...database import get_db
 from ...models import Organization, SuppressionRule, User

@@ -221,7 +221,8 @@ def _fallback_report(
             "Correlate with nearby process, service, and event log records.",
             "Escalate to a senior analyst if the alert requires further investigation.",
         ],
-        limitations=limitations + [
+        limitations=[
+            *limitations,
             "No AI model was consulted; findings are limited to observed telemetry metadata.",
         ],
         provider=provider,

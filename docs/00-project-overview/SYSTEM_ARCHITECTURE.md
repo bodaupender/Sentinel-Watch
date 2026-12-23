@@ -1,8 +1,36 @@
 # SentinelWatch System Architecture
 
-**Version:** 1.0
-**Date:** 2026-11-12
-**Status:** Production Ready (with configuration)
+**Version:** 1.2
+**Date:** 2026-12-23
+**Status:** Internship project; not production-ready
+
+> **Verified current architecture (2026-12-23).** The system has three delivered
+> tiers: a Windows Python agent, a FastAPI backend with async SQLAlchemy and
+> Alembic, and a React/TypeScript dashboard. The verified API schema has **92
+> operations on 73 paths**; the dashboard has 19 page components. SQLite is the
+> default and fully tested database. A disposable PostgreSQL run verified the
+> migration and evidence paths, but no production PostgreSQL deployment was
+> tested. Redis, encryption at rest and end-to-end mutual TLS are **not part of
+> the delivered runtime**. Diagrams below that show Redis, encryption at rest or
+> mTLS describe a target deployment, not current verified behavior. The agent
+> uses bearer tokens over TLS plus optional Ed25519-signed configuration and
+> optional client-certificate fingerprint checks.
+
+> **Implementation note (2026-12-23).** The delivered agent authenticates with
+> bearer access tokens and rotating refresh tokens over TLS. When the backend
+> has an Ed25519 signing key configured, agent configuration is signed and the
+> agent verifies it with `config_integrity.signing_public_key` (without a key,
+> agents keep the legacy TLS-only path and log a warning). Client-certificate
+> binding is implemented on the backend and certificate validation is fixed on
+> the agent, but end-to-end mTLS still requires certificate issuance, proxy or
+> ASGI TLS fingerprint provisioning and revocation procedures; it is not
+> claimed operational. Diagrams below that label the transport "mTLS" describe
+> the intended deployment. The backend also supports SQLite in this repository;
+> the PostgreSQL path has not been verified in this review. See
+> [docs/security/ENTERPRISE_SECURITY_CONTROLS.md](../security/ENTERPRISE_SECURITY_CONTROLS.md)
+> and
+> [deliverables/ENTERPRISE_SECURITY_IMPLEMENTATION_REPORT_2026-12-23.md](../../deliverables/ENTERPRISE_SECURITY_IMPLEMENTATION_REPORT_2026-12-23.md)
+> for verified capabilities and remaining limitations.
 
 ---
 
@@ -164,19 +192,27 @@ graph TB
     end
 ```
 
-#### API Endpoints (58 Total)
+#### API Endpoints (92 operations on 73 paths)
 
-| Module | Routes | Description |
-|--------|--------|-------------|
-| **auth** | 9 | Login, refresh, logout, user management |
-| **agents** | 12 | Registration, inventory, config, health |
-| **alerts** | 12 | CRUD, triage, resolution, evidence |
-| **telemetry** | 18 | Processes, services, events, startup |
-| **rules** | 15 | CRUD, built-in, test, promote/demote |
-| **reports** | 6 | Alert/endpoint reports, export |
-| **audit** | 4 | Audit log, export |
-| **suppression** | 6 | Suppression rules CRUD |
-| **agent_communication** | 5 | Registration, heartbeat, telemetry |
+Counts were measured from the OpenAPI schema on 2026-12-23. The full schema is
+available at `/docs` when the backend runs in debug mode.
+
+| Module | Operations | Description |
+|--------|-----------:|-------------|
+| **auth** | 15 | Login, refresh, logout, MFA and user management |
+| **agents** | 7 | Inventory, configuration and health |
+| **telemetry** | 12 | Processes, services, events and startup views |
+| **alerts** | 12 | List, detail, triage, evidence and history |
+| **rules** | 9 | Built-in rules, CRUD and dry-run tests |
+| **reports** | 4 | Alert and endpoint reports, export |
+| **audit** | 3 | Audit log and export |
+| **suppressions** | 5 | Suppression rule CRUD |
+| **enrollment-tokens** | 7 | Enrollment token management |
+| **organizations** | 6 | Organization and membership management |
+| **events (SSE)** | 1 | Tenant-scoped invalidation stream |
+| **AI status** | 1 | Local Ollama availability |
+| **agent_communication** | 10 | Registration, heartbeat, telemetry, config poll, token refresh, health |
+| **Total** | **92** | **73 paths** |
 
 ### 3. Database Architecture
 
@@ -259,7 +295,7 @@ graph TB
 | **Startup Collector** | Registry Run keys, Task Scheduler, Startup folders |
 | **Health Collector** | CPU, memory, disk, network, queue depth |
 | **HTTP Client** | Async httpx with connection pooling |
-| **mTLS Context** | Certificate validation, mutual auth |
+| **mTLS helpers** | Certificate validation helpers; end-to-end mutual TLS is not operational |
 | **Batching** | Configurable size/interval, bounded buffers, uncompressed JSON transport |
 
 ### 5. API Communication

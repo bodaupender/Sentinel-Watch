@@ -5,18 +5,20 @@ Detection Rules API endpoints for SentinelWatch Backend.
 from typing import Optional, List
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
 
 from ...database import get_db
 from ...models import Rule, Organization, User
+from ...models.audit import AuditActorType
 from ...models.detection_rule import RuleSeverity as RuleSeverityEnum, RuleStatus as RuleStatusEnum
+from ...security.audit import record_audit_event
 from ...detection_rules import ALL_RULES
 from ...detection_rules.condition_evaluator import ConditionEvaluationError, validate_condition
-from ...detection_rules.db_rules import EVALUABLE_RULE_TYPES, db_rule_id, rule_from_orm
-from ..deps import get_current_user, get_current_admin, get_current_analyst, get_current_organization
+from ...detection_rules.db_rules import EVALUABLE_RULE_TYPES, rule_from_orm
+from ..deps import get_current_admin, get_current_analyst, get_current_organization
 from ...logging import get_logger
 
 logger = get_logger(__name__)
@@ -344,6 +346,7 @@ async def get_rule(
 @router.post("", response_model=dict, status_code=status.HTTP_201_CREATED)
 async def create_rule(
     rule_data: RuleCreate,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin),
     organization: Organization = Depends(get_current_organization),
@@ -382,6 +385,19 @@ async def create_rule(
     )
 
     db.add(rule)
+    await db.flush()
+    record_audit_event(
+        db,
+        action="rule.created",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="rule",
+        resource_id=rule.id,
+        details={"name": rule.name, "severity": severity.value, "status": rule_status.value, "rule_type": rule_type},
+        request=http_request,
+    )
     await db.commit()
     await db.refresh(rule)
 
@@ -401,6 +417,7 @@ async def create_rule(
 async def update_rule(
     rule_id: str,
     rule_data: RuleUpdate,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin),
     organization: Organization = Depends(get_current_organization),
@@ -437,6 +454,18 @@ async def update_rule(
     # bump never happened.
     rule.version += 1
     rule.updated_at = datetime.now(timezone.utc)
+    record_audit_event(
+        db,
+        action="rule.updated",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="rule",
+        resource_id=rule.id,
+        details={"version": rule.version, "changed_fields": sorted(rule_data.model_dump(exclude_none=True).keys())},
+        request=http_request,
+    )
 
     await db.commit()
     await db.refresh(rule)
@@ -534,6 +563,7 @@ def _dry_run(
 @router.post("/{rule_id}/promote", response_model=dict)
 async def promote_rule(
     rule_id: str,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin),
     organization: Organization = Depends(get_current_organization),
@@ -549,6 +579,18 @@ async def promote_rule(
     rule.promoted_from_staging_at = datetime.now(timezone.utc)
     rule.promoted_by = current_user.username
     rule.updated_at = datetime.now(timezone.utc)
+    record_audit_event(
+        db,
+        action="rule.promoted",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="rule",
+        resource_id=rule.id,
+        details={"status": "active"},
+        request=http_request,
+    )
 
     await db.commit()
 
@@ -560,6 +602,7 @@ async def promote_rule(
 @router.post("/{rule_id}/demote", response_model=dict)
 async def demote_rule(
     rule_id: str,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin),
     organization: Organization = Depends(get_current_organization),
@@ -569,6 +612,18 @@ async def demote_rule(
 
     rule.status = RuleStatusEnum.STAGING
     rule.updated_at = datetime.now(timezone.utc)
+    record_audit_event(
+        db,
+        action="rule.demoted",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="rule",
+        resource_id=rule.id,
+        details={"status": "staging"},
+        request=http_request,
+    )
 
     await db.commit()
 
@@ -580,6 +635,7 @@ async def demote_rule(
 @router.delete("/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_rule(
     rule_id: str,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin),
     organization: Organization = Depends(get_current_organization),
@@ -587,6 +643,18 @@ async def delete_rule(
     """Delete a custom detection rule."""
     rule = await _get_rule_or_404(db, rule_id, organization.id)
 
+    record_audit_event(
+        db,
+        action="rule.deleted",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="rule",
+        resource_id=rule.id,
+        details={"name": rule.name},
+        request=http_request,
+    )
     await db.delete(rule)
     await db.commit()
 

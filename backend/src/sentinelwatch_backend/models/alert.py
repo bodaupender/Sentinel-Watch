@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text, func, JSON
+from sqlalchemy import ForeignKey, Index, Integer, String, Text, JSON
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -140,6 +140,9 @@ class Evidence(Base):
         UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False
     )
     size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # SHA-256 of the canonical JSON of raw_records at ingestion. Null on rows
+    # created before the control existed; readers report those as unverified.
+    sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
     # Relationships
     alert = relationship("Alert", back_populates="evidence")

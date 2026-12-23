@@ -57,8 +57,11 @@ python -m alembic upgrade head
 ## Running
 
 ```bash
-uvicorn sentinelwatch_backend.main:app --host 127.0.0.1 --port 8001
+python -m uvicorn sentinelwatch_backend.main:create_app --factory --host 127.0.0.1 --port 8001
 ```
+
+The API root is mounted under `/api`. Agent routes are mounted under `/agent/v1`.
+Interactive OpenAPI docs are available only when the server runs in debug mode.
 
 ## Testing
 

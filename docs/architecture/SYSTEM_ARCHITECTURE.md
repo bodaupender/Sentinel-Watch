@@ -1,8 +1,17 @@
-# SentinelWatch System Architecture
+# SentinelWatch System Architecture (Historical Design Draft)
 
 **Version:** 1.0
 **Date:** 2026-11-12
-**Status:** Production Ready (with configuration)
+**Status:** Historical design draft. **Not production-ready.**
+
+> **Superseded document (23 December 2026).** This early design draft contains
+> target components such as Redis, encryption at rest and end-to-end mTLS that
+> are not in the delivered runtime. It is kept as historical design evidence.
+> The current architecture is documented in
+> [docs/00-project-overview/SYSTEM_ARCHITECTURE.md](../00-project-overview/SYSTEM_ARCHITECTURE.md).
+> The verified API schema has 92 operations on 73 paths, and SQLite is the
+> default tested database. Disposable PostgreSQL checks passed; production
+> PostgreSQL, mTLS and Windows service runtime are not verified.
 
 ---
 
@@ -164,7 +173,7 @@ graph TB
     end
 ```
 
-#### API Endpoints (58 Total)
+#### API Endpoints (Historical Estimate; Current Schema Has 92 Operations on 73 Paths)
 
 | Module | Routes | Description |
 |--------|--------|-------------|

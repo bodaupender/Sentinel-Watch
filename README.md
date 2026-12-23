@@ -43,7 +43,7 @@ SentinelWatch is a comprehensive Windows endpoint monitoring platform designed f
 - **Alert Management** - Triage workflow (new → investigating → resolved)
 - **Evidence Storage** - Raw telemetry snapshots linked to alerts
 - **Agent Management** - Registration, heartbeat, configuration distribution
-- **Authentication** - JWT with refresh tokens, Argon2id password hashing, MFA (TOTP); the backend signs agent configuration with HMAC-SHA256. Agent-side verification of that signature is not implemented
+- **Authentication** - JWT with refresh tokens, Argon2id password hashing, MFA (TOTP); the backend signs agent configuration with Ed25519 when a signing key is configured, and agents verify it when `config_integrity.signing_public_key` is set. Set `require_signature: true` to reject unsigned configuration.
 - **Alert Deduplication** - Entity-aware stable keys prevent cross-process suppression; correlation IDs link related alerts to the same telemetry batch
 - **Evidence Traceability** - Every alert stores raw telemetry JSONB linked by FK for full investigation chain
 - **Audit Logging** - Administrative action history
@@ -122,7 +122,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -SkipStart
 Then start the services with `scripts\start.ps1` and stop them with `scripts\stop.ps1`.
 ### GitHub releases
 
-Pushing a version tag such as `v1.0.1` runs the Windows release workflow. It checks the backend tests and frontend build, then attaches a clean `SentinelWatch-v1.0.1-windows.zip` source bundle to the GitHub Release. Download and extract that bundle before running the installer above. The bundle does not contain `.env` secrets, local databases, virtual environments, or installed dependencies.
+Pushing a version tag such as `v1.0.2` runs the Windows release workflow. It checks the backend tests and frontend build, then attaches a clean `SentinelWatch-v1.0.2-windows.zip` source bundle to the GitHub Release. Download and extract that bundle before running the installer above. The bundle does not contain `.env` secrets, local databases, virtual environments, or installed dependencies.
 
 ## Project Structure
 
@@ -155,10 +155,10 @@ SentinelWatch/
 SentinelWatch follows defensive security principles:
 
 - **Least Privilege** - Agent uses read-only collection; run it with only the permissions needed for enabled collectors
-- **Agent Authentication** - Per-agent bearer tokens over TLS; mTLS client-certificate authentication is not implemented
+- **Agent Authentication** - Per-agent bearer tokens over TLS, Ed25519-signed configuration with optional fail-closed enforcement, and optional client-certificate fingerprint binding (`tls.require_client_cert`). A proxy certificate header is accepted only from a peer listed in `tls.trusted_proxy_ips`. End-to-end mTLS certificate issuance, rotation, revocation, and reverse-proxy deployment are not operational yet.
 - **Input Validation** - Strict Pydantic validation on all telemetry
 - **Secret Redaction** - Automatic redaction of credentials from command lines
-- **Audit Trail** - Append-only administrative action log (no update or delete endpoints); records age out under the configured retention policy
+- **Audit Trail** - Administrative action log with a local hash-chained audit file, no update or delete endpoints, and configured retention. Database audit rows are not hash-chained.
 - **RBAC** - Role-based access control (admin, analyst, viewer)
 - **MFA** - TOTP support for administrative accounts
 
@@ -172,7 +172,11 @@ See [docs/01-baseline-audit/security-design.md](docs/01-baseline-audit/security-
 - [Data Flow](docs/01-baseline-audit/data-flow.md) - Detailed data flow diagrams
 - [Development Plan](docs/01-baseline-audit/development-plan.md) - Phase-by-phase implementation plan
 - [Acceptance Matrix](docs/01-baseline-audit/acceptance-matrix.md) - Implementation and verification status as reviewed on 2026-11-17
-- [API Reference](docs/api.md) - Dashboard and agent endpoints (46 of the current 92 operations); the complete schema is served at `/docs` while the backend runs in debug mode
+- [API Reference](docs/api.md) - Dashboard and agent endpoint guide; the verified schema contains 92 operations on 73 paths and is served at `/docs` while the backend runs in debug mode
+- [Final Internship Report (PDF)](deliverables/SentinelWatch_Final_Internship_Report.pdf) / [DOCX](deliverables/SentinelWatch_Final_Internship_Report.docx) / [Markdown source](deliverables/SentinelWatch_Final_Internship_Report_2026-12-23.md) - Refreshed report dated 23 December 2026
+- [Final Verification Report](deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md) - Final local test, security, PostgreSQL and Windows runtime evidence
+- [Final Submission Checklist](deliverables/FINAL_SUBMISSION_CHECKLIST_2026-12-23.md) - Automated and manual release steps
+- [Deployment Security Checklist](docs/deployment/FINAL_DEPLOYMENT_CHECKLIST.md) - Production configuration checks for signing, TLS, MFA, limits and database
 
 ## Development Phases
 
@@ -181,15 +185,15 @@ Status distinguishes implementation from verification: a component may be implem
 | Phase | Status | Description |
 |-------|--------|-------------|
 | **Phase 1** | ✅ Complete | Architecture, security design, and project foundation |
-| Phase 2 | ✅ Complete | Windows monitoring agent: process, service, startup, and event-log collectors (212 tests) |
+| Phase 2 | ✅ Complete | Windows monitoring agent: process, service, startup, and event-log collectors (228 tests) |
 | Phase 3 | ✅ Implemented | Backend API and detection engine with a real condition evaluator |
-| Phase 4 | ✅ Implemented | SOC dashboard with 19 pages and 182 component/workflow tests |
+| Phase 4 | ✅ Implemented | SOC dashboard with 19 pages and 187 component/workflow tests |
 | Phase 5 | ✅ Implemented | Detection rules and tests; rule-matrix and tenant-isolation suites |
 | Phase 6 | ✅ Implemented | Installer, release workflow, and security hardening (JWT, refresh rotation, headers, rate limiting) |
 | Phase 7 | ✅ Implemented | Idempotent ingestion, telemetry schema contract, runtime reliability |
 | Phase 8 | ✅ Implemented | Reliability and security: buffering, backpressure, stress verification, multi-tenant isolation |
 
-**Current verification (2026-12-12):** backend 506 tests, Windows agent 212 tests, and dashboard 182 tests pass; the dashboard type-check, lint, and production build succeed. Known limitations: agent mutual TLS (mTLS) is not implemented, AI investigation runs against a local Ollama instance only, the agent supports Windows only, and the backend signs agent configuration with HMAC-SHA256 but the agent does not verify that signature. [docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md](docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md) records the limitations known at audit time, some of which have since been addressed.
+**Current verification (2026-12-23):** backend 561 tests, Windows agent 228 tests, and dashboard 187 tests pass (976 total); the dashboard type-check, lint, and production build succeed, and `npm audit` reports 0 vulnerabilities. Bandit reports no High or Medium findings in either Python project; `pip-audit`, the secret scan, and the Ruff F/E9/B gate pass. The evidence migration and application checks were also run on a disposable PostgreSQL server, and the agent ran live from source against a disposable backend with signed configuration and tamper detection. Known limitations: end-to-end agent mutual TLS (mTLS) certificate lifecycle and proxy deployment are not operational, AI investigation runs against a local Ollama instance only, the agent supports Windows only, tamper detection is not prevention, and Windows service/SCM behavior and hosted CI remain unverified. See `deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md` for the evidence-based report. [docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md](docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md) records the limitations known at audit time, some of which have since been addressed.
 
 Earlier baseline audits, per-phase reports, and work-package remediation records are preserved under [docs/01-baseline-audit/](docs/01-baseline-audit/) and [docs/history/](docs/history/). They are historical records and may describe issues that have since been fixed.
 

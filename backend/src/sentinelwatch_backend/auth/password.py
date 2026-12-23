@@ -3,7 +3,6 @@ Password hashing and verification for SentinelWatch Backend.
 """
 
 from passlib.context import CryptContext
-from passlib.hash import argon2
 
 # Use Argon2 for password hashing (most secure)
 pwd_context = CryptContext(

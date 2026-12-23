@@ -4,22 +4,41 @@ API Dependencies for SentinelWatch Backend.
 Provides common dependencies for FastAPI endpoints.
 """
 
-from typing import Optional, Generator
+from typing import Optional
 from datetime import datetime, timezone
 
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from ..config import get_config
 from sentinelwatch_backend.database import get_db
 from sentinelwatch_backend.models import Organization, OrganizationMembership, OrganizationRole, OrganizationStatus, User
-from sentinelwatch_backend.auth import decode_token, TokenData
+from sentinelwatch_backend.auth import decode_token
 from sentinelwatch_backend.auth.jwt import ACCESS_TOKEN_TYPE
+from sentinelwatch_backend.logging import audit_log
 
 # OAuth2 scheme
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+
+def _audit_access_denied(
+    current_user,
+    reason: str,
+    *,
+    organization_id: Optional[str] = None,
+) -> None:
+    """Write a redacted audit entry for an authorization denial."""
+    details = {"reason": reason}
+    if organization_id:
+        details["organization_id"] = organization_id
+    audit_log(
+        action="authorization.denied",
+        actor_type="user",
+        actor_id=str(getattr(current_user, "id", None) or "unknown"),
+        resource_type="endpoint",
+        details=details,
+        result="failure",
+    )
 
 
 async def get_current_user(
@@ -27,11 +46,6 @@ async def get_current_user(
     db = Depends(get_db),
 ) -> "User":
     """Get current authenticated user from JWT token."""
-    from sentinelwatch_backend.models import User
-    from sentinelwatch_backend.auth import decode_token
-    from sentinelwatch_backend.config import get_config
-
-    config = get_config()
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
@@ -54,7 +68,7 @@ async def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials",
             headers={"WWW-Authenticate": "Bearer"},
-        )
+        ) from None
 
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
@@ -70,11 +84,12 @@ async def get_current_user(
         try:
             issued_at = datetime.fromtimestamp(float(payload["iat"]), tz=timezone.utc)
         except (TypeError, ValueError, OverflowError):
-            raise credentials_exception
+            raise credentials_exception from None
         if issued_at < changed_at:
             raise credentials_exception
 
     if not user.is_active:
+        _audit_access_denied(user, "user_account_disabled")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User account is disabled"
@@ -103,6 +118,11 @@ async def get_current_organization(
     result = await db.execute(query.limit(2))
     organizations = result.scalars().all()
     if not organizations:
+        _audit_access_denied(
+            current_user,
+            "no_active_organization_membership",
+            organization_id=selected_organization_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No active organization membership for this request",
@@ -129,6 +149,11 @@ async def get_current_organization_admin(
         )
     )
     if result.scalar_one_or_none() is None:
+        _audit_access_denied(
+            current_user,
+            "organization_admin_required",
+            organization_id=organization.id,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Organization administrator access required",
@@ -150,6 +175,11 @@ async def get_current_analyst(
     )
     role = result.scalar_one_or_none()
     if role not in {OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.ANALYST}:
+        _audit_access_denied(
+            current_user,
+            "organization_analyst_required",
+            organization_id=organization.id,
+        )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization analyst access required")
     return current_user
 
@@ -168,6 +198,11 @@ async def get_current_admin(
     )
     role = result.scalar_one_or_none()
     if role not in {OrganizationRole.OWNER, OrganizationRole.ADMIN}:
+        _audit_access_denied(
+            current_user,
+            "organization_admin_required",
+            organization_id=organization.id,
+        )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization administrator access required")
     return current_user
 

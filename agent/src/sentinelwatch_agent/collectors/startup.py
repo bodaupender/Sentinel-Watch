@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .base import BaseCollector, CollectionResult
-from ..config import AgentConfig, get_config
-from ..logging import get_logger, LogContext
+from ..config import AgentConfig
+from ..logging import LogContext
 from ..models import StartupTelemetry, StartupSource, REGISTRY_RUN_KEYS
 from ..models.health import RetryPolicy, CollectionError
 
@@ -538,10 +538,6 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
 
             c = await asyncio.to_thread(wmi.WMI)
 
-            # Get event filters
-            for filter_obj in await asyncio.to_thread(c.__getattribute__, "Win32_NTEventLogEvent"):
-                pass  # This is just a placeholder - WMI queries need specific queries
-
             # Query for event consumers
             consumers = await asyncio.to_thread(
                 lambda: list(c.query("SELECT * FROM __EventConsumer"))
@@ -624,7 +620,10 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
 
             def compute():
                 sha256_hash = hashlib.sha256()
-                md5_hash = hashlib.md5()
+                # MD5 is a compatibility fingerprint for the existing inventory
+                # format. It is not a security control; SHA-256 is the hash
+                # used for integrity decisions.
+                md5_hash = hashlib.md5(usedforsecurity=False)
 
                 with open(file_path, "rb") as f:
                     for chunk in iter(lambda: f.read(8192), b""):

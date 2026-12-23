@@ -4,7 +4,6 @@ Certificate and Key Management for SentinelWatch Agent.
 Provides functions for key generation, CSR creation, and certificate handling.
 """
 
-import base64
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
@@ -155,7 +154,3 @@ def create_self_signed_cert(
         private_key=private_key,
         algorithm=hashes.SHA256(),
     )
-
-
-# Import datetime and timezone for the module
-from datetime import datetime, timezone

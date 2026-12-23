@@ -2,15 +2,16 @@
 
 import re
 import secrets
-from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...database import get_db
 from ...models import Organization, OrganizationMembership, OrganizationRole, User
+from ...models.audit import AuditActorType
+from ...security.audit import record_audit_event
 from ..deps import get_current_user, get_current_organization_admin
 
 router = APIRouter(prefix="/organizations", tags=["organizations"])
@@ -93,15 +94,17 @@ async def list_members(
 async def add_member(
     organization_id: str,
     payload: MemberChange,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     organization: Organization = Depends(get_current_organization_admin),
+    current_user: User = Depends(get_current_user),
 ):
     if organization.id != organization_id:
         raise HTTPException(status_code=404, detail="Organization not found")
     try:
         role = OrganizationRole(payload.role.lower())
     except ValueError:
-        raise HTTPException(status_code=400, detail="Role must be admin, analyst, or viewer")
+        raise HTTPException(status_code=400, detail="Role must be admin, analyst, or viewer") from None
     if role == OrganizationRole.OWNER:
         raise HTTPException(status_code=400, detail="Use owner transfer to assign ownership")
 
@@ -116,6 +119,18 @@ async def add_member(
         raise HTTPException(status_code=409, detail="User is already a member")
     membership = OrganizationMembership(organization_id=organization.id, user_id=user.id, role=role)
     db.add(membership)
+    record_audit_event(
+        db,
+        action="organization.member_added",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="user",
+        resource_id=user.id,
+        details={"role": role.value},
+        request=http_request,
+    )
     await db.commit()
     return {"user_id": user.id, "organization_id": organization.id, "role": role.value}
 
@@ -125,6 +140,7 @@ async def update_member_role(
     organization_id: str,
     user_id: str,
     payload: MemberRoleChange,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     organization: Organization = Depends(get_current_organization_admin),
     current_user: User = Depends(get_current_user),
@@ -134,7 +150,7 @@ async def update_member_role(
     try:
         role = OrganizationRole(payload.role.lower())
     except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid organization role")
+        raise HTTPException(status_code=400, detail="Invalid organization role") from None
     result = await db.execute(select(OrganizationMembership).where(
         OrganizationMembership.organization_id == organization.id,
         OrganizationMembership.user_id == user_id,
@@ -151,7 +167,23 @@ async def update_member_role(
             raise HTTPException(status_code=409, detail="Transfer ownership before removing the last owner")
     if role == OrganizationRole.OWNER and membership.role != OrganizationRole.OWNER:
         raise HTTPException(status_code=400, detail="Owner transfer is not implemented yet")
+    previous_role = membership.role
     membership.role = role
+    record_audit_event(
+        db,
+        action="organization.member_role_changed",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="user",
+        resource_id=user_id,
+        details={
+            "previous_role": previous_role.value if hasattr(previous_role, "value") else str(previous_role),
+            "new_role": role.value,
+        },
+        request=http_request,
+    )
     await db.commit()
     return {"user_id": user_id, "organization_id": organization.id, "role": role.value}
 
@@ -160,6 +192,7 @@ async def update_member_role(
 async def remove_member(
     organization_id: str,
     user_id: str,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     organization: Organization = Depends(get_current_organization_admin),
     current_user: User = Depends(get_current_user),
@@ -180,5 +213,18 @@ async def remove_member(
         ))
         if owners <= 1:
             raise HTTPException(status_code=409, detail="Transfer ownership before removing the last owner")
+    previous_role = membership.role
     await db.delete(membership)
+    record_audit_event(
+        db,
+        action="organization.member_removed",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=current_user.id,
+        actor_name=current_user.username,
+        resource_type="user",
+        resource_id=user_id,
+        details={"previous_role": previous_role.value if hasattr(previous_role, "value") else str(previous_role)},
+        request=http_request,
+    )
     await db.commit()

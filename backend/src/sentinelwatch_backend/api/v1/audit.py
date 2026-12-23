@@ -2,18 +2,19 @@
 Audit Log API endpoints for SentinelWatch Backend.
 """
 
-from typing import Optional, List
-from datetime import datetime, timezone, timedelta
+from typing import Optional
+from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, desc, or_, select
 
 from ...database import get_db
 from ...models import AuditLog, Organization, User
-from ..deps import get_current_user, get_current_admin, get_current_analyst, get_current_organization
-from ...logging import get_logger
+from ...models.audit import AuditActorType
+from ...security.audit import record_audit_event
+from ..deps import get_current_analyst, get_current_organization
 
 router = APIRouter(prefix="/audit", tags=["audit"])
 
@@ -104,6 +105,7 @@ async def get_audit_log(
 
 @router.get("/export/csv")
 async def export_audit_csv(
+    http_request: Request = None,
     start_time: Optional[datetime] = Query(None, description="Start time"),
     end_time: Optional[datetime] = Query(None, description="End time"),
     db: AsyncSession = Depends(get_db),
@@ -123,6 +125,19 @@ async def export_audit_csv(
         query = query.where(AuditLog.timestamp <= end_time)
 
     logs = (await db.execute(query.order_by(desc(AuditLog.timestamp)).limit(10000))).scalars().all()
+    record_audit_event(
+        db,
+        action="report.audit.export",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=getattr(current_user, "id", None),
+        actor_name=getattr(current_user, "username", None),
+        resource_type="report",
+        resource_id="audit_csv",
+        details={"row_count": len(logs), "format": "csv"},
+        request=http_request,
+    )
+    await db.commit()
 
     output = io.StringIO()
     writer = csv.writer(output)

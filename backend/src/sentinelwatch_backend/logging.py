@@ -5,9 +5,12 @@ Structured JSON logging with structlog, configurable output formats,
 log rotation, audit logging, and request context binding.
 """
 
+import hashlib
+import json
 import logging
 import logging.handlers
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
@@ -15,6 +18,21 @@ import structlog
 from structlog.types import Processor
 
 from .config import BackendConfig, get_config
+from .security.redaction import redact_event, redact_text, sanitize_details
+
+
+class RedactionFilter(logging.Filter):
+    """Mask credential shapes in records written by stdlib loggers."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+            record.msg = redact_text(message)
+            record.args = ()
+        except Exception:
+            record.msg = "[REDACTED]"
+            record.args = ()
+        return True
 
 
 def setup_logging(config: Optional[BackendConfig] = None) -> None:
@@ -46,9 +64,11 @@ def setup_logging(config: Optional[BackendConfig] = None) -> None:
         )
 
     # Console handler
+    redaction_filter = RedactionFilter()
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setFormatter(formatter)
     console_handler.setLevel(getattr(logging, log_config.level))
+    console_handler.addFilter(redaction_filter)
     root_logger.addHandler(console_handler)
 
     # File handler with rotation
@@ -61,6 +81,7 @@ def setup_logging(config: Optional[BackendConfig] = None) -> None:
         )
         file_handler.setFormatter(formatter)
         file_handler.setLevel(getattr(logging, log_config.level))
+        file_handler.addFilter(redaction_filter)
         root_logger.addHandler(file_handler)
 
     # Configure structlog
@@ -74,6 +95,9 @@ def setup_logging(config: Optional[BackendConfig] = None) -> None:
 
     if log_config.structured:
         processors.append(structlog.processors.dict_tracebacks)
+    # Redact after tracebacks are materialised so exception text is masked too.
+    processors.append(redact_event)
+    if log_config.structured:
         processors.append(structlog.processors.JSONRenderer())
     else:
         processors.append(structlog.dev.ConsoleRenderer(colors=False))
@@ -119,7 +143,11 @@ def setup_audit_logging(config: Optional[BackendConfig] = None) -> logging.Logge
         encoding="utf-8",
     )
     file_handler.setFormatter(formatter)
+    file_handler.addFilter(RedactionFilter())
     audit_logger.addHandler(file_handler)
+
+    # A new audit file starts a new chain; entries carry prev_hash/entry_hash.
+    reset_audit_chain()
 
     return audit_logger
 
@@ -199,21 +227,114 @@ def bind_request_context(
 
 
 # Audit logging helpers
+_audit_chain_lock = threading.Lock()
+_audit_chain_path: Optional[str] = None
+_audit_last_hash: Optional[str] = None
+
+
+def _canonical_audit_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def compute_audit_entry_hash(entry: dict) -> str:
+    """SHA-256 over the canonical entry excluding its own ``entry_hash``."""
+    material = {key: value for key, value in entry.items() if key != "entry_hash"}
+    return hashlib.sha256(_canonical_audit_json(material).encode("utf-8")).hexdigest()
+
+
+def reset_audit_chain(last_hash: Optional[str] = None) -> None:
+    """Reset in-process chain state (used at startup and by tests)."""
+    global _audit_chain_path, _audit_last_hash
+    with _audit_chain_lock:
+        _audit_chain_path = None
+        _audit_last_hash = last_hash
+
+
+def _audit_file_path() -> Optional[str]:
+    for handler in get_audit_logger().handlers:
+        path = getattr(handler, "baseFilename", None)
+        if path:
+            return str(path)
+    return None
+
+
+def load_last_audit_hash(path: Optional[str]) -> Optional[str]:
+    """Return the last valid entry hash in an audit file, or None."""
+    if not path:
+        return None
+    try:
+        last_line = ""
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.strip():
+                    last_line = line.strip()
+        if not last_line:
+            return None
+        entry = json.loads(last_line)
+        stored = entry.get("entry_hash")
+        if isinstance(stored, str) and stored == compute_audit_entry_hash(entry):
+            return stored
+    except Exception:
+        return None
+    return None
+
+
+def verify_audit_log_file(path: str) -> dict:
+    """Verify the hash chain of an audit JSONL file.
+
+    Returns ``{"valid", "entries", "failures"}``. Any modified, deleted,
+    reordered or non-JSON line breaks the chain at that point.
+    """
+    failures: list[str] = []
+    entries = 0
+    expected_prev = ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError as exc:
+        return {"valid": False, "entries": 0, "failures": [f"unreadable: {exc}"]}
+    for line_number, raw in enumerate(lines, start=1):
+        if not raw.strip():
+            continue
+        entries += 1
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            failures.append(f"line {line_number}: invalid JSON")
+            continue
+        if not isinstance(entry, dict):
+            failures.append(f"line {line_number}: not an object")
+            continue
+        stored = entry.get("entry_hash")
+        if entry.get("prev_hash", "") != expected_prev:
+            failures.append(f"line {line_number}: prev_hash mismatch")
+        if stored != compute_audit_entry_hash(entry):
+            failures.append(f"line {line_number}: entry_hash mismatch")
+        expected_prev = stored if isinstance(stored, str) else ""
+    return {"valid": not failures and entries > 0, "entries": entries, "failures": failures}
+
+
 def audit_log(
     action: str,
     actor_type: str,
     actor_id: str,
     resource_type: str = "",
     resource_id: str = "",
-    details: dict = None,
+    details: dict | None = None,
     ip_address: str = "",
     user_agent: str = "",
     result: str = "success",
 ) -> None:
-    """Log an audit event."""
-    import json
+    """Log a redacted, hash-chained audit event.
+
+    Each entry carries ``prev_hash`` (the previous entry's digest, or an empty
+    string for the first entry) and ``entry_hash``. The chain makes changes to
+    the audit file detectable with ``verify_audit_log_file``.
+    """
     from datetime import datetime, timezone
     import uuid
+
+    global _audit_chain_path, _audit_last_hash
 
     audit_logger = get_audit_logger()
 
@@ -225,13 +346,26 @@ def audit_log(
         "actor_id": actor_id,
         "resource_type": resource_type,
         "resource_id": resource_id,
-        "details": details or {},
+        "details": sanitize_details(details or {}),
         "ip_address": ip_address,
         "user_agent": user_agent,
         "result": result,
     }
 
-    audit_logger.info(json.dumps(entry, separators=(",", ":")))
+    with _audit_chain_lock:
+        path = _audit_file_path()
+        if path != _audit_chain_path:
+            _audit_chain_path = path
+            _audit_last_hash = load_last_audit_hash(path)
+        entry["prev_hash"] = _audit_last_hash or ""
+        entry["entry_hash"] = compute_audit_entry_hash(entry)
+        try:
+            audit_logger.info(_canonical_audit_json(entry))
+            _audit_last_hash = entry["entry_hash"]
+        except Exception:
+            # A logging failure must not silently disable a security action;
+            # callers proceed, and the error is visible on stderr.
+            print("audit_log_write_failed", file=sys.stderr)
 
 
 def audit_login(user_id: str, ip: str, user_agent: str, success: bool) -> None:

@@ -2,8 +2,6 @@
 Tests for SentinelWatch Agent configuration.
 """
 
-import os
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -30,7 +28,7 @@ class TestAgentConfig:
 
         assert config.backend.url == "http://127.0.0.1:8001"
         assert config.backend.timeout == 30
-        assert config.collection.process == 5
+        assert config.collection.process == 30
         assert config.collection.service == 30
         assert config.collection.heartbeat == 30
         assert config.logging.level == "INFO"

@@ -4,9 +4,8 @@ Tests for SentinelWatch Agent collectors.
 These tests use mocks to simulate Windows APIs and verify collector behavior.
 """
 
-import asyncio
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from datetime import datetime, timezone
 
 from sentinelwatch_agent.config import AgentConfig
@@ -18,7 +17,7 @@ from sentinelwatch_agent.collectors import (
 )
 from sentinelwatch_agent.collectors.process import _pid_changes, redact_sensitive_command_line
 from sentinelwatch_agent.collectors import eventlog as eventlog_module
-from sentinelwatch_agent.models import ProcessTelemetry, ServiceTelemetry, StartupTelemetry, WindowsEventTelemetry
+from sentinelwatch_agent.models import ProcessTelemetry, ServiceTelemetry
 from sentinelwatch_agent.models.health import CollectionError
 
 
@@ -221,7 +220,6 @@ class TestCollectorBase:
         assert collector.stats.records_collected == 10
 
         # Record error
-        from sentinelwatch_agent.models.health import CollectionError
         error = CollectionError(
             collector_name="process",
             error_type="TestError",
@@ -255,7 +253,6 @@ class TestBatching:
     def test_batcher_creation(self):
         """Test batcher initialization."""
         from sentinelwatch_agent.transport import TelemetryBatcher, BatcherConfig
-        from sentinelwatch_agent.models import ProcessTelemetry
 
         config = BatcherConfig(max_batch_size=10, max_batch_interval=1.0)
         batcher = TelemetryBatcher("process", "test-agent", config)
@@ -268,8 +265,6 @@ class TestBatching:
     async def test_batcher_add_and_flush(self):
         """Test adding records and flushing batch."""
         from sentinelwatch_agent.transport import TelemetryBatcher, BatcherConfig
-        from sentinelwatch_agent.models import ProcessTelemetry
-        from datetime import timezone
 
         config = BatcherConfig(max_batch_size=2, max_batch_interval=10.0)
         batcher = TelemetryBatcher("process", "test-agent", config)
@@ -303,7 +298,6 @@ class TestBatching:
         """Test multi-telemetry batcher."""
         from sentinelwatch_agent.transport import MultiTelemetryBatcher
         from sentinelwatch_agent.config import AgentConfig
-        from sentinelwatch_agent.models import ProcessTelemetry, ServiceTelemetry
 
         config = AgentConfig()
         multi_batcher = MultiTelemetryBatcher("test-agent", config)
@@ -336,7 +330,3 @@ class TestBatching:
         assert "service" in batches
         assert len(batches["process"][0].records) == 1
         assert len(batches["service"][0].records) == 1
-
-
-# Import datetime for tests
-from datetime import datetime

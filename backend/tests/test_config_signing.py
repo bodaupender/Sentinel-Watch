@@ -1,5 +1,4 @@
 """Tests for configuration signing and verification."""
-import pytest
 
 from sentinelwatch_backend.security.config_signing import sign_config, verify_signature
 

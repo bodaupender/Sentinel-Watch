@@ -7,12 +7,11 @@ Provides common functionality for all telemetry collectors.
 import time
 import asyncio
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
-from typing import Any, Generic, List, Optional, TypeVar
+from typing import Generic, List, Optional, TypeVar
 from dataclasses import dataclass
 
 from ..config import AgentConfig, get_config
-from ..logging import get_logger, bind_context, LogContext
+from ..logging import get_logger
 from ..models import CollectionError, CollectorStats
 from ..models.health import RetryPolicy
 
@@ -80,8 +79,6 @@ class BaseCollector(ABC, Generic[T]):
         Returns:
             CollectionResult with records and errors.
         """
-        last_error: Optional[Exception] = None
-
         for attempt in range(self.retry_policy.max_retries + 1):
             try:
                 result = await self.collect()
@@ -105,7 +102,6 @@ class BaseCollector(ABC, Generic[T]):
                     return result
 
             except Exception as e:
-                last_error = e
                 self.logger.warning(
                     "collection_attempt_failed",
                     collector=self.name,

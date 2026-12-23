@@ -151,6 +151,7 @@ class TestAccessLogging:
 class TestRouteTemplate:
     def test_route_template_defaults_to_a_bounded_label(self):
         class _Request:
-            scope: dict = {}
+            def __init__(self):
+                self.scope: dict = {}
 
         assert route_template(_Request()) == UNMATCHED_ROUTE

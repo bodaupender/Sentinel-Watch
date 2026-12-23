@@ -250,7 +250,15 @@ async def test_flush_resumes_promptly_after_backend_recovers(tmp_path):
 
             stub.up = True
             recovered_at = time.monotonic()
-            assert await _wait_for(lambda: stub.accepted >= 5, 5.0), "telemetry not delivered"
+            # Wait for both the stub acknowledgement and the agent's post-response
+            # accounting; checking them separately races under host load.
+            assert await _wait_for(
+                lambda: (
+                    stub.accepted >= 5
+                    and agent.health_monitor.get_transport_counters()["batches_sent"] >= 1
+                ),
+                5.0,
+            ), "telemetry not delivered and accounted"
             elapsed = time.monotonic() - recovered_at
 
             # Probe interval is 0.3 s and the flush loop drains immediately.
@@ -273,7 +281,15 @@ async def test_short_outage_replays_buffered_records_without_duplicates(tmp_path
         task = asyncio.create_task(agent._flush_loop())
 
         try:
-            assert await _wait_for(lambda: stub.hits >= 2, 5.0)
+            # Wait until the second failed probe has returned its batch to the
+            # buffer; stub.hits alone can be observed while the batch is in flight.
+            assert await _wait_for(
+                lambda: (
+                    stub.hits >= 2
+                    and agent._multi_batcher.total_buffered_records() == 6
+                ),
+                5.0,
+            )
             assert agent._multi_batcher.total_buffered_records() == 6
             stub.up = True
             assert await _wait_for(lambda: stub.accepted >= 6, 5.0)

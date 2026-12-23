@@ -36,6 +36,5 @@ class TestAgentRouteContract:
     @pytest.mark.asyncio
     async def test_agent_routes_are_not_dashboard_routes(self, app):
         """The agent API must stay outside the /api/v1 dashboard surface."""
-        paths = app.openapi()["paths"]
         for path in CANONICAL_AGENT_PATHS:
             assert not path.startswith("/api/v1"), path

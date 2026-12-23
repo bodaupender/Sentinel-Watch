@@ -3,7 +3,7 @@ Service Telemetry Models for SentinelWatch Agent.
 """
 
 from datetime import datetime, timezone
-from typing import Any, Optional, List
+from typing import Optional, List
 
 from pydantic import BaseModel, Field, ConfigDict
 

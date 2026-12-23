@@ -22,6 +22,7 @@ import api from '@lib/api'
 import { ApiErrorState, ApiPendingState } from '@components/ApiState'
 import { isQueryPaused } from '@lib/queryState'
 import { getApiError } from '@lib/api-contracts'
+import { getEvidenceIntegrityNotice } from '@lib/alerts'
 import { toast } from 'sonner'
 
 interface AlertDetail {
@@ -61,6 +62,9 @@ interface AlertEvidence {
   threat_intel: Record<string, any>
   collected_at: string
   size_bytes: number
+  sha256?: string | null
+  integrity_verified?: boolean | null
+  integrity_status?: string | null
 }
 
 interface AlertDetailResponse {
@@ -315,6 +319,7 @@ export function AlertInvestigationPage() {
 
   const alert = alertDetail.alert
   const evidence = evidenceData || null
+  const evidenceIntegrity = evidence ? getEvidenceIntegrityNotice(evidence) : null
   const mitreTechniques = alert.mitre_techniques || []
 
   const statusBadge = getStatusBadge(alert.status)
@@ -566,6 +571,20 @@ export function AlertInvestigationPage() {
               <CardDescription>Raw telemetry records that triggered this alert</CardDescription>
             </CardHeader>
             <CardContent>
+              {evidence && evidenceIntegrity && (
+                <div
+                  role={evidenceIntegrity.tone === 'danger' ? 'alert' : undefined}
+                  className={cn(
+                    'mb-4 rounded-md border p-3 text-sm',
+                    evidenceIntegrity.tone === 'danger' && 'border-red-500/40 bg-red-500/5 text-red-700 dark:text-red-300',
+                    evidenceIntegrity.tone === 'warning' && 'border-amber-500/30 bg-amber-500/5 text-amber-700 dark:text-amber-300',
+                    evidenceIntegrity.tone === 'verified' && 'border-emerald-500/30 bg-emerald-500/5 text-emerald-700 dark:text-emerald-300',
+                  )}
+                >
+                  <p className="font-medium">{evidenceIntegrity.title}</p>
+                  <p className="mt-1 break-all text-xs">{evidenceIntegrity.message}</p>
+                </div>
+              )}
               {!alert.evidence_id ? (
                 <p className="py-8 text-center text-sm text-muted-foreground">No evidence record is attached to this alert.</p>
               ) : isQueryPaused({ data: evidence, fetchStatus: evidenceFetchStatus }) ? (

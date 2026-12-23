@@ -73,18 +73,31 @@ agent:
   tags: "optional,comma,separated,tags"
 data_dir: "data"
 collection:
-  process: 5
+  process: 30
   service: 30
   heartbeat: 30
 ```
 
 The checked-in example contains additional sections and safe sample defaults. Do not commit the populated config or expose its enrollment token. Environment overrides use the `SW_AGENT_` prefix and `__` between nested names, for example `SW_AGENT_BACKEND__URL` and `SW_AGENT_AGENT__ENROLLMENT_TOKEN`.
 
+## Signed configuration
+
+The backend signs delivered collection configuration with Ed25519 when `config_signing.ed25519_private_key` (or its file) is configured. Put only the matching public key on the agent and enforce verification in production:
+
+```yaml
+config_integrity:
+  signing_public_key: "<base64url, hex or PEM Ed25519 public key>"
+  key_id: "default"
+  require_signature: true
+```
+
+With `require_signature: true`, the agent rejects unsigned or invalidly signed server configuration and refuses to start if `signing_public_key` is empty. Configuration rollback to a lower version is always rejected. Keep private signing keys on the backend only.
+
 ## Backend connection and enrollment
 
 The agent registers at `POST /agent/v1/register` using the organization enrollment token, machine GUID, hostname, OS version, agent version and a CSR. The backend returns an agent ID, a 15-minute signed access token, and a rotating 90-day refresh token. The agent keeps both tokens protected with Windows DPAPI and rotates them automatically after an access-token expiry. Refresh-token hashes are stored by the backend; revoking or re-enrolling an agent invalidates its previous credentials. Existing agent identities created before refresh-token support must re-enroll once with a valid enrollment token. The organization enrollment token is needed for first enrollment (or re-enrollment) only, not every service restart.
 
-The current flow does **not** issue or require client certificates and is **not mTLS**. The agent verifies TLS certificates for HTTPS by default; `tls.ca_file` can provide an additional CA bundle. Use HTTPS for any network deployment. The sample hostname is not a usable server address; replace it with the reachable server URL.
+The current enrollment flow does **not** issue or require client certificates and is **not mTLS**. Client-certificate verification helpers and optional backend fingerprint binding (`tls.require_client_cert`) exist, but certificate issuance, enrollment into `Agent.cert_fingerprint`, rotation, revocation and trusted-proxy deployment are not automated. The agent verifies TLS certificates for HTTPS by default; `tls.ca_file` can provide an additional CA bundle. Use HTTPS for any network deployment. The sample hostname is not a usable server address; replace it with the reachable server URL.
 
 Registration and telemetry routes are currently:
 
@@ -95,7 +108,7 @@ Registration and telemetry routes are currently:
 
 ## Collection and privacy
 
-The example defaults to process collection every 5 seconds, service collection every 30 seconds, heartbeat every 30 seconds, event log every 10 seconds and startup inventory every hour. Values are configurable and bounded by the agent schema. The process collector sends command lines by default (`process.collect_cmdline: true`); turn this off where command-line data is not appropriate. The collector applies configured redaction patterns to collected command lines. Process/service hash collection is disabled in the example because it adds file I/O. Failed telemetry uploads are returned to a bounded in-memory queue, controlled by `batching.max_pending_records` (default 10,000). If that queue fills, the oldest queued records are dropped and the agent logs the count; queued data does not currently survive an agent process or machine restart.
+The example defaults to process collection every 30 seconds, service collection every 30 seconds, heartbeat every 30 seconds, event log every 10 seconds and startup inventory every hour. Values are configurable and bounded by the agent schema. The process collector sends command lines by default (`process.collect_cmdline: true`); turn this off where command-line data is not appropriate. The collector applies configured redaction patterns to collected command lines. Process/service hash collection is disabled in the example because it adds file I/O. Failed telemetry uploads are returned to a bounded in-memory queue, controlled by `batching.max_pending_records` (default 10,000). If that queue fills, the oldest queued records are dropped and the agent logs the count; queued data does not currently survive an agent process or machine restart.
 
 Service inventory is enumerated with `psutil`'s Windows service interface. Fields not exposed by that interface, including some service configuration details, are left unavailable rather than fabricated. Process and service telemetry is uploaded in batches; local buffering and Windows service recovery are present in the code but have not been validated in an SCM runtime test here.
 
@@ -133,7 +146,7 @@ Removing the service registration does not revoke the server-side agent credenti
 ## Security and deployment limits
 
 - The configured service account defaults to LocalSystem, which has broad privileges. LocalService and NetworkService are accepted options, but their access requirements have not been validated across Windows versions.
-- The project currently uses bearer-token authentication over TLS. It does not provide mTLS, a signed standalone installer, Windows package deployment, or certificate pinning.
+- The project uses bearer-token authentication over TLS plus optional Ed25519 signed-configuration enforcement. End-to-end mTLS certificate issuance, rotation, revocation and proxy deployment are not operational. It does not provide a signed standalone installer, Windows package deployment, or enforced certificate pinning (`tls.pin_sha256` is not enforced by the HTTP client).
 - Do not expose the backend over plain HTTP outside an isolated development setup. The current application does not enforce HTTPS at every server entry point.
 - Do not treat local logs or telemetry as encrypted at rest based on this guide; storage protection depends on the host and backend database configuration.
 - Windows 10/11, service startup/recovery, and install/remove flows require validation on supported Windows test machines before production use. Windows Server support is not tested.

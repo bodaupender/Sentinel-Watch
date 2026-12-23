@@ -10,13 +10,12 @@ import asyncio
 import random
 import signal
 import sys
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from .config import AgentConfig, get_config, merge_collection_config, set_config
-from .health import HealthMonitor, get_system_info, CollectorStatus
+from .config import AgentConfig, merge_collection_config, set_config
+from .health import HealthMonitor, get_system_info
 from .logging import get_logger, log_shutdown, log_startup, setup_logging
 from .metrics_store import MetricsStore
 from .models import AgentHealth
@@ -38,7 +37,9 @@ from .crypto.certificates import (
     pem_to_private_key,
     private_key_to_pem,
 )
-from .identity import EndpointIdentity, create_identity_manager
+from .config_integrity import verify_config_signature
+from .identity import create_identity_manager
+from .integrity import build_integrity_monitor
 
 
 logger = get_logger(__name__)
@@ -80,8 +81,10 @@ class SentinelWatchAgent:
         self._stop_event = asyncio.Event()
         self._last_batches_created = 0
 
-        # Initialize identity manager
+        # Initialize identity manager and local integrity baseline
         self.identity_manager = create_identity_manager(data_dir)
+        self.integrity_monitor = build_integrity_monitor(config)
+        self._config_signature_warning_logged = False
 
         # Initialize collectors
         self._collectors = {}
@@ -259,7 +262,9 @@ class SentinelWatchAgent:
                     )
                     self._http_client.set_credential_recovery_callback(self._recover_credentials)
                     self._apply_server_config(
-                        response.get("config"), response.get("config_version")
+                        response.get("config"),
+                        response.get("config_version"),
+                        response.get("config_signature"),
                     )
                     logger.info("agent_registered", agent_id=agent_id)
                     if response.get("config_version"):
@@ -484,7 +489,9 @@ class SentinelWatchAgent:
                     elif response:
                         if response.get("config_update_available"):
                             self._apply_server_config(
-                                response.get("config"), response.get("config_version")
+                                response.get("config"),
+                                response.get("config_version"),
+                                response.get("config_signature"),
                             )
                         self.agent_health.last_config_poll_at = datetime.now(timezone.utc)
                         self.health_monitor.record_config_poll()
@@ -505,18 +512,64 @@ class SentinelWatchAgent:
             except asyncio.CancelledError:
                 break
 
-    def _apply_server_config(self, config_data, version) -> None:
-        """Apply bounded server-supplied collection intervals."""
+    def _apply_server_config(self, config_data, version, signature=None) -> None:
+        """Verify and apply bounded server-supplied collection intervals.
+
+        When ``config_integrity.signing_public_key`` is configured, the
+        Ed25519 signature over ``{v, c}`` must verify before any field is
+        applied. A version lower than the current version is always rejected
+        (rollback protection).
+        """
         if not isinstance(config_data, dict):
             return
+        try:
+            new_version = int(version)
+            if new_version < 0:
+                raise ValueError("config version cannot be negative")
+        except (TypeError, ValueError) as exc:
+            logger.warning("config_update_rejected", error=str(exc))
+            return
+
+        if new_version < self._config_version:
+            logger.warning(
+                "config_update_rejected",
+                reason="version_rollback",
+                current_version=self._config_version,
+                offered_version=new_version,
+            )
+            return
+
+        integrity_config = getattr(self.config, "config_integrity", None)
+        public_key = getattr(integrity_config, "signing_public_key", "") if integrity_config else ""
+        if public_key:
+            expected_key_id = getattr(integrity_config, "key_id", "") or ""
+            valid, reason = verify_config_signature(
+                config_data, new_version, signature, public_key, expected_key_id
+            )
+            if not valid:
+                logger.warning(
+                    "config_signature_rejected",
+                    reason=reason,
+                    version=new_version,
+                )
+                return
+        else:
+            if getattr(integrity_config, "require_signature", False):
+                logger.warning(
+                    "config_signature_rejected",
+                    reason="signing_key_not_configured",
+                    version=new_version,
+                )
+                return
+            if not self._config_signature_warning_logged:
+                self._config_signature_warning_logged = True
+                logger.warning("config_signature_not_configured", message="Set config_integrity.signing_public_key to verify server configuration")
+
         try:
             updated = merge_collection_config(
                 self.config.collection,
                 config_data.get("collection_intervals", {}),
             )
-            new_version = int(version)
-            if new_version < 0:
-                raise ValueError("config version cannot be negative")
         except (TypeError, ValueError) as exc:
             logger.warning("config_update_rejected", error=str(exc))
             return
@@ -747,6 +800,7 @@ class SentinelWatchAgent:
             "events_rejected": self.agent_health.events_rejected,
             "records_acknowledged": self.agent_health.records_acknowledged,
             "config_version": self._config_version,
+            "integrity": self.integrity_monitor.collect(),
             "collectors": {
                 name: stats.model_dump(mode="json")
                 for name, stats in self.agent_health.collectors.items()

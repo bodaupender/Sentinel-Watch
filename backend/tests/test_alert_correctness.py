@@ -1,9 +1,7 @@
 """Tests for alert deduplication and evidence traceability in agent_communication."""
 import hashlib
-from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-import pytest
 
 from sentinelwatch_backend.api.v1.agent_communication import _record_to_telemetry_dict
 
@@ -113,7 +111,7 @@ class TestDedupKeyGeneratesEntityScopedKey:
     def test_correlation_id_is_batch_scoped(self):
         """All alerts from the same batch share a correlation ID."""
         correlation_id = hashlib.sha256(
-            f"PR-001|agent-a|process|42".encode()
+            "PR-001|agent-a|process|42".encode()
         ).hexdigest()[:16]
         assert len(correlation_id) == 16
 

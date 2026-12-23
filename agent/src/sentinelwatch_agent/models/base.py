@@ -3,7 +3,7 @@ Base models for SentinelWatch Agent telemetry.
 """
 
 from datetime import datetime, timezone
-from typing import Any, Generic, TypeVar
+from typing import Generic, TypeVar
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, ConfigDict

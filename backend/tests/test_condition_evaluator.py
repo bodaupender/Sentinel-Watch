@@ -1,5 +1,4 @@
 """Tests for ConditionEvaluator — positive and negative coverage."""
-from datetime import datetime, timezone
 
 import pytest
 
@@ -122,7 +121,6 @@ class TestConditionEvaluator:
 
     def test_no_eval_used(self):
         """Sanity check that we do not use eval()."""
-        import ast
         source = open(__file__).read()
         assert "eval(" not in source.split("test_")[0]
 
@@ -164,6 +162,7 @@ class TestModuleImportContract:
                 [sys.executable, "-B", "-c", f"import {module}"],
                 capture_output=True,
                 text=True,
+                check=False,
             )
             assert result.returncode == 0, result.stderr
 

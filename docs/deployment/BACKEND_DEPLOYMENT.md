@@ -1,7 +1,14 @@
 # SentinelWatch Backend Deployment Guide
 
-**Version:** 1.0
-**Date:** 2026-11-12
+**Version:** 1.1
+**Date:** 2026-12-23
+
+> **Status note.** This is a target deployment template, not verified production
+> infrastructure. The repository's Python requirement is 3.12. Redis is not used
+> by the delivered runtime; remove it unless a separate component needs it. The
+> verified latest database migration head is `f6a7b8c9d012`. Use
+> [FINAL_DEPLOYMENT_CHECKLIST.md](FINAL_DEPLOYMENT_CHECKLIST.md) before exposing
+> the service.
 
 ---
 
@@ -11,9 +18,9 @@
 
 | Component | Minimum | Recommended |
 |-----------|---------|-------------|
-| Python | 3.11+ | 3.11+ |
+| Python | 3.12 | 3.12 |
 | PostgreSQL | 15+ | 15+ |
-| Redis | 7+ | 7+ |
+| Redis | Not used by current runtime | Optional for a future shared cache |
 | RAM | 2 GB | 4 GB+ |
 | CPU | 2 cores | 4+ cores |
 | Disk | 10 GB | 50 GB+ |

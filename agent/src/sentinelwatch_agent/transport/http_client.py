@@ -9,17 +9,16 @@ import asyncio
 import json
 import random
 import ssl
-import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import aiohttp
 
-from ..config import AgentConfig, get_config
+from ..config import AgentConfig
 from ..logging import get_logger
-from ..models import TelemetryBatch, ProcessTelemetry, ServiceTelemetry, StartupTelemetry, WindowsEventTelemetry
-from ..models.health import RetryPolicy, CircuitBreakerState, CollectionError
+from ..models import TelemetryBatch
+from ..models.health import CircuitBreakerState, CollectionError
 
 
 class HTTPClientConfig:
@@ -179,7 +178,7 @@ class HTTPClient:
                 connector=connector,
                 timeout=timeout,
                 headers={
-                    "User-Agent": f"SentinelWatch-Agent/0.1.0",
+                    "User-Agent": "SentinelWatch-Agent/0.1.0",
                     "Content-Type": "application/json",
                     "Accept": "application/json",
                 },
@@ -330,7 +329,7 @@ class HTTPClient:
                             if not refreshed and self._credential_recovery_callback:
                                 try:
                                     refreshed = bool(await self._credential_recovery_callback())
-                                except Exception as exc:  # noqa: BLE001
+                                except Exception as exc:
                                     self.logger.warning(
                                         "agent_credential_recovery_failed",
                                         error_type=type(exc).__name__,

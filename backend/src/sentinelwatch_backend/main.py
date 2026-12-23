@@ -5,6 +5,7 @@ Entry point for the backend API server.
 """
 
 import argparse
+import asyncio
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -27,11 +28,35 @@ from .api.v1.events import router as events_router
 from .logging import get_logger, setup_logging, setup_audit_logging
 from .observability import RequestObservabilityMiddleware
 from .retention import RetentionScheduler
+from .security.body_limit import BodySizeLimitMiddleware
 from .security.headers import apply_security_headers, cache_control_for_path
 from .security.rate_limit import RateLimitMiddleware
 
 
 logger = get_logger(__name__)
+
+
+async def _agent_liveness_loop(interval_seconds: int, threshold_seconds: int) -> None:
+    """Periodically alert on agents that stop sending heartbeats."""
+    from .database import get_background_session
+    from .security.agent_integrity import check_agent_liveness
+
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            session = await get_background_session()
+            try:
+                alerted = await check_agent_liveness(
+                    session, threshold_seconds=threshold_seconds
+                )
+                if alerted:
+                    logger.warning("agent_liveness_alerts_created", agent_ids=alerted)
+            finally:
+                await session.close()
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("agent_liveness_check_failed", error=str(exc))
 
 
 @asynccontextmanager
@@ -62,12 +87,26 @@ async def lifespan(app: FastAPI):
         retention_scheduler = RetentionScheduler(config.retention)
         await retention_scheduler.start()
 
+    # Missed-heartbeat monitoring for endpoint agents. The first check runs
+    # after one interval, so startup is never delayed by it.
+    liveness_task = None
+    if config.agent_monitoring.liveness_check_enabled:
+        liveness_task = asyncio.create_task(
+            _agent_liveness_loop(
+                config.agent_monitoring.liveness_check_interval_seconds,
+                config.agent_monitoring.offline_alert_after_seconds,
+            )
+        )
+
     logger.info("application_started")
 
     yield
 
     # Shutdown
     logger.info("application_stopping")
+    if liveness_task is not None:
+        liveness_task.cancel()
+        await asyncio.gather(liveness_task, return_exceptions=True)
     if retention_scheduler is not None:
         await retention_scheduler.stop()
     await close_database()
@@ -91,9 +130,14 @@ def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
         lifespan=lifespan,
     )
 
-    # Added before CORS so rate-limit responses retain CORS and security headers.
-    # Counters are process-local; multi-worker deployments must enforce limits at
-    # a shared reverse proxy or API gateway as well.
+    # Enforce the configured body size limit before any route parses JSON.
+    # Added first so it is the innermost middleware: 413 responses still pass
+    # through rate limiting, CORS, security headers and observability.
+    app.add_middleware(BodySizeLimitMiddleware, max_body_size=config.server.max_body_size)
+
+    # Rate-limit responses retain CORS and security headers. Counters are
+    # process-local; multi-worker deployments must enforce limits at a shared
+    # reverse proxy or API gateway as well.
     app.add_middleware(RateLimitMiddleware, config=config.rate_limiting)
 
     # CORS middleware
@@ -245,9 +289,9 @@ def create_argument_parser() -> argparse.ArgumentParser:
     db_restore_parser.add_argument("backup_path", help="Path to backup file")
     db_restore_parser.add_argument("--confirm", action="store_true", help="Confirm destructive operation")
 
-    db_verify_parser = subparsers.add_parser("db-verify", help="Verify database integrity")
+    subparsers.add_parser("db-verify", help="Verify database integrity")
 
-    db_info_parser = subparsers.add_parser("db-info", help="Show database information")
+    subparsers.add_parser("db-info", help="Show database information")
 
     db_fresh_parser = subparsers.add_parser("db-fresh", help="Create fresh database for environment")
     db_fresh_parser.add_argument("--environment", choices=["development", "test", "production"], default="development", help="Target environment")
@@ -409,7 +453,6 @@ def verify_database_cli(config: BackendConfig) -> int:
 
 def database_info_cli(config: BackendConfig) -> int:
     """Show database information via CLI."""
-    import asyncio
     from .db_init import get_database_info
 
     try:

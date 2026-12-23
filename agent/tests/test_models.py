@@ -19,8 +19,6 @@ from sentinelwatch_agent.models import (
     ProcessHashInfo,
     ProcessSignatureInfo,
     ServiceConfigInfo,
-    ServiceHashInfo,
-    ServiceSignatureInfo,
     StartupSource,
     EventLogChannel,
     RECOMMENDED_EVENT_IDS,

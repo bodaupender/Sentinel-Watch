@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, TypeVar
 
-from ..config import AgentConfig, get_config
+from ..config import AgentConfig
 from ..logging import get_logger
 from ..models import TelemetryBatch, TelemetryBase
 

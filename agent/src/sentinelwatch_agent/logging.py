@@ -8,13 +8,26 @@ log rotation, and context binding for traceability.
 import logging
 import logging.handlers
 import sys
-from pathlib import Path
 from typing import Any, Optional
 
 import structlog
 from structlog.types import Processor
 
 from .config import AgentConfig, get_config
+from .redaction import redact_event, redact_text
+
+
+class RedactionFilter(logging.Filter):
+    """Mask credential shapes in records written by stdlib loggers."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            record.msg = redact_text(record.getMessage())
+            record.args = ()
+        except Exception:
+            record.msg = "[REDACTED]"
+            record.args = ()
+        return True
 
 
 def setup_logging(config: Optional[AgentConfig] = None) -> None:
@@ -48,10 +61,11 @@ def setup_logging(config: Optional[AgentConfig] = None) -> None:
             datefmt="%Y-%m-%d %H:%M:%S",
         )
 
-    # Console handler
+    redaction_filter = RedactionFilter()
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setFormatter(formatter)
     console_handler.setLevel(getattr(logging, log_config.level))
+    console_handler.addFilter(redaction_filter)
     root_logger.addHandler(console_handler)
 
     # File handler with rotation
@@ -64,6 +78,7 @@ def setup_logging(config: Optional[AgentConfig] = None) -> None:
         )
         file_handler.setFormatter(formatter)
         file_handler.setLevel(getattr(logging, log_config.level))
+        file_handler.addFilter(redaction_filter)
         root_logger.addHandler(file_handler)
 
     # Configure structlog
@@ -77,6 +92,8 @@ def setup_logging(config: Optional[AgentConfig] = None) -> None:
 
     if log_config.structured:
         processors.append(structlog.processors.dict_tracebacks)
+    processors.append(redact_event)
+    if log_config.structured:
         processors.append(structlog.processors.JSONRenderer())
     else:
         processors.append(structlog.dev.ConsoleRenderer(colors=False))

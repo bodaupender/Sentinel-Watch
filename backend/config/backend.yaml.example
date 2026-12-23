@@ -59,8 +59,32 @@ tls:
   # Path to CA certificate for mTLS client verification
   ca_file: ""
 
-  # Require client certificates (mTLS)
+  # Require client certificates (mTLS). When enabled, each agent request must
+  # present a verified client certificate whose SHA-256 fingerprint matches
+  # the agent's enrolled cert_fingerprint.
   require_client_cert: false
+
+  # Header a trusted reverse proxy uses to pass the verified client-certificate
+  # SHA-256 fingerprint. Only set this behind a proxy that strips client copies.
+  client_certificate_header: ""
+
+  # Direct peer IP addresses or CIDR ranges allowed to supply the header above.
+  # A header from any other peer is ignored (fail closed).
+  trusted_proxy_ips: []
+
+# Signed agent configuration (Ed25519)
+# Generate: python -c "from sentinelwatch_backend.security.config_signing import derive_ed25519_public_key_b64; ..."
+config_signing:
+  # PEM or base64url private key (prefer the file or an environment variable)
+  ed25519_private_key: ""
+  ed25519_private_key_file: ""
+  key_id: "default"
+
+# Agent heartbeat liveness monitoring
+agent_monitoring:
+  liveness_check_enabled: true
+  liveness_check_interval_seconds: 60
+  offline_alert_after_seconds: 900
 
 # Authentication Configuration
 auth:
