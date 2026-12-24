@@ -20,7 +20,7 @@ backend_src = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(backend_src))
 
 # Import the config loader
-from sentinelwatch_backend.config import get_config
+from sentinelwatch_backend.config import get_config, normalize_database_url
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -52,8 +52,12 @@ if not database_url:
     app_config = get_config()
     database_url = app_config.database.url
 
-# Set the database URL in alembic config
-config.set_main_option("sqlalchemy.url", database_url)
+# Accept Render-style URLs (postgresql://) and select the async driver.
+database_url = normalize_database_url(database_url)
+
+# Set the database URL in alembic config. ConfigParser interpolates ``%``, so
+# a percent-encoded password in the URL must be escaped for this setter only.
+config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
 # Import all models to register them with SQLAlchemy metadata
 from sentinelwatch_backend.models.base import Base
