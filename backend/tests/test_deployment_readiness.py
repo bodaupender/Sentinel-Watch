@@ -1,7 +1,6 @@
 """Deployment readiness and Render/PostgreSQL compatibility regression tests."""
 
 import asyncio
-import subprocess
 import time
 import tomllib
 from pathlib import Path
@@ -231,13 +230,7 @@ def test_connection_failure_message_does_not_echo_credentials():
 
 
 async def test_subprocess_migration_reports_missing_driver(monkeypatch):
-    completed = subprocess.CompletedProcess(
-        args=[],
-        returncode=1,
-        stdout="",
-        stderr="ModuleNotFoundError: No module named 'aiosqlite'",
-    )
-    monkeypatch.setattr(db_init.subprocess, "run", lambda *args, **kwargs: completed)
+    _mock_migration(monkeypatch, 1, "ModuleNotFoundError: No module named 'aiosqlite'")
 
     ok = await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///./data/unused.db")
 
@@ -296,28 +289,148 @@ async def test_initialize_records_migration_failure_detail(monkeypatch):
     assert "aiosqlite" in state["detail"]
 
 
-def _completed_migration(returncode: int, stderr: str = "") -> subprocess.CompletedProcess:
-    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout="", stderr=stderr)
+def _mock_migration(monkeypatch, returncode: int, stderr: str = ""):
+    class Process:
+        async def communicate(self):
+            return b"", stderr.encode()
+
+    process = Process()
+    process.returncode = returncode
+
+    async def create(*args, **kwargs):
+        assert args[1:] == ("-m", "alembic", "upgrade", "head")
+        assert "SW_ALEMBIC_DB_URL" in kwargs["env"]
+        return process
+
+    monkeypatch.setattr(db_init.asyncio, "create_subprocess_exec", create)
 
 
 async def test_successful_migration_clears_previous_migration_error(monkeypatch):
-    monkeypatch.setattr(
-        db_init.subprocess,
-        "run",
-        lambda *_, **__: _completed_migration(1, "connection refused"),
-    )
+    _mock_migration(monkeypatch, 1, "connection refused")
     ok = await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///./data/unused.db")
     assert ok is False
     assert db_init._last_migration_error is not None
 
-    monkeypatch.setattr(
-        db_init.subprocess,
-        "run",
-        lambda *_, **__: _completed_migration(0),
-    )
+    _mock_migration(monkeypatch, 0)
     ok = await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///./data/unused.db")
     assert ok is True
     assert db_init._last_migration_error is None
+
+
+async def test_migration_timeout_terminates_child(monkeypatch):
+    class SlowProcess:
+        returncode = None
+        killed = False
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        async def communicate(self):
+            if not self.killed:
+                await asyncio.sleep(10)
+            return b"", b""
+
+    process = SlowProcess()
+
+    async def create(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(db_init.asyncio, "create_subprocess_exec", create)
+    monkeypatch.setattr(db_init, "_MIGRATION_TIMEOUT_SECONDS", 0.02)
+    assert not await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///./data/unused.db")
+    assert process.killed
+    assert "timed out" in db_init._last_migration_error
+
+
+async def test_migration_cancellation_terminates_child(monkeypatch):
+    entered = asyncio.Event()
+
+    class SlowProcess:
+        returncode = None
+        killed = False
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        async def communicate(self):
+            entered.set()
+            if not self.killed:
+                await asyncio.sleep(10)
+            return b"", b""
+
+    process = SlowProcess()
+
+    async def create(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(db_init.asyncio, "create_subprocess_exec", create)
+    task = asyncio.create_task(db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///./data/unused.db"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert process.killed
+
+
+def test_alembic_config_handles_percent_encoded_password():
+    url = "postgresql+asyncpg://user:test%40password@localhost/test"
+    config = db_init._build_alembic_cfg(url)
+    assert config.get_main_option("sqlalchemy.url") == url
+    assert config.attributes["sqlalchemy_url"] == url
+
+
+async def test_postgres_at_current_revision_skips_subprocess(monkeypatch):
+    config = BackendConfig(database={"url": "postgresql://user:pw@localhost/test"})
+    set_config(config)
+
+    async def current(url):
+        assert url == config.database.url
+        return False
+
+    async def unexpected(url):
+        pytest.fail("A current PostgreSQL revision must not start Alembic again")
+
+    monkeypatch.setattr(db_init, "_postgres_migrations_pending", current)
+    monkeypatch.setattr(db_init, "_run_migrations_via_subprocess", unexpected)
+    assert await db_init.initialize_database_safe() is True
+
+
+@pytest.mark.parametrize("revisions,expected", [(["head"], False), (["old"], True), ([], True), (["head", "other"], True)])
+async def test_postgres_revision_check_only_accepts_one_exact_head(monkeypatch, revisions, expected):
+    from sqlalchemy.ext import asyncio as sqlalchemy_async
+
+    class Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return revisions
+
+    class Engine:
+        disposed = False
+
+        def connect(self):
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def execute(self, query):
+            return Result()
+
+        async def dispose(self):
+            self.disposed = True
+
+    monkeypatch.setattr(db_init, "expected_migration_head", lambda: "head")
+    engine = Engine()
+    monkeypatch.setattr(sqlalchemy_async, "create_async_engine", lambda *args, **kwargs: engine)
+    assert await db_init._postgres_migrations_pending("postgresql+asyncpg://user@localhost/test") is expected
+    assert engine.disposed
 
 
 def test_reset_startup_state_clears_migration_error_and_recovery_marker():
@@ -582,10 +695,15 @@ async def test_ready_endpoint_recovers_when_database_returns(
     assert first["ready"] is False
     assert calls["count"] == 1
 
-    # Simulate the next readiness poll after the retry interval.
-    monkeypatch.setattr(db_init, "_RECOVERY_INTERVAL_SECONDS", -1.0)
+    # A probe reports the recorded state, without triggering migrations.
     app = create_app(migrated_sqlite_config)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/ready")
+        assert response.status_code == 503
+        assert calls["count"] == 1
+        # The application's recovery worker owns retries.
+        monkeypatch.setattr(db_init, "_RECOVERY_INTERVAL_SECONDS", 0.01)
+        await asyncio.wait_for(db_init.recover_database_in_background(), timeout=2)
         response = await client.get("/ready")
 
     assert response.status_code == 200, response.text
@@ -610,6 +728,26 @@ async def test_liveness_stays_healthy_when_database_is_not_ready(
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
     assert db_init.get_startup_state()["ready"] is False
+
+
+async def test_readiness_timeout_does_not_block_liveness(migrated_sqlite_config, monkeypatch):
+    from sentinelwatch_backend import health
+
+    entered = asyncio.Event()
+
+    async def slow(self, db):
+        entered.set()
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(HealthChecker, "check_database", slow)
+    monkeypatch.setattr(health, "_READINESS_TIMEOUT_SECONDS", 0.05)
+    app = create_app(migrated_sqlite_config)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        readiness = asyncio.create_task(client.get("/ready"))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        assert (await asyncio.wait_for(client.get("/health"), timeout=0.5)).status_code == 200
+        response = await asyncio.wait_for(readiness, timeout=1)
+    assert response.status_code == 503
 
 
 async def test_schema_check_reports_missing_tables(tmp_path):

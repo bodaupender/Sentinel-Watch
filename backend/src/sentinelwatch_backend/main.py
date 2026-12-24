@@ -7,6 +7,7 @@ Entry point for the backend API server.
 import argparse
 import asyncio
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -17,7 +18,7 @@ from fastapi.responses import JSONResponse
 
 from .config import BackendConfig, get_config, set_config
 from .database import close_database
-from .db_init import initialize_database_and_verify
+from .db_init import initialize_database_and_verify, recover_database_in_background, reset_startup_state
 from .health import router as health_router
 from .api.v1 import agents, telemetry, alerts, rules, auth, audit, reports, suppression
 from .api.v1.agent_communication import router as agent_comm_router
@@ -68,12 +69,15 @@ async def lifespan(app: FastAPI):
     setup_logging(config)
     setup_audit_logging(config)
 
+    started = time.monotonic()
     logger.info("application_starting", version="0.1.0")
+    reset_startup_state()
 
     # Run migrations and verify the schema. A failure is recorded in the
     # readiness state rather than raised: /health still answers (liveness) and
     # /ready returns 503 with an actionable reason until the database recovers.
     startup = await initialize_database_and_verify()
+    recovery_task = None
     if startup["ready"]:
         logger.info("schema_verified", tables=startup.get("tables_found", 0))
     else:
@@ -83,6 +87,9 @@ async def lifespan(app: FastAPI):
             detail=startup.get("detail"),
             migration_ok=startup.get("migration_ok"),
             schema_ok=startup.get("schema_ok"),
+        )
+        recovery_task = asyncio.create_task(
+            recover_database_in_background(), name="sentinelwatch-database-recovery"
         )
 
     # Retention enforcement (SW-015). The scheduler sleeps for one interval
@@ -103,19 +110,20 @@ async def lifespan(app: FastAPI):
             )
         )
 
-    logger.info("application_started")
+    logger.info("application_started", duration_ms=round((time.monotonic() - started) * 1000, 2))
 
-    yield
-
-    # Shutdown
-    logger.info("application_stopping")
-    if liveness_task is not None:
-        liveness_task.cancel()
-        await asyncio.gather(liveness_task, return_exceptions=True)
-    if retention_scheduler is not None:
-        await retention_scheduler.stop()
-    await close_database()
-    logger.info("application_stopped")
+    try:
+        yield
+    finally:
+        logger.info("application_stopping")
+        for task in (recovery_task, liveness_task):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        if retention_scheduler is not None:
+            await retention_scheduler.stop()
+        await close_database()
+        logger.info("application_stopped")
 
 
 def create_app(config: Optional[BackendConfig] = None) -> FastAPI:

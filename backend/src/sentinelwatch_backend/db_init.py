@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import sys
 import time
 from datetime import datetime
@@ -31,6 +30,8 @@ _PROJECT_ROOT = _PACKAGE_DIR.parent.parent  # src/sentinelwatch_backend -> backe
 
 _MIGRATION_TIMEOUT_SECONDS = 300
 _RECOVERY_INTERVAL_SECONDS = 10.0
+_SCHEMA_CHECK_TIMEOUT_SECONDS = 10.0
+_REVISION_CHECK_TIMEOUT_SECONDS = 5.0
 
 
 def _default_startup_state() -> dict[str, Any]:
@@ -50,6 +51,7 @@ def _default_startup_state() -> dict[str, Any]:
 _startup_state: dict[str, Any] = _default_startup_state()
 _last_migration_error: Optional[str] = None
 _last_recovery_attempt = 0.0
+_recovery_in_progress = False
 
 
 def get_startup_state() -> dict[str, Any]:
@@ -61,7 +63,8 @@ def get_startup_state() -> dict[str, Any]:
 
 def reset_startup_state() -> None:
     """Clear recorded readiness state (used by tests and application startup)."""
-    global _startup_state, _last_migration_error, _last_recovery_attempt
+    global _startup_state, _last_migration_error, _last_recovery_attempt, _recovery_in_progress
+    _recovery_in_progress = False
     _startup_state = _default_startup_state()
     _last_migration_error = None
     _last_recovery_attempt = 0.0
@@ -154,7 +157,9 @@ def _build_alembic_cfg(database_url: str) -> AlembicConfig:
     # or another process working directory.
     cfg.set_main_option("script_location", str(_PROJECT_ROOT / "alembic"))
     cfg.set_main_option("prepend_sys_path", str(_PROJECT_ROOT))
-    cfg.set_main_option("sqlalchemy.url", database_url)
+    # ConfigParser interpolates percent-encoded passwords; keep the raw URL
+    # in attributes and escape only the config option.
+    cfg.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
     # env.py prefers this explicit value over the application configuration.
     cfg.attributes["sqlalchemy_url"] = database_url
     return cfg
@@ -184,7 +189,7 @@ def migrations_pending(database_url: str) -> bool:
 
         head = ScriptDirectory.from_config(_build_alembic_cfg(database_url)).get_current_head()
     except Exception as exc:  # never block startup on a lookup error
-        logger.warning("migration_head_lookup_failed", error=str(exc))
+        logger.warning("migration_head_lookup_failed", error=redact_text(str(exc)))
         return True
 
     if "sqlite" not in database_url:
@@ -211,46 +216,93 @@ def migrations_pending(database_url: str) -> bool:
     return False
 
 
+async def _postgres_migrations_pending(database_url: str) -> bool:
+    """Skip the Alembic subprocess only when PostgreSQL is verifiably at head.
+
+    A read-only check uses a short timeout and a disposable connection. Unknown
+    or missing revisions take the normal migration path; schema verification
+    is still required even when the revision is already current.
+    """
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    head = expected_migration_head()
+    if not head:
+        return True
+    engine = None
+    try:
+        engine = create_async_engine(database_url, poolclass=NullPool)
+        async with asyncio.timeout(_REVISION_CHECK_TIMEOUT_SECONDS):
+            async with engine.connect() as conn:
+                revisions = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalars().all()
+        return list(revisions) != [head]
+    except Exception as exc:
+        logger.info("database_revision_unverified", error=redact_text(str(exc)))
+        return True
+    finally:
+        if engine is not None:
+            await engine.dispose()
+
+
 async def _run_migrations_via_subprocess(database_url: str) -> bool:
-    """Run ``alembic upgrade head`` in a child process to avoid event-loop
-    conflicts while uvicorn is already running.  Returns True on success."""
+    """Run Alembic in a cancellable child without blocking the event loop."""
     global _last_migration_error
     _build_alembic_cfg(database_url)  # validates the config/script location
     env = dict(os.environ)
-    # env.py reads this so the explicit URL wins over config/backend.yaml.
     env["SW_ALEMBIC_DB_URL"] = database_url
+    started = time.monotonic()
     # Fixed argv, no shell: the URL is passed only through the environment.
     try:
-        result = subprocess.run(
-            [sys.executable, "-m", "alembic", "upgrade", "head"],
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "alembic", "upgrade", "head",
             cwd=str(_PROJECT_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=_MIGRATION_TIMEOUT_SECONDS,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
             env=env,
-            check=False,
         )
-    except subprocess.TimeoutExpired:
+    except OSError as exc:
+        _last_migration_error = _classify_migration_failure(str(exc))
+        logger.error("migration_launch_failed", error=redact_text(str(exc)))
+        return False
+
+    async def stop_process() -> None:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.communicate()
+
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            process.communicate(), timeout=_MIGRATION_TIMEOUT_SECONDS
+        )
+    except TimeoutError:
+        await stop_process()
         _last_migration_error = (
             "Database migration timed out. Check database reachability and retry; "
             "/ready stays unavailable until migrations finish."
         )
         logger.error("migration_timeout", timeout_seconds=_MIGRATION_TIMEOUT_SECONDS)
         return False
-    except OSError as exc:
-        _last_migration_error = _classify_migration_failure(str(exc))
-        logger.error("migration_launch_failed", error=redact_text(str(exc)))
-        return False
-    if result.returncode == 0:
+    except asyncio.CancelledError:
+        await stop_process()
+        raise
+
+    duration_ms = round((time.monotonic() - started) * 1000, 2)
+    if process.returncode == 0:
         _last_migration_error = None
-        logger.info("database_initialized")
+        logger.info("database_initialized", duration_ms=duration_ms)
         return True
-    _last_migration_error = _classify_migration_failure(result.stderr or "")
+    error = stderr.decode("utf-8", errors="replace")
+    _last_migration_error = _classify_migration_failure(error)
     logger.error(
         "migration_failed",
-        error=result.stderr,
-        stdout=result.stdout,
+        error=redact_text(error),
+        stdout=redact_text(stdout.decode("utf-8", errors="replace")),
         detail=_last_migration_error,
+        duration_ms=duration_ms,
     )
     return False
 
@@ -289,9 +341,10 @@ async def initialize_database_and_verify() -> dict[str, Any]:
         return dict(state)
 
     try:
-        schema = await verify_database_schema()
+        async with asyncio.timeout(_SCHEMA_CHECK_TIMEOUT_SECONDS):
+            schema = await verify_database_schema()
     except Exception as exc:
-        message = redact_text(str(exc))
+        message = _actionable_detail(exc)
         schema = {"schema_ok": False, "missing_tables": [], "error": message}
         logger.error("schema_verification_error", error=message)
 
@@ -317,15 +370,10 @@ async def initialize_database_and_verify() -> dict[str, Any]:
 
 
 async def ensure_database_ready(force_recovery: bool = False) -> dict[str, Any]:
-    """Return readiness state, retrying initialization at a bounded rate.
-
-    When the database was unreachable during startup, readiness polls retry
-    migrations at most once per interval so a temporary outage recovers
-    without a restart.
-    """
-    global _last_recovery_attempt
+    """Retry initialization at a bounded rate, with one recovery in flight."""
+    global _last_recovery_attempt, _recovery_in_progress
     state = get_startup_state()
-    if state["ready"]:
+    if state["ready"] or _recovery_in_progress:
         return state
     now = time.monotonic()
     if (
@@ -335,7 +383,20 @@ async def ensure_database_ready(force_recovery: bool = False) -> dict[str, Any]:
     ):
         return state
     _last_recovery_attempt = now
-    return await initialize_database_and_verify()
+    _recovery_in_progress = True
+    try:
+        return await initialize_database_and_verify()
+    finally:
+        _recovery_in_progress = False
+
+
+async def recover_database_in_background() -> None:
+    """Retry failed startup without making HTTP probes execute migrations."""
+    while not get_startup_state()["ready"]:
+        await asyncio.sleep(max(0.01, _RECOVERY_INTERVAL_SECONDS))
+        state = await ensure_database_ready()
+        if state["ready"]:
+            logger.info("database_recovered", tables=state["tables_found"])
 
 
 def get_environment_database_path(config) -> Path:
@@ -424,7 +485,12 @@ async def initialize_database_safe(
         db_file = _resolve_sqlite_path(config.database.url)
         _ensure_data_dir(db_file)
 
-    pending = migrations_pending(config.database.url)
+    if force_migrate:
+        pending = True
+    elif config.database.url.startswith("postgresql+asyncpg://"):
+        pending = await _postgres_migrations_pending(config.database.url)
+    else:
+        pending = await asyncio.to_thread(migrations_pending, config.database.url)
 
     if db_exists and not pending and not force_migrate:
         _last_migration_error = None
@@ -433,7 +499,7 @@ async def initialize_database_safe(
 
     if db_exists:
         logger.info("database_exists_running_migrations", message="Database exists, running migrations...")
-        if not skip_backup:
+        if not skip_backup and "sqlite" in config.database.url:
             await backup_database("pre_migration")
     else:
         logger.info("database_not_found_creating", message="No existing database found, creating new schema...")
