@@ -94,6 +94,11 @@ class RequestObservabilityMiddleware(BaseHTTPMiddleware):
 
         if status_code >= 500:
             logger.error("http_request", **fields)
+        elif path == "/health" and method == "GET" and not getattr(self, "_logged_first_probe", False):
+            # First liveness response from each process is visible at INFO even
+            # when routine probes are quiet, so rollout logs can prove receipt.
+            self._logged_first_probe = True
+            logger.info("first_liveness_probe", **fields)
         elif path in QUIET_PATHS:
             logger.debug("http_request", **fields)
         else:

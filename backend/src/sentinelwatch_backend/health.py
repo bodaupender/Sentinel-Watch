@@ -5,6 +5,7 @@ Provides health and readiness endpoints for Kubernetes probes
 and load balancer checks.
 """
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import db_init
 from .config import BackendConfig, get_config
-from .database import get_db
+from .database import get_db, get_db_session
 from .logging import get_logger
 from .security.redaction import redact_text
 
@@ -24,6 +25,7 @@ from .security.redaction import redact_text
 logger = get_logger(__name__)
 
 router = APIRouter(tags=["health"])
+_READINESS_TIMEOUT_SECONDS = 3.0
 
 
 @dataclass
@@ -91,7 +93,13 @@ class HealthChecker:
             result = await db.execute(text("SELECT version_num FROM alembic_version"))
             version = result.scalar()
             expected = db_init.expected_migration_head()
-            if expected and version != expected:
+            if not expected:
+                return HealthStatus(
+                    healthy=False,
+                    component="migrations",
+                    details={"status": "unknown", "detail": "Cannot resolve Alembic head."},
+                )
+            if version != expected:
                 return HealthStatus(
                     healthy=False,
                     component="migrations",
@@ -336,27 +344,38 @@ async def health_check() -> dict[str, Any]:
 
 
 @router.get("/ready")
-async def readiness_check(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    """
-    Readiness probe endpoint.
+async def readiness_check() -> dict[str, Any]:
+    """Return readiness without executing migrations in the request.
 
-    Returns 200 only when the application has a migrated, usable schema, a
-    reachable database and valid configuration. Returns 503 with an actionable
-    reason otherwise. If startup initialization failed, this endpoint retries
-    migrations at a bounded rate so a temporary database outage can recover.
+    Startup/recovery owns schema changes; checks of an initialized DB have a
+    short deadline so a database outage does not hang a readiness probe.
     """
-    startup = await db_init.ensure_database_ready()
+    startup = db_init.get_startup_state()
     checker = get_health_checker()
-
-    # Run all checks
-    checks = [
-        await checker.check_database(db),
-        await checker.check_schema(db),
-        await checker.check_database_migrations(db),
-        checker.check_config(),
-        checker.check_disk_space(),
-        checker.check_memory(),
-    ]
+    checks: list[HealthStatus] = []
+    if startup["ready"]:
+        try:
+            async with asyncio.timeout(_READINESS_TIMEOUT_SECONDS):
+                async with get_db_session() as db:
+                    connectivity = await checker.check_database(db)
+                    checks.append(connectivity)
+                    if connectivity.healthy:
+                        checks.append(await checker.check_schema(db))
+                        checks.append(await checker.check_database_migrations(db))
+        except Exception as exc:
+            logger.warning("readiness_database_check_failed", error=redact_text(str(exc)))
+            checks.append(HealthStatus(
+                healthy=False,
+                component="database",
+                details={"status": "unavailable", "detail": "Database readiness check failed or timed out."},
+            ))
+    else:
+        checks.append(HealthStatus(
+            healthy=False,
+            component="database_startup",
+            details={"status": "not_ready", "detail": "Database initialization or recovery is pending."},
+        ))
+    checks.extend((checker.check_config(), checker.check_disk_space(), checker.check_memory()))
 
     # Overall readiness: startup migration/schema state and live checks.
     all_healthy = bool(startup.get("ready")) and all(check.healthy for check in checks)
