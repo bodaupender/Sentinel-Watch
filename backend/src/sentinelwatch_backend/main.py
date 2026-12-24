@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 
 from .config import BackendConfig, get_config, set_config
 from .database import close_database
-from .db_init import initialize_database_safe, verify_database_schema
+from .db_init import initialize_database_and_verify
 from .health import router as health_router
 from .api.v1 import agents, telemetry, alerts, rules, auth, audit, reports, suppression
 from .api.v1.agent_communication import router as agent_comm_router
@@ -70,15 +70,20 @@ async def lifespan(app: FastAPI):
 
     logger.info("application_starting", version="0.1.0")
 
-    # Initialize database safely (preserves existing data)
-    await initialize_database_safe()
-
-    # Verify schema
-    schema_info = await verify_database_schema()
-    if not schema_info["schema_ok"]:
-        logger.warning("schema_verification_issues", **schema_info)
+    # Run migrations and verify the schema. A failure is recorded in the
+    # readiness state rather than raised: /health still answers (liveness) and
+    # /ready returns 503 with an actionable reason until the database recovers.
+    startup = await initialize_database_and_verify()
+    if startup["ready"]:
+        logger.info("schema_verified", tables=startup.get("tables_found", 0))
     else:
-        logger.info("schema_verified", tables=schema_info["tables_found"])
+        logger.error(
+            "database_not_ready",
+            reason=startup.get("error"),
+            detail=startup.get("detail"),
+            migration_ok=startup.get("migration_ok"),
+            schema_ok=startup.get("schema_ok"),
+        )
 
     # Retention enforcement (SW-015). The scheduler sleeps for one interval
     # before its first run so startup work is not delayed by a purge.
@@ -157,7 +162,7 @@ def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
         apply_security_headers(
             response.headers,
             path=request.url.path,
-            tls_enabled=config.tls.enabled,
+            tls_enabled=bool(config.tls.enabled or config.tls.terminated_by_proxy),
         )
         # Token-bearing authentication responses must not be stored anywhere.
         cache_control = cache_control_for_path(request.url.path)
@@ -309,13 +314,22 @@ def create_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _alembic_config(config: BackendConfig):
+    """Build an Alembic config anchored at the backend directory.
+
+    The previous code read ``alembic.ini`` from the current working directory,
+    so the CLI migration commands failed when started from the repo root.
+    """
+    from .db_init import _build_alembic_cfg
+
+    return _build_alembic_cfg(config.database.url)
+
+
 def run_migrations(config: BackendConfig, revision: str = "head") -> int:
     """Run database migrations."""
     from alembic import command
-    from alembic.config import Config as AlembicConfig
 
-    alembic_cfg = AlembicConfig("alembic.ini")
-    alembic_cfg.set_main_option("sqlalchemy.url", config.database.url)
+    alembic_cfg = _alembic_config(config)
 
     try:
         command.upgrade(alembic_cfg, revision)
@@ -329,10 +343,8 @@ def run_migrations(config: BackendConfig, revision: str = "head") -> int:
 def create_migration(config: BackendConfig, message: str) -> int:
     """Create a new migration."""
     from alembic import command
-    from alembic.config import Config as AlembicConfig
 
-    alembic_cfg = AlembicConfig("alembic.ini")
-    alembic_cfg.set_main_option("sqlalchemy.url", config.database.url)
+    alembic_cfg = _alembic_config(config)
 
     try:
         command.revision(alembic_cfg, message=message, autogenerate=True)
@@ -346,10 +358,8 @@ def create_migration(config: BackendConfig, message: str) -> int:
 def show_migration_history(config: BackendConfig) -> int:
     """Show migration history."""
     from alembic import command
-    from alembic.config import Config as AlembicConfig
 
-    alembic_cfg = AlembicConfig("alembic.ini")
-    alembic_cfg.set_main_option("sqlalchemy.url", config.database.url)
+    alembic_cfg = _alembic_config(config)
 
     try:
         command.history(alembic_cfg)

@@ -4,7 +4,9 @@
 **Date:** 2026-12-23
 
 > **Status note.** This is a target deployment template, not verified production
-> infrastructure. The repository's Python requirement is 3.12. Redis is not used
+> infrastructure. For the managed **Render + Vercel** deployment, use
+> [RENDER_VERCEL_DEPLOYMENT.md](RENDER_VERCEL_DEPLOYMENT.md) and the root
+> `render.yaml`. The repository's Python requirement is 3.12. Redis is not used
 > by the delivered runtime; remove it unless a separate component needs it. The
 > verified latest database migration head is `f6a7b8c9d012`. Use
 > [FINAL_DEPLOYMENT_CHECKLIST.md](FINAL_DEPLOYMENT_CHECKLIST.md) before exposing
@@ -28,9 +30,8 @@
 ### System Packages (Ubuntu/Debian)
 ```bash
 sudo apt-get update && sudo apt-get install -y \
-    python3.11 python3.11-venv python3.11-dev \
+    python3.12 python3.12-venv python3.12-dev \
     postgresql-15 postgresql-client-15 \
-    redis-server \
     nginx \
     build-essential \
     libpq-dev \
@@ -58,9 +59,9 @@ sudo chmod 700 /opt/sentinelwatch/certs
 ### 3. Python Virtual Environment
 ```bash
 cd /opt/sentinelwatch/backend
-sudo -u sentinelwatch python3.11 -m venv venv
+sudo -u sentinelwatch python3.12 -m venv venv
 sudo -u sentinelwatch ./venv/bin/pip install --upgrade pip setuptools wheel
-sudo -u sentinelwatch ./venv/bin/pip install -r requirements.txt
+sudo -u sentinelwatch ./venv/bin/pip install -e .
 ```
 
 ### 4. Install Production Dependencies
@@ -103,8 +104,12 @@ print('Database initialized successfully')
 ### Run Migrations
 ```bash
 cd /opt/sentinelwatch/backend
-sudo -u sentinelwatch ./venv/bin/alembic upgrade head
+sudo -u sentinelwatch ./venv/bin/python -m alembic upgrade head
 ```
+
+Run the migration from the `backend` directory with `SW_BACKEND_DATABASE__URL`
+(or the configured database) pointing at the intended database. The verified
+head is `f6a7b8c9d012`.
 
 ---
 

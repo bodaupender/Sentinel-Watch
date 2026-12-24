@@ -27,6 +27,24 @@ def load_yaml(path: Path) -> dict:
 _ENV_PREFIX = "SW_BACKEND_"
 
 
+def normalize_database_url(url: str) -> str:
+    """Select the async SQLAlchemy driver for common database URL forms.
+
+    Render's PostgreSQL connection string uses ``postgresql://``. SQLAlchemy
+    maps that scheme to psycopg2, which this package does not install, so the
+    async ``asyncpg`` driver is selected explicitly. URLs that already name a
+    driver (for example ``postgresql+psycopg://``) are left unchanged.
+    """
+    value = (url or "").strip()
+    if value.startswith("postgres://"):
+        return "postgresql+asyncpg://" + value[len("postgres://"):]
+    if value.startswith("postgresql://"):
+        return "postgresql+asyncpg://" + value[len("postgresql://"):]
+    if value.startswith("sqlite:///"):
+        return "sqlite+aiosqlite:///" + value[len("sqlite:///"):]
+    return value
+
+
 def apply_env_overrides(data: dict, environ: Optional[dict] = None) -> dict:
     """Overlay ``SW_BACKEND_A__B`` environment variables onto YAML data.
 
@@ -87,6 +105,11 @@ class DatabaseConfig(BaseModel):
 
     url: str = "sqlite+aiosqlite:///./data/sentinelwatch.db"
     pool_size: int = 10
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, v: str) -> str:
+        return normalize_database_url(v)
     max_overflow: int = 20
     pool_timeout: int = 30
     pool_recycle: int = 3600
@@ -106,6 +129,10 @@ class TLSConfig(BaseModel):
     """
 
     enabled: bool = False
+    # True when a trusted reverse proxy terminates HTTPS and forwards plain
+    # HTTP to this process (for example a Render web service). The app then
+    # marks cookies Secure and emits HSTS without local certificate files.
+    terminated_by_proxy: bool = False
     cert_file: str = ""
     key_file: str = ""
     ca_file: str = ""
@@ -153,6 +180,20 @@ class AuthConfig(BaseModel):
     bcrypt_rounds: int = 12
     mfa_enabled: bool = True
     mfa_issuer: str = "SentinelWatch"
+    # Public sign-up stays off outside debug mode unless explicitly enabled.
+    # Demo deployments can set SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED=true.
+    self_registration_enabled: bool = False
+    # Refresh cookie SameSite policy. Use "none" only when the dashboard is
+    # hosted on a different site (for example Vercel) from the API (Render).
+    refresh_cookie_samesite: str = "strict"
+
+    @field_validator("refresh_cookie_samesite")
+    @classmethod
+    def validate_refresh_cookie_samesite(cls, v: str) -> str:
+        normalized = v.strip().lower()
+        if normalized not in {"strict", "lax", "none"}:
+            raise ValueError("refresh_cookie_samesite must be 'strict', 'lax' or 'none'")
+        return normalized
 
     @field_validator("jwt_secret")
     @classmethod
@@ -224,7 +265,7 @@ class CORSConfig(BaseModel):
     allowed_origins: str = "https://dashboard.sentinelwatch.local"
     allow_credentials: bool = True
     allowed_methods: str = "GET,POST,PUT,PATCH,DELETE,OPTIONS"
-    allowed_headers: str = "Authorization,Content-Type,X-Request-ID"
+    allowed_headers: str = "Authorization,Content-Type,X-Request-ID,X-Organization-ID"
 
     @property
     def allowed_origins_list(self) -> list[str]:

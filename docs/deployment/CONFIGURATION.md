@@ -5,10 +5,11 @@
 
 > **Status note.** This guide includes target deployment patterns. The verified
 > local settings are in `backend/config/backend.yaml.example` and
-> `agent/config/agent.yaml.example`. Use
+> `agent/config/agent.yaml.example`. For Render and Vercel, use
+> [RENDER_VERCEL_DEPLOYMENT.md](RENDER_VERCEL_DEPLOYMENT.md). Use
 > [FINAL_DEPLOYMENT_CHECKLIST.md](FINAL_DEPLOYMENT_CHECKLIST.md) for the current
-> security checks. A production PostgreSQL deployment and live mTLS were not
-> executed.
+> security checks. Live Render, Vercel and production mTLS were not executed
+> from this workspace.
 
 ---
 
@@ -162,8 +163,11 @@ audit:
 | `SW_BACKEND_TLS__ENABLED` | Enable HTTPS | `true` |
 | `SW_BACKEND_TLS__CERT_FILE` | SSL certificate path | `/etc/sentinelwatch/certs/server.crt` |
 | `SW_BACKEND_TLS__KEY_FILE` | SSL key path | `/etc/sentinelwatch/certs/server.key` |
-| `SW_BACKEND_CORS__ALLOWED_ORIGINS` | Allowed origins | `https://dashboard.example.com` |
-| `SW_BACKEND_LOGGING__FILE` | Log file path | `/var/log/sentinelwatch/backend.log` |
+| `SW_BACKEND_CORS__ALLOWED_ORIGINS` | Allowed origins (exact origins, comma-separated) | `https://dashboard.example.com` |
+| `SW_BACKEND_TLS__TERMINATED_BY_PROXY` | Trust a TLS-terminating proxy (for example Render) and emit Secure cookies/HSTS | `true` on Render |
+| `SW_BACKEND_AUTH__REFRESH_COOKIE_SAMESITE` | Refresh cookie SameSite policy; `none` for a cross-site Vercel dashboard | `strict` (default) |
+| `SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED` | Explicit opt-in for public sign-up outside debug mode | `false` (default) |
+| `SW_BACKEND_LOGGING__FILE` | Log file path (empty sends logs to stdout) | `/var/log/sentinelwatch/backend.log` |
 
 ---
 
@@ -271,8 +275,13 @@ cors:
   allowed_origins: "https://dashboard.yourdomain.com"
   allow_credentials: true
   allowed_methods: "GET,POST,PUT,PATCH,DELETE,OPTIONS"
-  allowed_headers: "Authorization,Content-Type,X-Request-ID"
+  allowed_headers: "Authorization,Content-Type,X-Request-ID,X-Organization-ID"
 ```
+
+The dashboard sends `X-Organization-ID` to select a tenant. A cross-origin
+dashboard origin must be listed exactly; `allow_all` must stay `false` when
+`allow_credentials` is `true`. PostgreSQL URLs written as `postgresql://...`
+are normalized to `postgresql+asyncpg://...`.
 
 ---
 

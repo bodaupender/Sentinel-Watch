@@ -13,6 +13,7 @@ from sqlalchemy import event
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from sentinelwatch_backend import db_init
 from sentinelwatch_backend.config import BackendConfig, set_config
 from sentinelwatch_backend.database import Base
 from sentinelwatch_backend.main import create_app
@@ -101,5 +102,7 @@ def reset_config(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("SW_BACKEND_ENVIRONMENT", "test")
     monkeypatch.setenv("ENVIRONMENT", "test")
     set_config(None)
+    db_init.reset_startup_state()
     yield
     set_config(None)
+    db_init.reset_startup_state()

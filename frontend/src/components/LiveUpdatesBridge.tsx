@@ -1,8 +1,7 @@
 import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useAuthStore } from '@hooks/useAuthStore'
-
-const API_BASE_URL = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
+import { buildApiUrl } from '@lib/apiConfig'
 
 /**
  * Consume tenant-scoped SSE invalidation notices. Screens keep their existing
@@ -35,7 +34,7 @@ export function LiveUpdatesBridge() {
         try {
           const headers = new Headers({ Authorization: `Bearer ${latestToken}` })
           if (organizationId) headers.set('X-Organization-ID', organizationId)
-          const response = await fetch(`${API_BASE_URL}/api/v1/events/stream`, {
+          const response = await fetch(buildApiUrl('/api/v1/events/stream'), {
             method: 'GET',
             headers,
             credentials: 'include',

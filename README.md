@@ -177,6 +177,7 @@ See [docs/01-baseline-audit/security-design.md](docs/01-baseline-audit/security-
 - [Final Verification Report](deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md) - Final local test, security, PostgreSQL and Windows runtime evidence
 - [Final Submission Checklist](deliverables/FINAL_SUBMISSION_CHECKLIST_2026-12-23.md) - Automated and manual release steps
 - [Deployment Security Checklist](docs/deployment/FINAL_DEPLOYMENT_CHECKLIST.md) - Production configuration checks for signing, TLS, MFA, limits and database
+- [Render and Vercel Deployment](docs/deployment/RENDER_VERCEL_DEPLOYMENT.md) - Render backend, PostgreSQL, Vercel frontend, environment variables and troubleshooting
 
 ## Development Phases
 

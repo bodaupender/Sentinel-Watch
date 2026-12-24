@@ -6,25 +6,121 @@ and supports migration-based schema management.
 
 import asyncio
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from alembic.config import Config as AlembicConfig
 
 from .config import get_config
 from .database import Base
 from .logging import get_logger
+from .security.redaction import redact_text
 
 logger = get_logger(__name__)
 
 # Resolve the project root (backend/) so all paths are stable regardless of cwd.
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT = _PACKAGE_DIR.parent.parent  # src/sentinelwatch_backend -> backend/
+
+_MIGRATION_TIMEOUT_SECONDS = 300
+_RECOVERY_INTERVAL_SECONDS = 10.0
+
+
+def _default_startup_state() -> dict[str, Any]:
+    return {
+        "attempted": False,
+        "ready": False,
+        "migration_ok": False,
+        "schema_ok": False,
+        "tables_found": 0,
+        "missing_tables": [],
+        "error": None,
+        "detail": None,
+        "updated_at": None,
+    }
+
+
+_startup_state: dict[str, Any] = _default_startup_state()
+_last_migration_error: Optional[str] = None
+_last_recovery_attempt = 0.0
+
+
+def get_startup_state() -> dict[str, Any]:
+    """Return a copy of the last recorded database readiness state."""
+    state = dict(_startup_state)
+    state["missing_tables"] = list(_startup_state.get("missing_tables") or [])
+    return state
+
+
+def reset_startup_state() -> None:
+    """Clear recorded readiness state (used by tests and application startup)."""
+    global _startup_state, _last_migration_error, _last_recovery_attempt
+    _startup_state = _default_startup_state()
+    _last_migration_error = None
+    _last_recovery_attempt = 0.0
+
+
+def _classify_migration_failure(stderr: str) -> str:
+    """Turn a migration failure into an actionable message without secrets."""
+    match = re.search(r"No module named ['\"]([^'\"]+)['\"]", stderr or "")
+    if match:
+        return (
+            f"Missing Python module '{match.group(1)}' during database migration. "
+            "Install the backend runtime dependencies with 'pip install -e .' "
+            "from the backend directory, then redeploy."
+        )
+    lowered = (stderr or "").lower()
+    connection_markers = (
+        "connection refused",
+        "could not connect",
+        "connection to server",
+        "timeout expired",
+        "timed out",
+        "name or service not known",
+        "nodename nor servname",
+        "operationalerror",
+        "password authentication failed",
+        "does not exist",
+        "invalid catalog name",
+    )
+    if any(marker in lowered for marker in connection_markers):
+        return (
+            "The database was not reachable during migration. Check "
+            "SW_BACKEND_DATABASE__URL, confirm the PostgreSQL instance is "
+            "available, then restart the service."
+        )
+    return (
+        "Alembic migration failed. Open the Render logs, find the first migration "
+        "error, and run 'python -m alembic upgrade head' from the backend directory."
+    )
+
+
+def _actionable_detail(exc: BaseException) -> str:
+    """Describe an initialization exception without exposing credentials."""
+    if isinstance(exc, ModuleNotFoundError) or "No module named" in str(exc):
+        name = getattr(exc, "name", None)
+        label = f"Missing Python module '{name}'" if name else "Missing Python module"
+        return (
+            f"{label} during database initialization. Install the backend runtime "
+            "dependencies with 'pip install -e .' from the backend directory."
+        )
+    lowered = str(exc).lower()
+    if any(
+        marker in lowered
+        for marker in ("connection refused", "could not connect", "timeout", "name or service not known")
+    ):
+        return (
+            "The database was not reachable during initialization. Check "
+            "SW_BACKEND_DATABASE__URL and that the PostgreSQL instance is available."
+        )
+    return redact_text(str(exc)) or exc.__class__.__name__
 
 
 def _resolve_sqlite_path(db_url: str) -> Path:
@@ -62,6 +158,19 @@ def _build_alembic_cfg(database_url: str) -> AlembicConfig:
     # env.py prefers this explicit value over the application configuration.
     cfg.attributes["sqlalchemy_url"] = database_url
     return cfg
+
+
+def expected_migration_head() -> Optional[str]:
+    """Return the Alembic head revision for the configured backend."""
+    try:
+        from alembic.script import ScriptDirectory
+
+        return ScriptDirectory.from_config(
+            _build_alembic_cfg(get_config().database.url)
+        ).get_current_head()
+    except Exception as exc:  # lookup failure must not crash readiness
+        logger.warning("migration_head_lookup_failed", error=redact_text(str(exc)))
+        return None
 
 
 def migrations_pending(database_url: str) -> bool:
@@ -105,29 +214,128 @@ def migrations_pending(database_url: str) -> bool:
 async def _run_migrations_via_subprocess(database_url: str) -> bool:
     """Run ``alembic upgrade head`` in a child process to avoid event-loop
     conflicts while uvicorn is already running.  Returns True on success."""
+    global _last_migration_error
     _build_alembic_cfg(database_url)  # validates the config/script location
     env = dict(os.environ)
     # env.py reads this so the explicit URL wins over config/backend.yaml.
     env["SW_ALEMBIC_DB_URL"] = database_url
     # Fixed argv, no shell: the URL is passed only through the environment.
-    result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
-        cwd=str(_PROJECT_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=120,
-        env=env,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            cwd=str(_PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=_MIGRATION_TIMEOUT_SECONDS,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _last_migration_error = (
+            "Database migration timed out. Check database reachability and retry; "
+            "/ready stays unavailable until migrations finish."
+        )
+        logger.error("migration_timeout", timeout_seconds=_MIGRATION_TIMEOUT_SECONDS)
+        return False
+    except OSError as exc:
+        _last_migration_error = _classify_migration_failure(str(exc))
+        logger.error("migration_launch_failed", error=redact_text(str(exc)))
+        return False
     if result.returncode == 0:
+        _last_migration_error = None
         logger.info("database_initialized")
         return True
+    _last_migration_error = _classify_migration_failure(result.stderr or "")
     logger.error(
         "migration_failed",
         error=result.stderr,
         stdout=result.stdout,
+        detail=_last_migration_error,
     )
     return False
+
+
+async def initialize_database_and_verify() -> dict[str, Any]:
+    """Run migrations and verify the schema, recording a readiness state.
+
+    Failures are recorded and never raised, so the process can stay alive to
+    answer ``/health`` (liveness) and ``/ready`` (readiness with an actionable
+    reason) instead of entering a platform restart loop while the database is
+    temporarily unavailable.
+    """
+    global _startup_state, _last_recovery_attempt, _last_migration_error
+    _last_migration_error = None
+    state = _default_startup_state()
+    state["attempted"] = True
+    state["updated_at"] = datetime.utcnow().isoformat()
+
+    try:
+        migration_ok = bool(await initialize_database_safe())
+    except Exception as exc:
+        migration_ok = False
+        state["detail"] = _actionable_detail(exc)
+        logger.error("database_initialization_error", error=redact_text(str(exc)))
+
+    state["migration_ok"] = migration_ok
+    if not migration_ok:
+        state["error"] = "migration_failed"
+        state["detail"] = state["detail"] or _last_migration_error or (
+            "Database migration failed. Check the database connection and the "
+            "Render logs, then run 'python -m alembic upgrade head' from the "
+            "backend directory."
+        )
+        _startup_state = state
+        _last_recovery_attempt = time.monotonic()
+        return dict(state)
+
+    try:
+        schema = await verify_database_schema()
+    except Exception as exc:
+        message = redact_text(str(exc))
+        schema = {"schema_ok": False, "missing_tables": [], "error": message}
+        logger.error("schema_verification_error", error=message)
+
+    state["schema_ok"] = bool(schema.get("schema_ok"))
+    state["tables_found"] = int(schema.get("tables_found", 0) or 0)
+    state["missing_tables"] = list(schema.get("missing_tables", []) or [])
+    if not state["schema_ok"]:
+        state["error"] = "schema_missing"
+        detail = (
+            f"Database schema is not ready: {len(state['missing_tables'])} expected "
+            "table(s) are missing. Check that the Alembic migration ran against "
+            "SW_BACKEND_DATABASE__URL."
+        )
+        if schema.get("error"):
+            detail = f"{detail} Last error: {schema['error']}"
+        state["detail"] = detail
+
+    state["ready"] = bool(state["migration_ok"] and state["schema_ok"])
+    state["updated_at"] = datetime.utcnow().isoformat()
+    _startup_state = state
+    _last_recovery_attempt = time.monotonic()
+    return dict(state)
+
+
+async def ensure_database_ready(force_recovery: bool = False) -> dict[str, Any]:
+    """Return readiness state, retrying initialization at a bounded rate.
+
+    When the database was unreachable during startup, readiness polls retry
+    migrations at most once per interval so a temporary outage recovers
+    without a restart.
+    """
+    global _last_recovery_attempt
+    state = get_startup_state()
+    if state["ready"]:
+        return state
+    now = time.monotonic()
+    if (
+        not force_recovery
+        and state["attempted"]
+        and (now - _last_recovery_attempt) < _RECOVERY_INTERVAL_SECONDS
+    ):
+        return state
+    _last_recovery_attempt = now
+    return await initialize_database_and_verify()
 
 
 def get_environment_database_path(config) -> Path:
@@ -205,6 +413,7 @@ async def initialize_database_safe(
     existing database caused an early return, so new migration files were never
     applied to a deployment that had already been initialised once.
     """
+    global _last_migration_error
     config = get_config()
 
     db_exists = await check_database_exists()
@@ -218,6 +427,7 @@ async def initialize_database_safe(
     pending = migrations_pending(config.database.url)
 
     if db_exists and not pending and not force_migrate:
+        _last_migration_error = None
         logger.info("database_schema_current", message="Database already at Alembic head.")
         return True
 
@@ -247,9 +457,38 @@ async def verify_database_schema() -> dict:
     }
 
     if "sqlite" not in db_url:
-        # Non-SQLite databases are checked via Alembic history instead.
-        result["schema_ok"] = True
-        result["note"] = "non-sqlite-database"
+        # Inspect the live schema through SQLAlchemy so PostgreSQL (and any
+        # other non-SQLite database) is held to the same table check as SQLite.
+        try:
+            from sqlalchemy import inspect as sa_inspect
+
+            from .database import get_engine
+
+            engine = get_engine()
+            async with engine.connect() as conn:
+                existing_tables = set(
+                    await conn.run_sync(
+                        lambda sync_conn: sa_inspect(sync_conn).get_table_names()
+                    )
+                )
+            internal_tables = {"alembic_version"}
+            result["tables_found"] = len(existing_tables)
+            result["missing_tables"] = sorted(expected_tables - existing_tables)
+            result["extra_tables"] = sorted(
+                existing_tables - expected_tables - internal_tables
+            )
+            result["schema_ok"] = len(result["missing_tables"]) == 0
+            result["database"] = db_url.split(":", 1)[0]
+            logger.info(
+                "schema_verification_complete",
+                tables_found=result["tables_found"],
+                missing=len(result["missing_tables"]),
+                extra=len(result["extra_tables"]),
+            )
+        except Exception as e:
+            message = redact_text(str(e))
+            logger.error("schema_verification_error", error=message)
+            result["error"] = message
         return result
 
     db_file = _resolve_sqlite_path(db_url)
@@ -280,8 +519,9 @@ async def verify_database_schema() -> dict:
             extra=len(result["extra_tables"]),
         )
     except Exception as e:
-        logger.error("schema_verification_error", error=str(e))
-        result["error"] = str(e)
+        message = redact_text(str(e))
+        logger.error("schema_verification_error", error=message)
+        result["error"] = message
 
     return result
 

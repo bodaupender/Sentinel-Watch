@@ -1,7 +1,13 @@
 # SentinelWatch Frontend Deployment Guide
 
-**Version:** 1.0
-**Date:** 2026-11-12
+**Version:** 1.1
+**Date:** 2026-12-24
+
+> **Vercel hosting.** For the hosted Vercel frontend with the Render backend,
+> follow [RENDER_VERCEL_DEPLOYMENT.md](RENDER_VERCEL_DEPLOYMENT.md). The exact
+> variable is `VITE_API_URL` and it must contain the backend **origin only**
+> (for example `https://your-service.onrender.com`), with no `/api` suffix.
+> `frontend/vercel.json` provides SPA rewrites and security headers.
 
 ---
 
@@ -25,7 +31,8 @@ Create `.env.production` in frontend directory:
 
 ```bash
 # .env.production
-VITE_API_URL=https://api.yourdomain.com/api
+# Origin only: the app already calls /api/v1/... paths.
+VITE_API_URL=https://api.yourdomain.com
 ```
 
 ### Vite Configuration
@@ -230,37 +237,47 @@ sudo systemctl reload nginx
 
 ### Environment-Based API URL
 
-The frontend uses `VITE_API_URL` at build time:
+The frontend axios client (`src/lib/api.ts`) and the live-update SSE bridge
+use `VITE_API_URL` at build time. Every request path already starts with
+`/api/v1/...`, so the value is an origin only:
 
 ```bash
-# Development
-VITE_API_URL=http://localhost:8000/api
+# Development (relative requests are proxied to the backend by Vite)
+VITE_API_URL=http://127.0.0.1:8001
 
 # Production
-VITE_API_URL=https://api.yourdomain.com/api
+VITE_API_URL=https://api.yourdomain.com
 ```
 
-### Runtime API Configuration (Optional)
+Rules:
 
-For runtime configuration, create `public/config.js`:
+- Do not add `/api` or `/api/v1` to the value. A trailing `/api` is stripped by
+  `src/lib/apiConfig.ts` so old values do not produce `/api/api/v1/...`, but
+  the correct value is the origin.
+- Vite embeds the value at build time. Redeploy after changing it.
+- Leave it empty only when the dashboard and API share an origin through a
+  reverse proxy. On Vercel an empty value makes requests go to the Vercel
+  origin and return 404.
+- Never put secrets in a `VITE_*` variable; it is included in the browser
+  bundle.
 
-```javascript
-// public/config.js
-window.SENTINELWATCH_CONFIG = {
-  apiUrl: 'https://api.yourdomain.com/api',
-  wsUrl: 'wss://api.yourdomain.com/ws',
-};
-```
+There is no runtime `window.SENTINELWATCH_CONFIG` loader in the current code.
 
-Include in `index.html`:
-```html
-<script src="/config.js"></script>
-```
+### Vercel
 
-Then in code:
-```typescript
-const apiUrl = window.SENTINELWATCH_CONFIG?.apiUrl || import.meta.env.VITE_API_URL;
-```
+| Setting | Value |
+|---|---|
+| Root Directory | `frontend` |
+| Framework Preset | Vite |
+| Build Command | `npm run build` |
+| Output Directory | `dist` |
+| Environment Variable | `VITE_API_URL=https://<your-service>.onrender.com` |
+
+The backend `SW_BACKEND_CORS__ALLOWED_ORIGINS` must contain the exact Vercel
+origin. For the cross-site refresh cookie, the backend also needs
+`SW_BACKEND_AUTH__REFRESH_COOKIE_SAMESITE=none` and
+`SW_BACKEND_TLS__TERMINATED_BY_PROXY=true`. See
+[RENDER_VERCEL_DEPLOYMENT.md](RENDER_VERCEL_DEPLOYMENT.md).
 
 ---
 
@@ -414,7 +431,8 @@ jobs:
 | Issue | Cause | Solution |
 |-------|-------|----------|
 | Blank page on refresh | SPA routing | Add `try_files $uri $uri/ /index.html` |
-| API calls fail | CORS | Check `VITE_API_URL` and CORS config |
+| API calls fail | CORS | Check `VITE_API_URL` (origin only) and `SW_BACKEND_CORS__ALLOWED_ORIGINS` |
+| Register returns 404 | `VITE_API_URL` empty or wrong; request went to the Vercel origin | Set the Render origin and redeploy |
 | Blank page on build | Build error | Check `npm run build` output |
 | 404 on refresh | SPA routing | Nginx `try_files` config |
 | API calls blocked | CSP | Update CSP `connect-src` |

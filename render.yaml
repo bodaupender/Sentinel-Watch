@@ -1,0 +1,63 @@
+# SentinelWatch Render blueprint.
+# Apply this Blueprint from the Render Dashboard only after you review it.
+# It defines one free web service and one free PostgreSQL database in the same
+# region. Render free web services spin down after 15 minutes of idle time
+# (512 MB RAM, 750 instance hours per workspace each month). Render free
+# PostgreSQL has 1 GB storage and expires 30 days after creation. See
+# docs/deployment/RENDER_VERCEL_DEPLOYMENT.md for costs and limitations.
+
+databases:
+  - name: sentinelwatch-db
+    databaseName: sentinelwatch
+    user: sentinelwatch
+    plan: free
+    region: oregon
+    postgresMajorVersion: "16"
+
+services:
+  - type: web
+    name: sentinelwatch-backend
+    runtime: python
+    plan: free
+    region: oregon
+    rootDir: backend
+    buildCommand: pip install -e .
+    startCommand: uvicorn sentinelwatch_backend.main:create_app --factory --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      # Fully qualified Python version; matches backend/.python-version and
+      # the version used by local verification and CI.
+      - key: PYTHON_VERSION
+        value: "3.12.10"
+      - key: SW_BACKEND_SERVER__DEBUG
+        value: "false"
+      - key: SW_BACKEND_DATABASE__URL
+        fromDatabase:
+          name: sentinelwatch-db
+          property: connectionString
+      # Render generates a random secret; never commit a real value.
+      - key: SW_BACKEND_AUTH__JWT_SECRET
+        generateValue: true
+      # Set this to the exact Vercel origin, for example
+      # https://sentinelwatch.vercel.app (no trailing slash, no /api).
+      - key: SW_BACKEND_CORS__ALLOWED_ORIGINS
+        sync: false
+      # Render terminates HTTPS at its proxy, so the app marks cookies Secure
+      # and emits HSTS without local certificate files.
+      - key: SW_BACKEND_TLS__TERMINATED_BY_PROXY
+        value: "true"
+      # Cross-site Vercel dashboard and Render API need a SameSite=None cookie.
+      - key: SW_BACKEND_AUTH__REFRESH_COOKIE_SAMESITE
+        value: none
+      # Explicit opt-in for the online demonstration sign-up page. Set to
+      # "false" to disable public registration and use create-owner instead.
+      - key: SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED
+        value: "true"
+      # Logs go to stdout (Render captures them). The audit file is local and
+      # ephemeral on the free plan; ship audit entries to durable storage for
+      # real production use.
+      - key: SW_BACKEND_LOGGING__FILE
+        value: ""
+      - key: SW_BACKEND_AUDIT__FILE
+        value: logs/audit.log

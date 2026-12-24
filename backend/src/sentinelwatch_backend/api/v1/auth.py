@@ -115,16 +115,27 @@ REFRESH_COOKIE_PATH = "/api/v1/auth"
 
 def _cookie_is_secure(config) -> bool:
     """Only allow a non-Secure refresh cookie in explicit local debug mode."""
-    return bool(config.tls.enabled) or not bool(config.server.debug)
+    return (
+        bool(config.tls.enabled)
+        or bool(config.tls.terminated_by_proxy)
+        or not bool(config.server.debug)
+    )
+
+
+def _cookie_samesite(config) -> str:
+    value = getattr(config.auth, "refresh_cookie_samesite", "strict")
+    return value if value in {"strict", "lax", "none"} else "strict"
 
 
 def _set_refresh_cookie(response: Response, token: str, config) -> None:
+    samesite = _cookie_samesite(config)
     response.set_cookie(
         key=REFRESH_COOKIE_NAME,
         value=token,
         httponly=True,
-        secure=_cookie_is_secure(config),
-        samesite="strict",
+        # SameSite=None is only accepted by browsers on a Secure cookie.
+        secure=_cookie_is_secure(config) or samesite == "none",
+        samesite=samesite,
         path=REFRESH_COOKIE_PATH,
         max_age=config.auth.refresh_token_expire_days * 24 * 60 * 60,
     )
@@ -132,11 +143,12 @@ def _set_refresh_cookie(response: Response, token: str, config) -> None:
 
 def _clear_refresh_cookie(response: Response, config) -> None:
     """Expire the refresh cookie; the path must match the one used to set it."""
+    samesite = _cookie_samesite(config)
     response.delete_cookie(
         key=REFRESH_COOKIE_NAME,
         httponly=True,
-        secure=_cookie_is_secure(config),
-        samesite="strict",
+        secure=_cookie_is_secure(config) or samesite == "none",
+        samesite=samesite,
         path=REFRESH_COOKIE_PATH,
     )
 
@@ -170,10 +182,15 @@ async def register_user(
     db: AsyncSession = Depends(get_db),
 ):
     """Create a local development account with analyst access."""
-    if not get_config().server.debug:
+    config = get_config()
+    if not (config.server.debug or config.auth.self_registration_enabled):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Self-registration is disabled",
+            detail=(
+                "Self-registration is disabled. Set "
+                "SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED=true to allow sign-ups, "
+                "or create the first owner with 'sentinelwatch-backend create-owner'."
+            ),
         )
 
     username = user_data.username.strip()

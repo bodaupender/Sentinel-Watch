@@ -14,9 +14,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .config import get_config
+from . import db_init
+from .config import BackendConfig, get_config
 from .database import get_db
 from .logging import get_logger
+from .security.redaction import redact_text
 
 
 logger = get_logger(__name__)
@@ -49,8 +51,8 @@ class HealthStatus:
 class HealthChecker:
     """Performs health checks on system components."""
 
-    def __init__(self):
-        self.config = get_config()
+    def __init__(self, config: Optional[BackendConfig] = None):
+        self.config = config or get_config()
 
     async def check_database(self, db: AsyncSession) -> HealthStatus:
         """Check database connectivity."""
@@ -69,24 +71,45 @@ class HealthChecker:
                 details={"status": "connected", "driver": str(db.bind.dialect)},
             )
         except Exception as e:
-            logger.error("health_check_database_failed", error=str(e))
+            message = redact_text(str(e))
+            logger.error("health_check_database_failed", error=message)
             return HealthStatus(
                 healthy=False,
                 component="database",
-                details={"status": "disconnected", "error": str(e)},
+                details={
+                    "status": "disconnected",
+                    "detail": (
+                        "Database connection failed. Check SW_BACKEND_DATABASE__URL "
+                        "and that the database is reachable."
+                    ),
+                },
             )
 
     async def check_database_migrations(self, db: AsyncSession) -> HealthStatus:
-        """Check if database migrations are up to date."""
+        """Check that the database is at the expected Alembic head revision."""
         try:
-            # Check alembic_version table
             result = await db.execute(text("SELECT version_num FROM alembic_version"))
             version = result.scalar()
+            expected = db_init.expected_migration_head()
+            if expected and version != expected:
+                return HealthStatus(
+                    healthy=False,
+                    component="migrations",
+                    details={
+                        "status": "behind_head",
+                        "current": version,
+                        "expected": expected,
+                        "detail": (
+                            "Run 'python -m alembic upgrade head' from the backend "
+                            "directory against SW_BACKEND_DATABASE__URL."
+                        ),
+                    },
+                )
 
             return HealthStatus(
                 healthy=True,
                 component="migrations",
-                details={"status": "up_to_date", "version": version},
+                details={"status": "up_to_date", "version": version, "expected": expected},
             )
         except Exception as e:
             # Development startup creates the schema from SQLAlchemy metadata and
@@ -100,11 +123,63 @@ class HealthChecker:
                         "schema_management": "SQLAlchemy create_all (development)",
                     },
                 )
-            logger.warning("health_check_migrations_failed", error=str(e))
+            message = redact_text(str(e))
+            logger.warning("health_check_migrations_failed", error=message)
             return HealthStatus(
                 healthy=False,
                 component="migrations",
-                details={"status": "unknown", "error": str(e)},
+                details={
+                    "status": "unknown",
+                    "detail": (
+                        "The Alembic revision table is unavailable. Check that "
+                        "migrations ran against SW_BACKEND_DATABASE__URL."
+                    ),
+                },
+            )
+
+    async def check_schema(self, db: AsyncSession) -> HealthStatus:
+        """Check that every table declared by the ORM exists in the database."""
+        try:
+            from sqlalchemy import inspect as sa_inspect
+
+            from .database import Base
+
+            expected = set(Base.metadata.tables.keys())
+            conn = await db.connection()
+            existing = set(
+                await conn.run_sync(
+                    lambda sync_conn: sa_inspect(sync_conn).get_table_names()
+                )
+            )
+            missing = sorted(expected - existing)
+            details: dict[str, Any] = {
+                "status": "ready" if not missing else "tables_missing",
+                "tables_found": len(existing),
+                "missing_tables": missing,
+            }
+            if missing:
+                details["detail"] = (
+                    "Database schema is incomplete. Check that the Alembic migration "
+                    "ran against SW_BACKEND_DATABASE__URL."
+                )
+            return HealthStatus(
+                healthy=not missing,
+                component="schema",
+                details=details,
+            )
+        except Exception as e:
+            message = redact_text(str(e))
+            logger.error("health_check_schema_failed", error=message)
+            return HealthStatus(
+                healthy=False,
+                component="schema",
+                details={
+                    "status": "unknown",
+                    "detail": (
+                        "The database schema could not be inspected. Check "
+                        "database connectivity and the configured driver."
+                    ),
+                },
             )
 
     def check_config(self) -> HealthStatus:
@@ -119,8 +194,14 @@ class HealthChecker:
             if self.config.database.url.startswith("sqlite") and not self.config.server.debug:
                 issues.append("SQLite database in production")
 
-            if not self.config.tls.enabled and not self.config.server.debug:
-                issues.append("TLS disabled in production")
+            tls_available = bool(
+                self.config.tls.enabled or self.config.tls.terminated_by_proxy
+            )
+            if not tls_available and not self.config.server.debug:
+                issues.append(
+                    "TLS disabled in production (enable TLS or set tls.terminated_by_proxy "
+                    "when a trusted proxy terminates HTTPS)"
+                )
 
             healthy = len(issues) == 0
 
@@ -146,8 +227,14 @@ class HealthChecker:
         import shutil
 
         try:
-            # Check data directory
-            data_path = Path(self.config.database.url.replace("sqlite+aiosqlite:///", "")).parent
+            # Check the SQLite data directory, or the working directory for a
+            # server database (a PostgreSQL URL is not a filesystem path).
+            if "sqlite" in self.config.database.url:
+                data_path = Path(
+                    self.config.database.url.replace("sqlite+aiosqlite:///", "")
+                ).parent
+            else:
+                data_path = Path(".")
             if not data_path.exists():
                 data_path = Path(".")
 
@@ -224,11 +311,12 @@ class HealthChecker:
 _health_checker: Optional[HealthChecker] = None
 
 
-def get_health_checker() -> HealthChecker:
-    """Get global health checker instance."""
+def get_health_checker(config: Optional[BackendConfig] = None) -> HealthChecker:
+    """Get a health checker bound to the current configuration."""
     global _health_checker
-    if _health_checker is None:
-        _health_checker = HealthChecker()
+    current = config or get_config()
+    if _health_checker is None or _health_checker.config is not current:
+        _health_checker = HealthChecker(current)
     return _health_checker
 
 
@@ -252,26 +340,39 @@ async def readiness_check(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     """
     Readiness probe endpoint.
 
-    Returns 200 if the application is ready to serve traffic.
-    Checks database connectivity and configuration.
+    Returns 200 only when the application has a migrated, usable schema, a
+    reachable database and valid configuration. Returns 503 with an actionable
+    reason otherwise. If startup initialization failed, this endpoint retries
+    migrations at a bounded rate so a temporary database outage can recover.
     """
+    startup = await db_init.ensure_database_ready()
     checker = get_health_checker()
 
     # Run all checks
     checks = [
         await checker.check_database(db),
+        await checker.check_schema(db),
+        await checker.check_database_migrations(db),
         checker.check_config(),
         checker.check_disk_space(),
         checker.check_memory(),
     ]
 
-    # Overall readiness
-    all_healthy = all(check.healthy for check in checks)
+    # Overall readiness: startup migration/schema state and live checks.
+    all_healthy = bool(startup.get("ready")) and all(check.healthy for check in checks)
 
     response = {
         "status": "ready" if all_healthy else "not_ready",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "version": "0.1.0",
+        "startup": {
+            "ready": bool(startup.get("ready")),
+            "migration_ok": bool(startup.get("migration_ok")),
+            "schema_ok": bool(startup.get("schema_ok")),
+            "missing_tables": len(startup.get("missing_tables", []) or []),
+            "error": startup.get("error"),
+            "detail": startup.get("detail"),
+        },
         "checks": [check.to_dict() for check in checks],
     }
 
@@ -295,6 +396,7 @@ async def detailed_health_check(db: AsyncSession = Depends(get_db)) -> dict[str,
 
     checks = [
         await checker.check_database(db),
+        await checker.check_schema(db),
         await checker.check_database_migrations(db),
         checker.check_config(),
         checker.check_disk_space(),
