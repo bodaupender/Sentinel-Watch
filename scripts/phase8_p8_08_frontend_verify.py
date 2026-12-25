@@ -29,6 +29,8 @@ import argparse
 import asyncio
 import json
 import os
+import secrets
+from phase8_test_mail import test_code
 import re
 import shutil
 import signal
@@ -45,6 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+TEST_KEY = secrets.token_urlsafe(40)
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
 FRONTEND = ROOT / "frontend"
@@ -54,7 +57,7 @@ BACKEND_PORT = int(os.getenv("P8_08_BACKEND_PORT", "8121"))
 PROXY_PORT = int(os.getenv("P8_08_PROXY_PORT", "8120"))
 FRONTEND_PORT = int(os.getenv("P8_08_FRONTEND_PORT", "3000"))
 ANALYST = "soc.p808"
-PASSWORD = "P8-08-Analyst-Password-2026"
+PASSWORD = os.getenv("SW_P808_PASSWORD") or secrets.token_urlsafe(24)
 
 VALID_MODES = ("live", "empty", "http500", "unavailable", "unauthorized", "forbidden", "auth_expired")
 
@@ -312,7 +315,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 def backend_env(workdir: Path, database: Path) -> dict:
     env = dict(os.environ)
     env.update({
-        "PYTHONPATH": str(BACKEND / "src"),
+        "PYTHONPATH": os.pathsep.join([str(BACKEND / "src"), str(ROOT / "scripts")]),
         "SW_BACKEND_ENVIRONMENT": "test",
         "ENVIRONMENT": "test",
         "SW_BACKEND_SERVER__HOST": "127.0.0.1",
@@ -320,7 +323,9 @@ def backend_env(workdir: Path, database: Path) -> dict:
         "SW_BACKEND_SERVER__DEBUG": "true",
         "SW_BACKEND_SERVER__WORKERS": "1",
         "SW_BACKEND_DATABASE__URL": f"sqlite+aiosqlite:///{database.as_posix()}",
-        "SW_BACKEND_AUTH__JWT_SECRET": "p8-08-isolated-verification-secret",
+        "SW_BACKEND_AUTH__JWT_SECRET": TEST_KEY,
+        "SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED": "true",
+        "SW_TEST_INBOX": str(workdir),
         "SW_BACKEND_LOGGING__FILE": str(workdir / "backend-app.log"),
         "SW_BACKEND_RATE_LIMITING__ENABLED": "false",
         "SW_BACKEND_RETENTION__ENABLED": "false",
@@ -332,7 +337,7 @@ def backend_env(workdir: Path, database: Path) -> dict:
 def start_backend(workdir: Path, database: Path):
     stdout = open(workdir / "backend.stdout.log", "ab")
     process = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "sentinelwatch_backend.main:create_app",
+        [sys.executable, "-m", "uvicorn", "phase8_test_mail:create_app",
          "--factory", "--host", "127.0.0.1", "--port", str(BACKEND_PORT), "--log-level", "warning"],
         cwd=str(BACKEND), env=backend_env(workdir, database), stdout=stdout, stderr=subprocess.STDOUT,
     )
@@ -340,12 +345,13 @@ def start_backend(workdir: Path, database: Path):
 
 
 # ------------------------------------------------------------------------ seed
-def seed_http(base: str, evidence: dict) -> dict:
+def seed_http(base: str, evidence: dict, workdir: Path) -> dict:
     import httpx
 
     client = httpx.Client(base_url=base, timeout=60)
     registration = client.post("/api/v1/auth/register", json={
         "username": ANALYST, "email": "soc.p808@example.com",
+        "verification_code": test_code(client, workdir, "soc.p808@example.com"),
         "full_name": "P8-08 Analyst", "password": PASSWORD,
     })
     evidence["registration_http"] = registration.status_code
@@ -650,7 +656,7 @@ def serve() -> int:
                     "agent_id": seed_http_prev.get("agent_id"),
                     "service_id": seed_http_prev.get("service_id")}
         else:
-            seed = seed_http(f"http://127.0.0.1:{BACKEND_PORT}", seed_evidence)
+            seed = seed_http(f"http://127.0.0.1:{BACKEND_PORT}", seed_evidence, workdir)
             seed_database(database, seed, seed_evidence)
             verify_seed(f"http://127.0.0.1:{BACKEND_PORT}", seed, seed_evidence)
             (run_dir / "seed.json").write_text(json.dumps(seed_evidence, indent=2), encoding="utf-8")
@@ -667,7 +673,7 @@ def serve() -> int:
             "seeded": {key: seed[key] for key in ("organization_id", "agent_id", "service_id")},
             "alert_ids": seed_evidence.get("seed_database", {}).get("alerts", []),
             "frontend_url": f"http://127.0.0.1:{FRONTEND_PORT}",
-            "login": {"username": ANALYST, "password": PASSWORD},
+            "login": {"username": ANALYST},
             "vite_config": str(write_vite_config(run_dir)),
         })
         (run_dir / "runtime.json").write_text(json.dumps(runtime, indent=2), encoding="utf-8")

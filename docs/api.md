@@ -8,7 +8,7 @@ The SentinelWatch API provides a RESTful interface for managing Windows endpoint
 
 ## Authentication
 
-All API endpoints (except `/health` and `/api/v1/auth/login`) require authentication via JWT Bearer token.
+Protected dashboard routes require a user access token. Agents use separate enrollment and bearer credentials.
 
 ### Authentication Flow
 
@@ -72,14 +72,14 @@ Authenticate user and obtain tokens.
 **Response (200):**
 ```json
 {
-  "access_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...",
+  "access_token": "<access token>",
   "token_type": "bearer",
   "expires_in": 900
 }
 ```
 
 The refresh token is **not** included in the response body. It is set as a
-`refresh_token` cookie with `HttpOnly`, `SameSite=Strict`, `Path=/api/v1/auth`,
+`refresh_token` cookie with `HttpOnly`, `SameSite configured per deployment`, `Path=/api/v1/auth`,
 and `Secure` whenever the deployment is not in local debug mode. Browser clients
 use `credentials: 'include'` and never see the value. Non-browser clients that
 need to persist it must read the `Set-Cookie` response header.
@@ -92,14 +92,14 @@ token is rejected on every data endpoint and an access token is rejected by
 Refresh access token using refresh token with rotation and revocation.
 
 The refresh token is taken from the `refresh_token` cookie. A body
-`{"refresh_token": "..."}` is still accepted for non-browser clients. The
+`{"refresh_token": "<refresh token>"}` is still accepted for non-browser clients. The
 response has the same shape as login and rotates the cookie value; the previous
 refresh token is invalidated server-side.
 
 **Request (optional, non-browser clients):**
 ```json
 {
-  "refresh_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9..."
+  "refresh_token": "<refresh token>"
 }
 ```
 
@@ -111,8 +111,8 @@ Get current user information.
 
 ### Agent Management
 
-#### POST /api/v1/agents/register
-Register a new agent endpoint.
+#### POST /agent/v1/register
+The Windows service registers with a single-use organization token. It sends authenticated heartbeats to POST /agent/v1/heartbeat and telemetry to POST /agent/v1/telemetry. The dashboard lists authorized endpoints at GET /api/v1/agents.
 
 **Request:**
 ```json
@@ -130,7 +130,7 @@ Register a new agent endpoint.
 List all registered agents.
 
 **Query Parameters:**
-- `status`: Filter by status (online, offline, stale)
+- `status`: Filter by status (pending, online, degraded, offline, unknown)
 - `search`: Search hostname
 - `skip`: Pagination offset
 - `limit`: Page size (max 1000)
@@ -337,7 +337,7 @@ Get agent health metrics.
   "os_version": "string",
   "agent_version": "string",
   "ip_address": "string",
-  "status": "online|offline|stale|unregistered",
+  "status": "pending|online|degraded|offline|unknown",
   "last_seen": "datetime",
   "last_heartbeat": "datetime",
   "config_version": "integer",

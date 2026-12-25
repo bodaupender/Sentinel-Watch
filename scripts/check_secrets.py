@@ -25,7 +25,7 @@ BEARER_JWT_RE = re.compile(
     r"(?i)\bBearer\s+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
 )
 ASSIGNMENT_RE = re.compile(
-    r"(?i)\b(jwt_secret|client_secret|api_key|apikey|access_token|refresh_token|"
+    r"(?i)\b(sw_resend_api_key|jwt_secret|client_secret|api_key|apikey|access_token|refresh_token|"
     r"enrollment_token|signing_private_key|password|passwd)\b"
     r"\s*[:=]\s*[\"']([^\"'\s]{12,})[\"']"
 )
@@ -52,6 +52,7 @@ SKIP_SUFFIXES = {
 MAX_BYTES = 2_000_000
 
 RULES: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("resend_token", re.compile(r"\bre_[A-Za-z0-9_-]{30,}\b")),
     ("private_key_block", PRIVATE_KEY_RE),
     ("aws_access_key_id", AWS_KEY_RE),
     ("github_token", GITHUB_TOKEN_RE),
