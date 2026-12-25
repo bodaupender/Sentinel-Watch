@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Optional
 
 from .config import AgentConfig, merge_collection_config, set_config
+from .disk_queue import DiskQueue
 from .health import HealthMonitor, get_system_info
+from .single_instance import SingleInstanceLock
 from .logging import get_logger, log_shutdown, log_startup, setup_logging
 from .metrics_store import MetricsStore
 from .models import AgentHealth
@@ -44,6 +46,8 @@ from .integrity import build_integrity_monitor
 
 logger = get_logger(__name__)
 
+AGENT_VERSION = "0.1.0"
+
 
 def build_csr_pem(private_key_pem: str) -> str:
     """Build a PEM-encoded CSR from a PEM-encoded private key.
@@ -68,7 +72,16 @@ class SentinelWatchAgent:
         self.health_monitor = HealthMonitor(config, metrics_store=self.metrics_store)
         self.agent_health = AgentHealth(
             agent_id=config.agent.id or "unknown",
-            version="0.1.0",
+            version=AGENT_VERSION,
+        )
+        self._started_at = datetime.now(timezone.utc)
+        queue_directory = Path(config.batching.queue_directory)
+        if not queue_directory.is_absolute():
+            queue_directory = data_dir / queue_directory
+        self._disk_queue = DiskQueue(
+            queue_directory,
+            max_bytes=config.batching.max_queue_bytes,
+            enabled=config.batching.persistent_queue_enabled,
         )
         self._running = False
         self._tasks: list[asyncio.Task] = []
@@ -93,11 +106,15 @@ class SentinelWatchAgent:
 
     async def initialize(self) -> None:
         """Initialize agent components."""
-        logger.info("agent_initializing", version="0.1.0")
+        logger.info("agent_initializing", version=AGENT_VERSION)
 
-        # Load or create endpoint identity
+        # Load the stored identity without mutating it first. Token rotation and
+        # its error handling live in _ensure_agent_registered/_register_agent so
+        # a failed re-enrollment can restore the last working credential.
         enrollment_token = self.config.agent.enrollment_token
-        identity = self.identity_manager.get_or_create_identity(enrollment_token)
+        identity = self.identity_manager.load()
+        if identity is None:
+            identity = self.identity_manager.get_or_create_identity(enrollment_token)
 
         # Update config with stored agent_id if available
         if identity.get("agent_id"):
@@ -125,6 +142,20 @@ class SentinelWatchAgent:
         )
         await self._multi_batcher.start()
 
+        # Restore batches that were spooled during an outage or a previous run.
+        # The spool files stay on disk until the backend acknowledges them.
+        if self._disk_queue:
+            restored = 0
+            for telemetry_type, records in self._disk_queue.load_records():
+                dropped = await self._multi_batcher.restore_records(
+                    telemetry_type, records
+                )
+                restored += len(records)
+                if dropped:
+                    self.health_monitor.record_queue_overflow(dropped)
+            if restored:
+                logger.info("spooled_telemetry_restored", records=restored)
+
         # Initialize collectors
         self._collectors = {
             "process": ProcessCollector(self.config),
@@ -147,26 +178,85 @@ class SentinelWatchAgent:
         logger.info("agent_initialized", collectors=list(self._collectors.keys()))
 
     async def _ensure_agent_registered(self) -> None:
-        """Enroll (or refresh credentials for) this machine when configured."""
-        if not self.config.agent.enrollment_token:
-            identity = self.identity_manager.load()
+        """Restore stored credentials, or enroll when explicitly configured.
+
+        Normal restarts must never reset the identity file or re-enroll with an
+        already consumed one-time token. Re-enrollment happens only when no
+        usable stored credential exists or the operator configured a different
+        enrollment token.
+        """
+        configured_token = self.config.agent.enrollment_token or ""
+        identity = self.identity_manager.load()
+        has_credentials = bool(
+            identity
+            and identity.get("agent_id")
+            and identity.get("agent_token")
+            and identity.get("agent_refresh_token")
+        )
+
+        if has_credentials:
+            stored_hash = identity.get("enrollment_token_hash") or ""
+            configured_hash = (
+                self.identity_manager._hash_enrollment_token(configured_token)
+                if configured_token
+                else ""
+            )
+            explicit_new_token = bool(
+                configured_hash and stored_hash and configured_hash != stored_hash
+            )
+            if not explicit_new_token:
+                if self.identity_manager.machine_identity_changed(identity):
+                    logger.error(
+                        "identity_machine_guid_conflict",
+                        agent_id=identity.get("agent_id"),
+                        action="refusing_automatic_re_enrollment",
+                        message=(
+                            "The stored identity belongs to a different Windows "
+                            "MachineGuid (cloned VM or restored disk). Generate a "
+                            "new organization enrollment token and re-enroll "
+                            "explicitly; the existing identity was not modified."
+                        ),
+                    )
+                    raise RuntimeError(
+                        "Stored agent identity conflicts with this machine GUID. "
+                        "Generate a new enrollment token for this endpoint and "
+                        "configure it to re-enroll explicitly."
+                    )
+                if self._activate_stored_credentials(identity):
+                    logger.info(
+                        "agent_identity_restored", agent_id=identity.get("agent_id")
+                    )
+                    # Stored credentials prove enrollment is complete. Remove a
+                    # consumed token left in an older config by an upgrade.
+                    self._scrub_configured_enrollment_token()
+                    return
+
+        if not configured_token:
             if self._activate_stored_credentials(identity):
                 return
             logger.warning("agent_not_configured", message="Enrollment token missing")
             return
 
-        # Check if re-enrollment is needed
-        needs_re_enroll, reason = self.identity_manager.needs_re_enrollment()
-        if needs_re_enroll:
-            logger.info("re_enrollment_required", reason=reason)
-            # Reset identity to trigger fresh registration
-            self.identity_manager.reset_identity()
-            # Create new identity
-            identity = self.identity_manager.get_or_create_identity(self.config.agent.enrollment_token)
-            if identity.get("private_key_pem"):
-                self.config.agent.private_key_pem = identity["private_key_pem"]
-
+        # No usable stored credential, or an explicit new token was configured.
         await self._register_agent()
+
+    def _scrub_configured_enrollment_token(self) -> None:
+        """Clear and remove a consumed one-time token from the config file."""
+        agent_cfg = getattr(self.config, "agent", None)
+        if agent_cfg is None or not getattr(agent_cfg, "enrollment_token", ""):
+            return
+        agent_cfg.enrollment_token = ""
+        scrub = getattr(self.config, "scrub_enrollment_token", None)
+        if not callable(scrub):
+            return
+        try:
+            if scrub():
+                logger.info("enrollment_token_scrubbed_from_config")
+        except Exception as scrub_exc:
+            logger.warning(
+                "enrollment_token_scrub_failed",
+                error_type=type(scrub_exc).__name__,
+            )
 
     def _activate_stored_credentials(self, identity: Optional[dict]) -> bool:
         """Restore a previously enrolled endpoint without retaining its one-time token."""
@@ -196,8 +286,29 @@ class SentinelWatchAgent:
         await self._register_agent(force=True)
         return bool(self._http_client and self._http_client.has_agent_credentials)
 
+    def _restore_previous_identity(self, previous_identity: Optional[dict]) -> None:
+        """Restore the last working identity after a failed re-enrollment attempt."""
+        if not previous_identity or not previous_identity.get("agent_id"):
+            return
+        if not previous_identity.get("agent_token"):
+            return
+        try:
+            if self.identity_manager.save(dict(previous_identity)):
+                logger.warning(
+                    "previous_identity_restored",
+                    agent_id=previous_identity.get("agent_id"),
+                )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.error("identity_restore_failed", error=str(exc))
+
     async def _register_agent(self, force: bool = False) -> None:
         """Register agent with backend and store certificate."""
+        previous_identity = None
+        try:
+            previous_identity = self.identity_manager.load()
+        except Exception as exc:
+            logger.error("identity_unreadable", error=str(exc))
+            return
         try:
             # Get or create identity
             identity = self.identity_manager.get_or_create_identity(self.config.agent.enrollment_token)
@@ -232,12 +343,13 @@ class SentinelWatchAgent:
                     machine_guid=machine_guid,
                     hostname=hostname,
                     os_version=os_version,
-                    agent_version="0.1.0",
+                    agent_version=AGENT_VERSION,
                     csr_pem=csr_pem,
                 )
 
                 if error:
                     logger.error("agent_registration_failed", error=error.error_message)
+                    self._restore_previous_identity(previous_identity)
                     return
 
                 if response:
@@ -246,11 +358,13 @@ class SentinelWatchAgent:
                     agent_refresh_token = response.get("agent_refresh_token")
                     if not agent_id or not agent_token or not agent_refresh_token:
                         logger.error("agent_registration_failed", error="Backend response omitted agent credentials")
+                        self._restore_previous_identity(previous_identity)
                         return
 
                     # Update identity with new agent_id
                     if not self.identity_manager.update_agent_token(agent_id, agent_token, agent_refresh_token):
                         logger.error("agent_credential_persistence_failed", agent_id=agent_id)
+                        self._restore_previous_identity(previous_identity)
                         return
 
                     # Update config
@@ -267,11 +381,16 @@ class SentinelWatchAgent:
                         response.get("config_signature"),
                     )
                     logger.info("agent_registered", agent_id=agent_id)
+                    # Enrollment is confirmed and per-agent credentials are on
+                    # disk. Remove the one-time organization token so it does
+                    # not remain in the service configuration file.
+                    self._scrub_configured_enrollment_token()
                     if response.get("config_version"):
                         logger.info("agent_config_received", version=response["config_version"])
 
         except Exception as e:
             logger.error("agent_registration_failed", error=str(e))
+            self._restore_previous_identity(previous_identity)
 
     def _get_machine_guid(self) -> str:
         """Get Windows machine GUID."""
@@ -329,6 +448,34 @@ class SentinelWatchAgent:
                 )()
                 await asyncio.sleep(min(2.0, 0.2 + max(0.0, saturation)))
 
+        # Stage event-log checkpoints as acknowledgement barriers. The durable
+        # bookmark advances only after the backend returns 2xx for every emitted
+        # record (see _send_batch), so a crash or failed delivery re-reads the
+        # records on the next poll; backend idempotency removes duplicates. If
+        # the bounded in-memory batcher dropped records, rewind the cursor so
+        # the next poll reads them again instead of checkpointing past them.
+        collector = self._collectors.get(collector_name)
+        if collector_name == "eventlog" and dropped_total:
+            discard = getattr(collector, "discard_pending_checkpoints", None)
+            if callable(discard):
+                discard()
+                logger.warning(
+                    "checkpoint_discarded_after_queue_overflow",
+                    collector=collector_name,
+                    dropped_records=dropped_total,
+                )
+        else:
+            commit_checkpoints = getattr(collector, "commit_checkpoints", None)
+            if callable(commit_checkpoints):
+                try:
+                    commit_checkpoints()
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.warning(
+                        "checkpoint_commit_failed",
+                        collector=collector_name,
+                        error=str(exc),
+                    )
+
         # Log collection summary
         if result.record_count > 0 or result.errors:
             logger.info(
@@ -344,7 +491,7 @@ class SentinelWatchAgent:
 
     async def start(self) -> None:
         """Start the agent."""
-        logger.info("agent_starting", version="0.1.0")
+        logger.info("agent_starting", version=AGENT_VERSION)
         self._running = True
 
         # Log system info
@@ -436,12 +583,18 @@ class SentinelWatchAgent:
                 metrics = self.health_monitor.collect()
                 logger.info("health_metrics", **metrics.to_dict())
 
-                # Update agent health
-                self.agent_health.cpu_percent = metrics.cpu_percent
-                self.agent_health.memory_bytes = int(metrics.memory_mb * 1024 * 1024)
-                self.agent_health.memory_percent = metrics.memory_percent
-                self.agent_health.disk_usage_bytes = int((100 - metrics.disk_free_gb / metrics.disk_total_gb * 100) * 1024 * 1024 * 1024)
-                self.agent_health.disk_usage_percent = 100 - metrics.disk_free_gb / metrics.disk_total_gb * 100 if metrics.disk_total_gb > 0 else 0
+                # Update agent health. CPU and memory describe this agent
+                # process, not the whole host, so dashboard health reflects
+                # the agent's own resource footprint.
+                self.agent_health.cpu_percent = metrics.agent_cpu_percent
+                self.agent_health.memory_bytes = int(metrics.agent_memory_mb * 1024 * 1024)
+                self.agent_health.memory_percent = metrics.agent_memory_percent
+                self.agent_health.disk_usage_percent = metrics.disk_percent
+                self.agent_health.disk_usage_bytes = int(
+                    (metrics.disk_percent / 100.0)
+                    * metrics.disk_total_gb
+                    * (1024 ** 3)
+                )
                 self.agent_health.uptime_seconds = metrics.uptime_seconds
                 self._sync_transport_counters()
                 self.agent_health.last_heartbeat_at = metrics.last_heartbeat
@@ -634,6 +787,7 @@ class SentinelWatchAgent:
         if not self._http_client or not self._multi_batcher:
             return False
 
+        batch_agent_id = getattr(batch, "agent_id", None) or self.config.agent.id
         self.health_monitor.record_batch_attempt()
         response, error = await self._http_client.send_telemetry_batch(batch)
 
@@ -644,6 +798,8 @@ class SentinelWatchAgent:
                 error=error.error_message,
                 records=len(batch.records),
             )
+            if self._disk_queue:
+                self._disk_queue.store(telemetry_type, batch_agent_id, batch.records)
             dropped = await self._multi_batcher.requeue(telemetry_type, batch)
             self.health_monitor.record_batch_failed(len(batch.records), retry=True)
             if dropped:
@@ -676,6 +832,13 @@ class SentinelWatchAgent:
             rejected=rejected,
             duplicates=duplicates,
         )
+        if self._disk_queue:
+            self._disk_queue.acknowledge(telemetry_type, batch_agent_id, batch.records)
+        if telemetry_type == "eventlog":
+            eventlog_collector = self._collectors.get("eventlog")
+            acknowledge = getattr(eventlog_collector, "acknowledge_records", None)
+            if callable(acknowledge):
+                acknowledge(batch.records)
         self.agent_health.last_heartbeat_at = datetime.now(timezone.utc)
         self._sync_transport_counters()
         return True
@@ -780,7 +943,43 @@ class SentinelWatchAgent:
     def _heartbeat_payload(self) -> dict:
         """Build the heartbeat health payload, including real batch counters."""
         self._sync_transport_counters()
+        now = datetime.now(timezone.utc)
+        boot_time = None
+        try:
+            import psutil
+            boot_time = datetime.fromtimestamp(psutil.boot_time(), tz=timezone.utc)
+        except Exception:  # pragma: no cover - platform dependent
+            boot_time = None
+        eventlog_collector = self._collectors.get("eventlog")
+        eventlog_status = (
+            eventlog_collector.channel_status()
+            if eventlog_collector is not None
+            and callable(getattr(eventlog_collector, "channel_status", None))
+            else {}
+        )
+        queue_stats = (
+            self._disk_queue.stats() if self._disk_queue is not None else {"enabled": False}
+        )
+        collector_degraded = any(
+            stats.consecutive_errors > 0
+            or stats.status.value in ("degraded", "unhealthy")
+            for stats in self.agent_health.collectors.values()
+        )
+        degraded = bool(
+            collector_degraded
+            or queue_stats.get("dropped_records")
+            or queue_stats.get("last_error")
+        )
         return {
+            "degraded": degraded,
+            "agent_version": AGENT_VERSION,
+            "started_at": self._started_at.isoformat(),
+            "boot_time": boot_time.isoformat() if boot_time else None,
+            "endpoint_uptime_seconds": (
+                max(0.0, (now - boot_time).total_seconds()) if boot_time else None
+            ),
+            "persistent_queue": queue_stats,
+            "eventlog_channels": eventlog_status,
             "cpu_percent": self.agent_health.cpu_percent,
             "memory_mb": self.agent_health.memory_bytes / (1024 * 1024),
             "memory_percent": self.agent_health.memory_percent,
@@ -815,7 +1014,7 @@ class SentinelWatchAgent:
                     response, error = await self._http_client.send_heartbeat(
                         agent_id=self.config.agent.id,
                         health_data=self._heartbeat_payload(),
-                        version="0.1.0",
+                        version=AGENT_VERSION,
                     )
 
                     if error:
@@ -858,7 +1057,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version",
         action="version",
-        version="%(prog)s 0.1.0",
+        version=f"%(prog)s {AGENT_VERSION}",
     )
 
     subparsers = parser.add_subparsers(dest="command", help="Commands")
@@ -867,20 +1066,23 @@ def create_argument_parser() -> argparse.ArgumentParser:
     install_parser = subparsers.add_parser("install", help="Install as Windows service")
     install_parser.add_argument("--name", help="Service name")
 
-    # Uninstall service command
-    subparsers.add_parser("uninstall", help="Uninstall Windows service")
+    # Uninstall/remove service commands
+    subparsers.add_parser("uninstall", help="Uninstall Windows service (keeps endpoint data)")
+    subparsers.add_parser("remove", help="Alias for uninstall")
 
-    # Start service command
+    # Start/stop/restart/status service commands
     subparsers.add_parser("start", help="Start Windows service")
-
-    # Stop service command
     subparsers.add_parser("stop", help="Stop Windows service")
+    subparsers.add_parser("restart", help="Restart Windows service")
+    subparsers.add_parser("status", help="Show Windows service status")
+    subparsers.add_parser("repair", help="Repair service configuration and restart")
 
     return parser
 
 
 async def run_agent(config_path: Optional[Path] = None) -> int:
     """Run the agent with the given configuration."""
+    lock: Optional[SingleInstanceLock] = None
     try:
         # Load configuration
         config = AgentConfig.load(config_path)
@@ -889,6 +1091,17 @@ async def run_agent(config_path: Optional[Path] = None) -> int:
         # Setup logging
         setup_logging(config)
         log_startup(config)
+
+        # Only one agent process may run per endpoint. The Windows kernel
+        # releases the mutex automatically if the process crashes.
+        lock = SingleInstanceLock(config.service_install.name)
+        if not lock.acquire():
+            logger.error(
+                "agent_already_running",
+                service_name=config.service_install.name,
+                message="Another SentinelWatch agent instance is already running",
+            )
+            return 2
 
         # Validate configuration
         if config_path:
@@ -906,6 +1119,8 @@ async def run_agent(config_path: Optional[Path] = None) -> int:
         logger.error("agent_failed", error=str(e))
         return 1
     finally:
+        if lock is not None:
+            lock.release()
         log_shutdown()
 
 
@@ -927,7 +1142,16 @@ def main() -> int:
             return 1
 
     # Handle service commands
-    if args.command in ("install", "uninstall", "start", "stop"):
+    if args.command in (
+        "install",
+        "uninstall",
+        "remove",
+        "start",
+        "stop",
+        "restart",
+        "status",
+        "repair",
+    ):
         try:
             config = AgentConfig.load(args.config)
             from .windows_service import run_service_command

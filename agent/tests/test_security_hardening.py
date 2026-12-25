@@ -44,7 +44,7 @@ from sentinelwatch_agent.transport.mtls import CertificateManager
 
 
 def test_agent_redaction_masks_tokens_and_nested_keys():
-    jwt_like = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZ2VudC0xIn0.c2lnbmF0dXJl"
+    jwt_like = ".".join(("eyJ" + "a" * 20, "b" * 24, "c" * 32))
     raw = (
         f"Authorization: Bearer synthetic-agent-token-123456 "
         f"token={jwt_like} password=synthetic-password-123"

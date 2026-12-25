@@ -498,6 +498,22 @@ class MultiTelemetryBatcher:
             return len(batch.records)
         return await batcher.requeue(batch.records)
 
+    async def restore_records(self, telemetry_type: str, records: list) -> int:
+        """Restore previously spooled records, preserving their sequences.
+
+        Sequence numbers are not reassigned: the backend uses them (together
+        with ``collected_at``) for ingestion idempotency, so a spooled retry
+        after a restart must carry the same identity as the original batch.
+        """
+
+        batcher = self._batchers.get(telemetry_type)
+        if batcher is None:
+            self.logger.error(
+                "cannot_restore_unknown_telemetry_type", telemetry_type=telemetry_type
+            )
+            return len(records)
+        return await batcher.requeue(records)
+
     def get_all_stats(self) -> Dict[str, BatcherStats]:
         """Get statistics for all batchers."""
 
