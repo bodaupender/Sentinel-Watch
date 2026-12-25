@@ -5,6 +5,7 @@ Loads configuration from YAML file with environment variable overrides.
 All environment variables use prefix: SW_AGENT_
 """
 
+import os
 from pathlib import Path
 from typing import Any, Optional
 
@@ -142,6 +143,13 @@ class BatchingConfig(BaseModel):
     max_pending_records: int = Field(default=10000, ge=100, le=1000000)
     max_pending_bytes: int = Field(default=32 * 1024 * 1024, ge=1024 * 1024)
     backpressure_threshold: float = Field(default=0.8, ge=0.1, le=1.0)
+    # Failed batches are spooled to this directory so telemetry survives an
+    # agent restart or a long backend outage. The spool is bounded by
+    # ``max_queue_bytes``; oldest spooled batches are removed first and every
+    # removed record is counted in health metrics.
+    persistent_queue_enabled: bool = True
+    queue_directory: str = "queue"
+    max_queue_bytes: int = Field(default=256 * 1024 * 1024, ge=1024 * 1024)
     # WP-08 (SW-008): wire compression is not implemented. The HTTP transport
     # sends uncompressed JSON with no Content-Encoding, and the backend has no
     # request decompression path, so the old `compress: true` default advertised
@@ -175,8 +183,26 @@ class EventLogConfig(BaseModel):
     """Event log collection configuration."""
 
     channels: list[str] = Field(default_factory=lambda: ["Security", "System", "Application"])
-    event_ids: list[int] = Field(default_factory=lambda: [4688, 4689, 7045, 7036, 4698, 4699, 4700, 4701, 4702])
+    # Channels collected when the host provides them. A missing or disabled
+    # optional channel is reported as unavailable, not as a collector error.
+    optional_channels: list[str] = Field(default_factory=lambda: [
+        "Microsoft-Windows-PowerShell/Operational",
+        "Microsoft-Windows-Sysmon/Operational",
+        "Microsoft-Windows-Windows Defender/Operational",
+        "Microsoft-Windows-TaskScheduler/Operational",
+    ])
+    event_ids: list[int] = Field(default_factory=lambda: [
+        1102, 4103, 4104, 4624, 4625, 4648, 4672, 4688, 4689, 4697, 4698,
+        4699, 4700, 4701, 4702, 4720, 4728, 4732, 4740, 7045, 7036,
+    ])
     max_events_per_poll: int = 1000
+    # On a fresh host (no bookmark) collect at most this many hours of
+    # historical events. ``0`` starts at the newest event and waits for new
+    # activity. Historical records are marked as backfill in ``extracted``.
+    initial_backfill_hours: int = Field(default=1, ge=0, le=168)
+    # Upper bound for records inspected in one poll, including records whose
+    # event ID is not configured. Keeps one noisy channel from starving others.
+    max_scan_per_poll: int = Field(default=5000, ge=100, le=200000)
     bookmark_file: str = "data/eventlog_bookmarks.json"
 
 
@@ -281,13 +307,30 @@ class ServiceInstallConfig(BaseModel):
     start_type: str = "auto"
     account: str = "LocalSystem"
     dependencies: str = ""
+    # Milliseconds SCM waits before each restart attempt after an unexpected
+    # exit. The default backs off 10s, 30s then 2min; SCM never reboots the host.
+    failure_restart_delays_ms: list[int] = Field(
+        default_factory=lambda: [10000, 30000, 120000]
+    )
+    failure_reset_seconds: int = Field(default=86400, ge=60, le=604800)
 
     @field_validator("start_type")
     @classmethod
     def validate_start_type(cls, v: str) -> str:
-        if v.lower() not in {"auto", "manual", "disabled"}:
-            raise ValueError("start_type must be 'auto', 'manual', or 'disabled'")
+        if v.lower() not in {"auto", "delayed_auto", "manual", "disabled"}:
+            raise ValueError(
+                "start_type must be 'auto', 'delayed_auto', 'manual', or 'disabled'"
+            )
         return v.lower()
+
+    @field_validator("failure_restart_delays_ms")
+    @classmethod
+    def validate_failure_delays(cls, v: list[int]) -> list[int]:
+        if not v or len(v) > 5:
+            raise ValueError("failure_restart_delays_ms must contain 1 to 5 values")
+        if any(isinstance(item, bool) or not 1000 <= int(item) <= 86400000 for item in v):
+            raise ValueError("failure restart delays must be 1000 to 86400000 milliseconds")
+        return [int(item) for item in v]
 
 
 class FeatureFlagsConfig(BaseModel):
@@ -359,6 +402,35 @@ class AgentConfig(BaseSettings):
                 return cls.load_from_file(default_path)
         # No config file found, use defaults + env vars
         return cls()
+
+    def scrub_enrollment_token(self) -> bool:
+        """Remove the one-time enrollment token from the YAML config file.
+
+        Called only after the backend confirmed enrollment and the per-agent
+        credentials were persisted. Returns True when a file was rewritten.
+        """
+        path = self._source_path
+        if path is None or not path.exists():
+            return False
+        yaml_loader = YAML()
+        yaml_loader.preserve_quotes = True
+        with path.open("r", encoding="utf-8") as handle:
+            data = yaml_loader.load(handle) or {}
+        agent_data = data.get("agent") if isinstance(data, dict) else None
+        if not isinstance(agent_data, dict) or not agent_data.get("enrollment_token"):
+            return False
+        agent_data["enrollment_token"] = ""
+        temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        with temp.open("w", encoding="utf-8") as handle:
+            yaml_loader.dump(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(temp, 0o600)
+        except OSError:
+            pass
+        os.replace(temp, path)
+        return True
 
     def get_data_dir(self) -> Path:
         """Get absolute data directory path."""

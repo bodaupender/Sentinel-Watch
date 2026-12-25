@@ -307,12 +307,10 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
                     except (psutil.AccessDenied, psutil.NoSuchProcess):
                         pass
 
-                # Integrity level (Windows only). Full security-descriptor
-                # parsing is not implemented, so report the documented default.
-                import platform
+                # Integrity level is not parsed from the process token yet.
+                # Leave it unknown instead of claiming every process has the
+                # same fabricated level.
                 integrity_level = None
-                if platform.system() == "Windows":
-                    integrity_level = "Medium"
 
                 # Capture observation time before collecting detailed info
                 observed_at = datetime.now(timezone.utc)
@@ -400,12 +398,10 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
     async def _get_signature_info(self, file_path: str) -> Optional[ProcessSignatureInfo]:
         """Get digital signature information for a file (Windows)."""
         try:
-            # Use winvertrust or similar for proper signature verification
-            # For now, return basic info
-            return ProcessSignatureInfo(
-                is_signed=False,
-                verification_error="Signature verification not fully implemented",
-            )
+            # Signature verification is not implemented yet. Return no
+            # signature object so rules treat the signature as unknown instead
+            # of falsely reporting every executable as unsigned.
+            return None
         except Exception as e:
             self.logger.debug("signature_check_failed", path=file_path, error=str(e))
             return None

@@ -187,18 +187,34 @@ class EndpointIdentity:
                 identity.pop("agent_refresh_token", None)
                 self.save(identity)
 
-            # Validate fingerprint hasn't changed unexpectedly
+            # Validate fingerprint hasn't changed unexpectedly. A changed
+            # MachineGuid means the identity file was copied to another
+            # machine (cloned VM). Keep the recorded fingerprint as evidence
+            # and let the agent refuse to run with a conflicting identity
+            # instead of silently claiming a new machine identity.
             current_fingerprint = self.generate_machine_fingerprint()
-            if identity["fingerprint"] != current_fingerprint:
-                logger.warning(
-                    "fingerprint_changed",
-                    old_fingerprint=identity["fingerprint"],
-                    new_fingerprint=current_fingerprint,
-                )
-                # Could trigger re-enrollment workflow here
-                identity["fingerprint"] = current_fingerprint
-                identity["identity_hash"] = self.compute_identity_hash(current_fingerprint)
-                self.save(identity)
+            if identity.get("fingerprint") != current_fingerprint:
+                stored_fingerprint = identity.get("fingerprint") or {}
+                old_guid = stored_fingerprint.get("machine_guid")
+                new_guid = current_fingerprint.get("machine_guid")
+                if old_guid and new_guid and old_guid != new_guid and new_guid != "unknown":
+                    logger.warning(
+                        "machine_guid_changed_identity_preserved",
+                        stored_machine_guid=old_guid,
+                        current_machine_guid=new_guid,
+                    )
+                else:
+                    # Hostname or OS build drift on the same machine is not a
+                    # new endpoint: refresh the descriptive fingerprint while
+                    # keeping the enrolled credential and agent ID.
+                    logger.info(
+                        "fingerprint_refreshed",
+                        old_fingerprint=stored_fingerprint,
+                        new_fingerprint=current_fingerprint,
+                    )
+                    identity["fingerprint"] = current_fingerprint
+                    identity["identity_hash"] = self.compute_identity_hash(current_fingerprint)
+                    self.save(identity)
 
         return identity
 
@@ -240,18 +256,31 @@ class EndpointIdentity:
             raise RuntimeError("Windows DPAPI is required to persist agent credentials")
         import win32crypt
 
-        protected = win32crypt.CryptProtectData(secret.encode("utf-8"), "SentinelWatch agent identity")
-        return "dpapi:" + base64.b64encode(protected).decode("ascii")
+        # Machine scope keeps the identity readable if the service account is
+        # migrated between LocalSystem, LocalService and NetworkService. The
+        # identity directory ACL still denies ordinary users.
+        protected = win32crypt.CryptProtectData(
+            secret.encode("utf-8"), "SentinelWatch agent identity", None, None, None, 0x4
+        )
+        return "dpapi-machine:" + base64.b64encode(protected).decode("ascii")
 
     @staticmethod
     def _unprotect_secret(value: str) -> str:
-        if not value.startswith("dpapi:") or os.name != "nt":
+        if os.name != "nt":
             raise RuntimeError("Agent credential is protected for a different platform or format")
         import win32crypt
 
-        protected = base64.b64decode(value.removeprefix("dpapi:"), validate=True)
-        _, cleartext = win32crypt.CryptUnprotectData(protected, None, None, None, 0)
-        return cleartext.decode("utf-8")
+        if value.startswith("dpapi-machine:"):
+            protected = base64.b64decode(value.removeprefix("dpapi-machine:"), validate=True)
+            _, cleartext = win32crypt.CryptUnprotectData(protected, None, None, None, 0)
+            return cleartext.decode("utf-8")
+        if value.startswith("dpapi:"):
+            # Backward compatibility for identities saved by earlier releases
+            # with the default user scope.
+            protected = base64.b64decode(value.removeprefix("dpapi:"), validate=True)
+            _, cleartext = win32crypt.CryptUnprotectData(protected, None, None, None, 0)
+            return cleartext.decode("utf-8")
+        raise RuntimeError("Agent credential is protected for a different platform or format")
 
     def get_agent_id(self) -> Optional[str]:
         """Get stored agent ID."""
@@ -290,6 +319,24 @@ class EndpointIdentity:
             return True, "fingerprint_mismatch"
 
         return False, "valid"
+
+    def machine_identity_changed(self, identity: Optional[dict]) -> bool:
+        """Whether a stored identity was created on a different Windows machine.
+
+        Only a different non-empty MachineGuid counts. Hostname, OS build and
+        hardware detail changes on the same installation are not identity
+        conflicts.
+        """
+        if not identity:
+            return False
+        stored = (identity.get("fingerprint") or {}).get("machine_guid")
+        current = self._get_machine_guid()
+        return bool(
+            stored
+            and current
+            and current != "unknown"
+            and stored != current
+        )
 
     def reset_identity(self) -> bool:
         """Reset identity (for re-enrollment workflow)."""

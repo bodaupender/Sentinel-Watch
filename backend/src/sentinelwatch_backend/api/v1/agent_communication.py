@@ -20,11 +20,15 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Header
 from pydantic import BaseModel, Field
-from sqlalchemy import DateTime, and_, case, cast, func, or_, select, update
+from sqlalchemy import DateTime, and_, case, cast, or_, select, update
 
 from ...database import get_db
 from ...models import Agent, AgentCredential, EnrollmentToken, EnrollmentTokenStatus, ProcessTelemetry, ServiceTelemetry, StartupInventory, EventLogEntry
-from ...models.agent_status import AgentStatus
+from ...models.agent_status import (
+    AgentStatus,
+    STALE_THRESHOLD_SECONDS,
+    normalize_agent_status,
+)
 from ...models.audit import AuditActorType
 from ...config import get_config
 from ...auth import decode_token, create_access_token
@@ -33,6 +37,7 @@ from ...logging import get_logger, audit_log
 from ...realtime import publish_organization_update
 from ...security.audit import record_audit_event
 from ...security.agent_integrity import evaluate_integrity_report, raise_integrity_alerts
+from ...notifications.service import notify_endpoint_event, notify_new_alerts
 from ...security.config_signing import sign_config as _sign_config, sign_config_ed25519
 from ...security.evidence_integrity import compute_evidence_hash
 from ...security.mtls import enforce_agent_certificate
@@ -208,8 +213,11 @@ def _record_to_telemetry_dict(
         canon = {
             "source": "eventlog",
             "event_log_event_id": base.get("event_id"),
+            "event_log_record_id": base.get("record_id"),
             "event_log_source": base.get("source"),
+            "event_log_level": base.get("level"),
             "event_log_message": base.get("message"),
+            "event_timestamp": base.get("event_timestamp"),
             "sequence": base.get("sequence"),
             "extracted": extracted,
         }
@@ -640,9 +648,11 @@ async def register_agent(
         existing.deleted_at = None
         existing.credential_version += 1
         existing.last_seen = datetime.now(timezone.utc)
-        existing.last_heartbeat = datetime.now(timezone.utc)
+        # Enrollment is not proof of liveness. The endpoint becomes online only
+        # after the first authenticated heartbeat with the new credential.
+        existing.last_heartbeat = None
         existing.enrolled_at = datetime.now(timezone.utc)
-        existing.status = AgentStatus.ONLINE.value
+        existing.status = AgentStatus.PENDING.value
         refresh_token = await _rotate_agent_refresh_token(db, existing)
         if enrollment:
             await _consume_enrollment_token(db, enrollment, existing.id)
@@ -708,9 +718,9 @@ async def register_agent(
         ip_address=client_ip,
         last_seen_ip=client_ip,
         tags=request.tags,
-        status=AgentStatus.ONLINE.value,
+        status=AgentStatus.PENDING.value,
         last_seen=datetime.now(timezone.utc),
-        last_heartbeat=datetime.now(timezone.utc),
+        last_heartbeat=None,
     )
 
     db.add(agent)
@@ -787,11 +797,75 @@ async def agent_heartbeat(
         )
     enforce_agent_certificate(http_request, agent)
 
-    # Update agent status. The heartbeat is the authoritative liveness signal,
-    # so it always writes the canonical lowercase value.
-    agent.last_seen = datetime.now(timezone.utc)
-    agent.last_heartbeat = datetime.now(timezone.utc)
-    agent.status = AgentStatus.ONLINE.value
+    # Update agent status. The authenticated heartbeat is the authoritative
+    # liveness signal: only this path can mark an endpoint online.
+    now = datetime.now(timezone.utc)
+    previous_status = normalize_agent_status(getattr(agent, "status", None))
+    previous_heartbeat = agent.last_heartbeat
+    if previous_heartbeat is not None and previous_heartbeat.tzinfo is None:
+        previous_heartbeat = previous_heartbeat.replace(tzinfo=timezone.utc)
+    agent.last_seen = now
+    agent.last_heartbeat = now
+    health_payload = request.health if isinstance(request.health, dict) else {}
+    degraded = bool(health_payload.get("degraded")) or bool(
+        health_payload.get("persistent_queue", {}).get("dropped_records")
+        if isinstance(health_payload.get("persistent_queue"), dict)
+        else False
+    )
+    agent.status = AgentStatus.DEGRADED.value if degraded else AgentStatus.ONLINE.value
+    stale_recovery = bool(
+        previous_heartbeat is not None
+        and (now - previous_heartbeat).total_seconds() > STALE_THRESHOLD_SECONDS
+    )
+    if previous_status in (AgentStatus.OFFLINE.value, AgentStatus.DEGRADED.value) or stale_recovery:
+        logger.info(
+            "agent_connectivity_restored",
+            agent_id=agent.id,
+            previous_status=previous_status,
+            status=agent.status,
+        )
+    if (previous_status == AgentStatus.OFFLINE.value or stale_recovery) and not degraded:
+        await notify_endpoint_event(
+            db,
+            agent=agent,
+            kind="endpoint_recovered",
+            severity="info",
+            message=f"Endpoint {agent.hostname} is sending authenticated heartbeats again.",
+            event_key=now.strftime("%Y-%m-%dT%H:%M"),
+        )
+    if degraded and previous_status != AgentStatus.DEGRADED.value:
+        await notify_endpoint_event(
+            db,
+            agent=agent,
+            kind="agent_health_degraded",
+            severity="high",
+            message=f"Agent on {agent.hostname} reported degraded health or a dropped telemetry queue.",
+            event_key=now.strftime("%Y-%m-%dT%H:%M"),
+        )
+    collectors = health_payload.get("collectors")
+    failed_collectors: list[str] = []
+    if isinstance(collectors, dict):
+        for name, state in collectors.items():
+            if isinstance(state, dict) and str(state.get("status", "")).lower() in {"failed", "error", "degraded"}:
+                failed_collectors.append(str(name))
+            elif isinstance(state, str) and state.lower() in {"failed", "error", "degraded"}:
+                failed_collectors.append(str(name))
+    elif isinstance(collectors, list):
+        for item in collectors:
+            if isinstance(item, dict) and str(item.get("status", "")).lower() in {"failed", "error", "degraded"}:
+                failed_collectors.append(str(item.get("name") or item.get("collector") or "unknown"))
+    if failed_collectors:
+        await notify_endpoint_event(
+            db,
+            agent=agent,
+            kind="collector_failure",
+            severity="high",
+            message=(
+                f"Telemetry collectors on {agent.hostname} reported failures: "
+                f"{', '.join(sorted(set(failed_collectors))[:10])}."
+            ),
+            event_key=now.strftime("%Y-%m-%dT%H"),
+        )
     client_ip = http_request.client.host if http_request.client else None
     if client_ip:
         agent.ip_address = client_ip
@@ -1151,13 +1225,38 @@ async def submit_telemetry(
                     )
                     continue
 
-                # Stable dedup key that includes the entity (pid/name/sequence) so two
-                # *different* processes triggering the same rule do NOT suppress each other.
-                entity_id = (
-                    telemetry_dict.get("process_pid")
-                    or telemetry_dict.get("service_name")
-                    or telemetry_dict.get("sequence")
-                )
+                # Stable entity identity: process restarts (new PID) and replayed
+                # Event Log records must aggregate onto the same alert. Two distinct
+                # service names or executable paths still get different keys.
+                if request.telemetry_type == "process":
+                    # Distinct PIDs stay distinct executions; repeats of the same
+                    # running process aggregate onto its existing alert.
+                    entity_id = "|".join(
+                        str(part or "").lower()
+                        for part in (
+                            telemetry_dict.get("process_pid"),
+                            telemetry_dict.get("process_name"),
+                            telemetry_dict.get("process_exe"),
+                            telemetry_dict.get("process_username"),
+                        )
+                    ).strip("|") or f"seq:{telemetry_dict.get('sequence')}"
+                elif request.telemetry_type == "eventlog":
+                    entity_id = f"{telemetry_dict.get('event_log_source') or 'event'}:{telemetry_dict.get('event_log_record_id') or telemetry_dict.get('event_log_event_id') or telemetry_dict.get('sequence')}"
+                elif request.telemetry_type == "startup":
+                    entity_id = "|".join(
+                        str(part or "").lower()
+                        for part in (
+                            telemetry_dict.get("startup_source"),
+                            telemetry_dict.get("startup_name"),
+                            telemetry_dict.get("startup_command") or telemetry_dict.get("startup_executable_path"),
+                        )
+                    ).strip("|") or f"seq:{telemetry_dict.get('sequence')}"
+                else:
+                    entity_id = (
+                        telemetry_dict.get("service_name")
+                        or telemetry_dict.get("sequence")
+                        or telemetry_dict.get("process_pid")
+                    )
                 dedup_key_raw = f"{result.rule_id}|{request.agent_id}|{entity_id}"
                 dedup_key_hash = hashlib.sha256(dedup_key_raw.encode()).hexdigest()[:16]
                 findings.append(
@@ -1173,6 +1272,8 @@ async def submit_telemetry(
         # queries and hold the SQLite write lock for ~17 seconds. That starved
         # the agent's other uploads and let its queue grow without bound.
         existing_alert_times: Dict[str, datetime] = {}
+        existing_alert_ids: Dict[str, str] = {}
+        new_alerts: List[Alert] = []
         if findings:
             windows: Dict[str, float] = {}
             for _telemetry, _result, rule, _entity, _raw, dedup_key_hash in findings:
@@ -1184,18 +1285,19 @@ async def submit_telemetry(
             if max_window > 0:
                 rows = (
                     await db.execute(
-                        select(Alert.dedup_key, func.max(Alert.created_at))
+                        select(Alert.id, Alert.dedup_key, Alert.created_at)
                         .where(
                             Alert.agent_id == request.agent_id,
                             Alert.dedup_key.in_(list(windows)),
                             Alert.created_at >= now_utc - timedelta(seconds=max_window),
                         )
-                        .group_by(Alert.dedup_key)
+                        .order_by(Alert.created_at)
                     )
                 ).all()
-                for key, row_created_at in rows:
+                for alert_id, key, row_created_at in rows:
                     if row_created_at is None:
                         continue
+                    existing_alert_ids[key] = alert_id
                     existing_alert_times[key] = (
                         row_created_at.replace(tzinfo=timezone.utc)
                         if row_created_at.tzinfo is None
@@ -1204,13 +1306,24 @@ async def submit_telemetry(
 
         for telemetry_dict, result, rule, entity_id, dedup_key_raw, dedup_key_hash in findings:
             # Detect already-seen entity-or-rule within the dedup window. Alerts
-            # created earlier in this batch are added to the same map.
+            # created earlier in this batch are added to the same map. Repeated
+            # conditions aggregate into the existing alert instead of being lost.
             last_alert_at = existing_alert_times.get(dedup_key_hash)
             if last_alert_at is not None and last_alert_at >= now_utc - timedelta(
                 seconds=rule.duplicate_window_seconds or 0
             ):
+                existing_id = existing_alert_ids.get(dedup_key_hash)
+                existing_alert = await db.get(Alert, existing_id) if existing_id else None
+                if existing_alert is not None:
+                    existing_alert.occurrence_count = (existing_alert.occurrence_count or 1) + 1
+                    existing_alert.finding_count = (existing_alert.finding_count or 1) + 1
+                    existing_alert.last_seen = now_utc
+                    existing_alert.updated_at = now_utc
+                    if existing_alert.first_seen is None:
+                        existing_alert.first_seen = existing_alert.created_at
+                existing_alert_times[dedup_key_hash] = now_utc
                 logger.debug(
-                    "suppressed_duplicate_alert",
+                    "aggregated_duplicate_alert",
                     rule_id=result.rule_id,
                     entity_id=entity_id,
                 )
@@ -1272,6 +1385,9 @@ async def submit_telemetry(
                 description=result.description_details or result.description,
                 dedup_key=dedup_key_hash,
                 dedup_window_seconds=rule.duplicate_window_seconds,
+                first_seen=now_utc,
+                last_seen=now_utc,
+                occurrence_count=1,
             )
             db.add(alert)
             await db.flush()  # Obtain generated UUID (id) if not set deterministically
@@ -1315,8 +1431,15 @@ async def submit_telemetry(
                 )
             else:
                 alerts_created += 1
+                new_alerts.append(alert)
 
             existing_alert_times[dedup_key_hash] = now_utc
+            existing_alert_ids[dedup_key_hash] = alert.id
+
+        if new_alerts:
+            await notify_new_alerts(
+                db, agent=agent, alerts=new_alerts, hostname=agent.hostname
+            )
 
     try:
         _commit_started = asyncio.get_event_loop().time()
@@ -1503,8 +1626,8 @@ async def re_enroll_agent(
     existing.os_version = request.os_version
     existing.agent_version = request.agent_version
     existing.last_seen = datetime.now(timezone.utc)
-    existing.last_heartbeat = datetime.now(timezone.utc)
-    existing.status = AgentStatus.ONLINE.value
+    existing.last_heartbeat = None
+    existing.status = AgentStatus.PENDING.value
     existing.enrolled_at = datetime.now(timezone.utc)
     existing.credential_version += 1
     refresh_token = await _rotate_agent_refresh_token(db, existing)

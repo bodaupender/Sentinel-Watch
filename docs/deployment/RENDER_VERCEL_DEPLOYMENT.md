@@ -1,9 +1,10 @@
 # SentinelWatch Deployment on Render with a Vercel Frontend
 
-**Date:** 2026-12-24
+**Date:** 2026-12-24 (updated 2026-12-25)
 **Status:** Local code, dependency, migration and readiness changes are verified
-locally. The live Render service and Vercel project were not changed from this
-workspace. Follow the manual steps below in Boda Upender's accounts.
+locally. The live Render service, Brevo delivery and Vercel project were not
+changed or verified from this workspace. Follow the manual steps below in Boda
+Upender's accounts.
 
 ## 1. Architecture
 
@@ -102,6 +103,44 @@ Never commit real values. Render generates the JWT secret in the Blueprint.
 | `SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED` | `true` only for the online demonstration sign-up page. Default is `false`; keep `false` for a private deployment and create the owner with `create-owner`. |
 | `SW_BACKEND_LOGGING__FILE` | Empty string sends logs to stdout, which Render captures. |
 | `SW_BACKEND_AUDIT__FILE` | Local audit file path such as `logs/audit.log` (ephemeral on the free plan) |
+| `SW_BACKEND_NOTIFICATIONS__ENABLED` | `true` (in-app inbox, preferences and outbox) |
+| `SW_BACKEND_NOTIFICATIONS__EMAIL_ENABLED` | `false` until Brevo is configured and tested; `true` only after the sender and key are set |
+| `SW_BACKEND_NOTIFICATIONS__PROVIDER` | `brevo` on Render (`mock` is the local default) |
+| `SW_BACKEND_NOTIFICATIONS__BREVO_API_KEY` | Restricted transactional email API key (secret; never commit or expose) |
+| `SW_BACKEND_NOTIFICATIONS__BREVO_SENDER_EMAIL` | Verified Brevo sender address |
+| `SW_BACKEND_NOTIFICATIONS__BREVO_SENDER_NAME` | Sender display name, for example `SentinelWatch` |
+| `SW_BACKEND_NOTIFICATIONS__BREVO_REPLY_TO` | Optional reply-to address |
+| `SW_BACKEND_NOTIFICATIONS__BREVO_WEBHOOK_SECRET` | Shared secret for the delivery webhook (`X-SentinelWatch-Webhook-Secret` header or `secret` query parameter) |
+| `SW_BACKEND_NOTIFICATIONS__FRONTEND_URL` | Public dashboard origin, for example `https://your-app.vercel.app`; used in reset, verification and invitation links |
+| `SW_BACKEND_NOTIFICATIONS__ALERT_EMAIL_DELIVERY_ENABLED` | `false` until alert quality and suppression are validated; keep `false` for initial rollout |
+| `SW_BACKEND_NOTIFICATIONS__WORKER_ENABLED` | `true` (runs the in-process delivery and scheduled-report loop) |
+| `SW_BACKEND_NOTIFICATIONS__WORKER_INTERVAL_SECONDS` | `15` |
+| `SW_BACKEND_NOTIFICATIONS__MAX_ATTEMPTS` | `5` |
+| `SW_BACKEND_NOTIFICATIONS__DIGEST_ENABLED` | `true` (scheduled daily/weekly/monthly report generation) |
+
+Notification worker notes:
+
+- The outbox, preferences, policies and delivery history are PostgreSQL tables.
+  They survive a Render restart when `SW_BACKEND_DATABASE__URL` points at
+  Render PostgreSQL.
+- The web process runs the notification worker in the FastAPI lifespan. A free
+  web service sleeps after 15 minutes without inbound traffic, so delivery
+  retries and scheduled reports run only while the service is awake. A separate
+  always-on worker or Render Cron Job needs paid compute and is not created by
+  `render.yaml`.
+- `python -m sentinelwatch_backend.notifications.worker --once` drains one
+  batch, and without `--once` it runs as a standalone loop.
+- Brevo outbound HTTPS uses `https://api.brevo.com/v3/smtp/email`. If IP
+  protection is enabled in Brevo, authorize the Render outbound IP addresses
+  before enabling email. Do not disable Brevo IP protection to work around a
+  block. Render egress IPs can vary; verify them from the Render Shell before
+  adding them to Brevo.
+- The webhook path is `POST /api/v1/notifications/webhooks/brevo`. Configure it
+  in Brevo only after `SW_BACKEND_NOTIFICATIONS__BREVO_WEBHOOK_SECRET` is set.
+- Keep automatic SOC alert email delivery disabled until detection quality and
+  suppression controls have been validated. Forgot-password, verification,
+  invitation and account-security messages can use Brevo once email delivery
+  is enabled and tested.
 
 Security controls that stay active: debug mode off, production JWT secret
 validation, rate limits, request-body limit, security headers, audit logging,
@@ -113,7 +152,7 @@ MFA support and the existing CORS allow-list (`allow_all: false`).
 - Driver: `asyncpg` (runtime dependency). `postgresql://`, `postgres://` and
   `postgresql+asyncpg://` URLs are accepted; the scheme is normalized to
   `postgresql+asyncpg://` in configuration and Alembic.
-- Alembic head revision: `f6a7b8c9d012`.
+- Alembic head revision: `b7e3c1d9a2f4` (adds the notification tables and alert aggregation columns; preceded by `a9cd42bf810e`).
 - Automatic migration: on startup the backend runs
   `python -m alembic upgrade head` from the `backend` directory, then checks
   that every ORM table exists in the live database (SQLite and PostgreSQL).
@@ -125,8 +164,9 @@ MFA support and the existing CORS allow-list (`allow_all: false`).
 - Existing data is preserved: every migration is additive or in-place, and a
   SQLite migration makes a backup first. PostgreSQL backup is not automatic;
   back up before a manual migration.
-- Do not run downgrade `f6a7b8c9d012` without a backup; it drops evidence
-  hashes.
+- Do not run downgrade `b7e3c1d9a2f4` without a backup; it drops the
+  notification tables and alert aggregation columns. Downgrading to
+  `f6a7b8c9d012` also drops evidence hashes.
 
 ### Readiness behaviour after a migration failure
 
@@ -138,8 +178,13 @@ MFA support and the existing CORS allow-list (`allow_all: false`).
   `schema_missing`.
 - `/health` stays HTTP 200 (liveness). The process is not restarted in a loop
   during a temporary database outage.
-- `/ready` retries initialization at most once every 10 seconds. After the
-  database returns, a later readiness poll becomes HTTP 200 without a restart.
+- The application retries failed initialization in a single background task,
+  at most once every 10 seconds after the previous attempt. `/ready` does not
+  run migrations; it returns HTTP 503 while initialization is pending and 200
+  after recovery and bounded live checks pass.
+- Startup skips the Alembic subprocess on PostgreSQL only when the live revision
+  matches the expected head; it still verifies the schema. The first `/health`
+  response and startup and migration durations are logged for rollout diagnosis.
 - Readiness is exposed in the response JSON under `startup` and `checks`;
   error details never include passwords or JWT values.
 
@@ -171,7 +216,7 @@ URL. The exact variable name is **`VITE_API_URL`**.
 | Framework Preset | Vite |
 | Build Command | `npm run build` |
 | Output Directory | `dist` |
-| Environment variable | `VITE_API_URL=https://<your-service>.onrender.com` |
+| Environment variable | `VITE_API_URL=https://api.sentinelwatch.us.ci` |
 
 Rules for `VITE_API_URL`:
 
@@ -199,7 +244,7 @@ Routes used by the dashboard:
 
 Registration in production: the backend rejects public sign-up with HTTP 403
 unless `SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED=true`. The Blueprint sets
-it to `true` for the demonstration. Keep it `false` for a private deployment
+it to `false`. Configure [email verification](EMAIL_VERIFICATION.md) before enabling it. Keep it `false` for a private deployment
 and create the first owner from the Render Shell:
 
 ```bash
@@ -252,15 +297,10 @@ SW_BACKEND_AUTH__JWT_SECRET=local-check-secret-0123456789abcdef0123456789 \
 SW_BACKEND_SERVER__DEBUG=false \
 PORT=8010 uvicorn sentinelwatch_backend.main:create_app --factory --host 127.0.0.1 --port $PORT
 
-# 5. Health, readiness, registration and login (second terminal)
+# 5. Health and readiness (second terminal)
 curl -s http://127.0.0.1:8010/health
 curl -s http://127.0.0.1:8010/ready
-curl -s -X POST http://127.0.0.1:8010/api/v1/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"username":"demo-analyst","email":"demo.analyst@example.com","password":"Demo-Password-12345"}'
-curl -s -X POST http://127.0.0.1:8010/api/v1/auth/login \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "username=demo-analyst&password=Demo-Password-12345"
+# Run create-owner with the same database configuration, then sign in via the dashboard.
 ```
 
 For PostgreSQL, replace the URL with a disposable database, for example
@@ -273,13 +313,13 @@ test at production data.
 |---|---|---|
 | `ModuleNotFoundError: No module named 'aiosqlite'` or `'asyncpg'` | Old deployment installed before both drivers became runtime dependencies, or an overridden start command | Confirm `backend/pyproject.toml` has both drivers, use build command `pip install -e .`, then redeploy |
 | Build uses Python 3.14 | No version pinned | Confirm `backend/.python-version` = `3.12.10` and `PYTHON_VERSION=3.12.10` |
-| `migration_failed`, `/ready` returns 503 | Database unreachable, wrong URL, or missing driver | Read `startup.detail` in `/ready` and Render logs; check `SW_BACKEND_DATABASE__URL` and database status; `/ready` retries automatically |
+| `migration_failed`, `/ready` returns 503 | Database unreachable, wrong URL, or missing driver | Read `startup.detail` in `/ready` and Render logs; check `SW_BACKEND_DATABASE__URL` and database status; the background task retries automatically |
 | `schema_missing` with missing tables | Migrations did not run against the configured database | Run `python -m alembic upgrade head` in Render Shell, then poll `/ready` |
 | Startup fails with `Production deployment requires SW_BACKEND_AUTH__JWT_SECRET` | Placeholder secret in production | Set a strong random `SW_BACKEND_AUTH__JWT_SECRET` |
 | `/ready` reports `SQLite database in production` | `SW_BACKEND_DATABASE__URL` not set on Render | Set it to the Render PostgreSQL Internal Database URL |
 | `/ready` reports `TLS disabled in production` | Proxy TLS not declared | Set `SW_BACKEND_TLS__TERMINATED_BY_PROXY=true` |
-| Frontend registration returns 404 | `VITE_API_URL` missing or wrong, so the request went to Vercel | Set `VITE_API_URL=https://<service>.onrender.com` (no `/api`) and redeploy Vercel |
-| Registration returns 403 `Self-registration is disabled` | Demo opt-in is off | Set `SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED=true` for the demo, or use `create-owner` |
+| Frontend registration returns 404 | `VITE_API_URL` missing or wrong, so the request went to Vercel | Set `VITE_API_URL=https://api.sentinelwatch.us.ci` (no `/api`) and redeploy Vercel |
+| Registration returns 403 `Self-registration is disabled` | Demo opt-in is off | Follow [email setup](EMAIL_VERIFICATION.md) or use `create-owner` |
 | Browser CORS error mentioning `X-Organization-ID` | Backend origin or header not allowed | Add the exact Vercel origin to `SW_BACKEND_CORS__ALLOWED_ORIGINS`; use the current code with `X-Organization-ID` in allowed headers |
 | Browser CORS error on login/register | Wrong origin, or `https://` missing | Use exact scheme and host with no trailing slash |
 | Login succeeds, session drops on refresh | Third-party cookie blocked by browser cross-site policy | Use a browser that allows the cookie, or redeploy under one site (for example proxy `/api` behind the dashboard domain) |
@@ -320,3 +360,13 @@ test at production data.
   this web deployment.
 - Hosted Render and Vercel deployments were not performed from this
   workspace; local checks do not prove the live hosting environment.
+- Live Brevo delivery, Brevo IP authorization and webhook delivery were not
+  verified from this workspace because no Brevo credentials exist in the local
+  environment. Local tests use the mock provider and an HTTP mock for the Brevo
+  adapter; they do not prove delivery to a real inbox.
+- Render free PostgreSQL expires 30 days after creation. Losing or replacing it
+  also loses the durable notification outbox and delivery history.
+
+## Existing custom domains
+
+Use https://sentinelwatch.us.ci as the exact allowed dashboard origin and notification frontend URL. The Vercel project root is frontend. Set VITE_API_URL to https://api.sentinelwatch.us.ci without a path. The static Vercel CSP allows that API origin. For another deployment, update connect-src to match the trusted API origin or serve the API through a same-origin reverse proxy. Do not create a second database by applying the sample Blueprint to an existing service. Keep email and automatic SOC alert delivery disabled during acceptance.

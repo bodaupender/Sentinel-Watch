@@ -49,7 +49,7 @@ Key variables:
 - `SW_BACKEND_CORS__ALLOWED_ORIGINS` (exact origins, comma-separated)
 - `SW_BACKEND_TLS__TERMINATED_BY_PROXY` (true behind a TLS-terminating proxy such as Render)
 - `SW_BACKEND_AUTH__REFRESH_COOKIE_SAMESITE` (`strict` by default, `none` for a cross-site dashboard)
-- `SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED` (default `false`; explicit opt-in for a public demo)
+- `SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED` (default `false`; requires [email setup](../docs/deployment/EMAIL_VERIFICATION.md) for public sign-up)
 - `SW_BACKEND_AI__PROVIDER` / `SW_BACKEND_AI__OLLAMA_URL` / `SW_BACKEND_AI__MODEL`
 
 `SW_BACKEND_SERVER__DEBUG=true` is for local development only; staging and production
@@ -69,7 +69,7 @@ the schema are usable).
 
 Run from the `backend` directory against `SW_BACKEND_DATABASE__URL` (or the
 configured database). Startup also runs `alembic upgrade head` and verifies the
-schema before `/ready` reports HTTP 200. The verified head is `f6a7b8c9d012`.
+schema before `/ready` reports HTTP 200. The verified head is `b7e3c1d9a2f4`.
 
 ```bash
 python -m alembic upgrade head

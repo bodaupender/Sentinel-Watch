@@ -24,7 +24,7 @@ services:
     buildCommand: pip install -e .
     startCommand: uvicorn sentinelwatch_backend.main:create_app --factory --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
-    autoDeployTrigger: commit
+    autoDeployTrigger: "off"
     envVars:
       # Fully qualified Python version; matches backend/.python-version and
       # the version used by local verification and CI.
@@ -50,10 +50,9 @@ services:
       # Cross-site Vercel dashboard and Render API need a SameSite=None cookie.
       - key: SW_BACKEND_AUTH__REFRESH_COOKIE_SAMESITE
         value: none
-      # Explicit opt-in for the online demonstration sign-up page. Set to
-      # "false" to disable public registration and use create-owner instead.
+      # Enable only after configuring and testing email delivery.
       - key: SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED
-        value: "true"
+        value: "false"
       # Logs go to stdout (Render captures them). The audit file is local and
       # ephemeral on the free plan; ship audit entries to durable storage for
       # real production use.
@@ -61,3 +60,37 @@ services:
         value: ""
       - key: SW_BACKEND_AUDIT__FILE
         value: logs/audit.log
+      # Centralized notifications. The durable outbox is stored in PostgreSQL;
+      # the web process runs the delivery and scheduled-report loop. Free web
+      # services sleep when idle, so scheduled digests run when the service is
+      # awake. Email delivery stays off until Brevo values are set in the
+      # Dashboard. Keep automatic SOC alert email gated off until alert quality
+      # has been validated.
+      - key: SW_BACKEND_NOTIFICATIONS__ENABLED
+        value: "true"
+      - key: SW_BACKEND_NOTIFICATIONS__EMAIL_ENABLED
+        value: "false"
+      - key: SW_BACKEND_NOTIFICATIONS__PROVIDER
+        value: brevo
+      - key: SW_BACKEND_NOTIFICATIONS__BREVO_API_KEY
+        sync: false
+      - key: SW_BACKEND_NOTIFICATIONS__BREVO_SENDER_EMAIL
+        sync: false
+      - key: SW_BACKEND_NOTIFICATIONS__BREVO_SENDER_NAME
+        value: SentinelWatch
+      - key: SW_BACKEND_NOTIFICATIONS__BREVO_REPLY_TO
+        sync: false
+      - key: SW_BACKEND_NOTIFICATIONS__BREVO_WEBHOOK_SECRET
+        sync: false
+      - key: SW_BACKEND_NOTIFICATIONS__FRONTEND_URL
+        sync: false
+      - key: SW_BACKEND_NOTIFICATIONS__ALERT_EMAIL_DELIVERY_ENABLED
+        value: "false"
+      - key: SW_BACKEND_NOTIFICATIONS__WORKER_ENABLED
+        value: "true"
+      - key: SW_BACKEND_NOTIFICATIONS__WORKER_INTERVAL_SECONDS
+        value: "15"
+      - key: SW_BACKEND_NOTIFICATIONS__MAX_ATTEMPTS
+        value: "5"
+      - key: SW_BACKEND_NOTIFICATIONS__DIGEST_ENABLED
+        value: "false"

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import secrets
 import json
 import os
 import socket
@@ -38,9 +39,9 @@ REPO = Path(__file__).resolve().parents[1]
 BACKEND = REPO / "backend"
 sys.path.insert(0, str(BACKEND / "src"))
 
-SECRET = "wp06-sse-multiworker-secret-key-at-least-32-chars"
+SECRET = secrets.token_urlsafe(40)
 USERNAME = "wp06-sse"
-PASSWORD = "CorrectHorseBatteryStaple1"
+PASSWORD = secrets.token_urlsafe(40)
 ORG_ID = "org-wp06-sse"
 AGENT_ID = "agent-wp06-sse"
 

@@ -10,7 +10,7 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from pydantic import BaseModel, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func, desc, asc, or_
+from sqlalchemy import and_, func, desc, asc, or_
 
 from ...database import get_db
 from ...models import Agent, Organization, User
@@ -111,25 +111,34 @@ class AgentConfigResponse(BaseModel):
 
 
 def _reported_status(agent: Agent) -> str:
-    """Presence derived from heartbeat freshness, never from the raw spelling.
+    """Presence derived from verified heartbeat freshness.
 
-    A row written by an older build may still contain ``ONLINE``; the stored
-    value is normalised first so presence reporting cannot be disabled by the
-    historical enum-name/value mismatch.
+    A stored row is never trusted to mean "online" on its own: ``pending`` is
+    returned until a valid heartbeat has been recorded, fresh heartbeats map
+    to ``online`` (or ``degraded`` when the agent reported impaired
+    collection), late heartbeats map to ``degraded`` and older ones to
+    ``offline``. Legacy ``ONLINE`` / ``UNREGISTERED`` / ``STALE`` spellings are
+    normalised first.
     """
     stored_status = normalize_agent_status(getattr(agent, "status", None))
-    heartbeat = agent.last_heartbeat or agent.last_seen
+    if stored_status in (AgentStatus.PENDING.value, AgentStatus.UNREGISTERED.value):
+        return AgentStatus.PENDING.value
+    if stored_status == AgentStatus.OFFLINE.value:
+        return AgentStatus.OFFLINE.value
+    heartbeat = agent.last_heartbeat
     if not heartbeat:
-        if stored_status == AgentStatus.UNREGISTERED.value:
-            return AgentStatus.UNREGISTERED.value
         return AgentStatus.OFFLINE.value
     if heartbeat.tzinfo is None:
         heartbeat = heartbeat.replace(tzinfo=timezone.utc)
     age_seconds = (datetime.now(timezone.utc) - heartbeat).total_seconds()
+    if stored_status == AgentStatus.UNKNOWN.value and age_seconds <= STALE_THRESHOLD_SECONDS:
+        return AgentStatus.UNKNOWN.value
     if age_seconds <= ONLINE_THRESHOLD_SECONDS:
+        if stored_status in (AgentStatus.DEGRADED.value, AgentStatus.STALE.value):
+            return AgentStatus.DEGRADED.value
         return AgentStatus.ONLINE.value
     if age_seconds <= STALE_THRESHOLD_SECONDS:
-        return AgentStatus.STALE.value
+        return AgentStatus.DEGRADED.value
     return AgentStatus.OFFLINE.value
 
 
@@ -178,7 +187,7 @@ async def register_agent(
         existing.last_seen_ip = client_ip or existing.last_seen_ip
         existing.enrollment_token = None
         if not existing.last_heartbeat:
-            existing.status = "unregistered"
+            existing.status = AgentStatus.PENDING.value
         await db.commit()
         await db.refresh(existing)
         logger.info("agent_updated", agent_id=existing.id)
@@ -194,7 +203,7 @@ async def register_agent(
         ip_address=client_ip,
         last_seen_ip=client_ip,
         tags=agent_data.tags,
-        status="unregistered",
+        status=AgentStatus.PENDING.value,
     )
     db.add(agent)
     await db.commit()
@@ -228,18 +237,23 @@ async def list_agents(
     # TRIM+LOWER keeps the filter correct against pre-migration rows that may
     # still hold `` ONLINE `` or ``ONLINE`` while the migration is rolling out.
     normalised_status = func.lower(func.trim(Agent.status))
-    if selected_status == AgentStatus.ONLINE.value:
-        filters.append(normalised_status == AgentStatus.ONLINE.value)
-        filters.append(or_(Agent.last_heartbeat >= online_cutoff,
-                           Agent.last_heartbeat.is_(None) & (Agent.last_seen >= online_cutoff)))
-    elif selected_status == AgentStatus.STALE.value:
-        filters.extend([normalised_status == AgentStatus.ONLINE.value,
-                        Agent.last_heartbeat < online_cutoff,
-                        Agent.last_heartbeat >= stale_cutoff])
-    elif selected_status == AgentStatus.OFFLINE.value:
-        filters.append(or_(normalised_status != AgentStatus.ONLINE.value,
-                           Agent.last_heartbeat.is_(None),
-                           Agent.last_heartbeat < stale_cutoff))
+    pending = normalised_status.in_(["pending", "unregistered"])
+    active = normalised_status.in_(["online", "degraded", "stale", "unknown"])
+    if selected_status == "online":
+        filters.extend([normalised_status == "online", Agent.last_heartbeat >= online_cutoff])
+    elif selected_status in ("degraded", "stale"):
+        filters.extend([
+            Agent.last_heartbeat >= stale_cutoff,
+            or_(normalised_status.in_(["degraded", "stale"]),
+                and_(normalised_status == "online", Agent.last_heartbeat < online_cutoff)),
+        ])
+    elif selected_status == "unknown":
+        filters.extend([normalised_status == "unknown", Agent.last_heartbeat >= stale_cutoff])
+    elif selected_status == "offline":
+        filters.extend([~pending, or_(~active, Agent.last_heartbeat.is_(None),
+                                      Agent.last_heartbeat < stale_cutoff)])
+    elif selected_status in ("pending", "unregistered"):
+        filters.append(pending)
 
     if search:
         filters.append(Agent.hostname.ilike(f"%{search}%"))

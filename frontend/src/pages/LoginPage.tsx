@@ -1,5 +1,6 @@
+import { MailboxCode } from '@components/MailboxCode'
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { Shield, Loader2, Eye, EyeOff } from 'lucide-react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
@@ -36,6 +37,7 @@ export function LoginPage() {
   const [isSigningUp, setIsSigningUp] = useState(false)
   const [mode, setMode] = useState<'signin' | 'signup'>('signin')
 
+  const [code, setCode] = useState('')
   const loginForm = useForm<LoginForm>({
     resolver: zodResolver(loginSchema),
     defaultValues: { username: '', password: '', mfaCode: '' },
@@ -69,15 +71,18 @@ export function LoginPage() {
         email: data.email,
         full_name: data.fullName?.trim() || undefined,
         password: data.password,
+        verification_code: code,
       })
       loginForm.setValue('username', data.username)
       loginForm.setValue('password', '')
       registrationForm.reset()
+      setCode('')
       setMode('signin')
       toast.success('Account created. Sign in with your new credentials.')
     } catch (error: unknown) {
       const axiosError = error as { response?: { data?: { detail?: string } } }
-      toast.error(axiosError.response?.data?.detail || 'Could not create account')
+      const detail = axiosError.response?.data?.detail
+      toast.error(typeof detail === 'string' ? detail : 'Check the form and try again.')
     } finally {
       setIsSigningUp(false)
     }
@@ -123,6 +128,10 @@ export function LoginPage() {
                 {loginForm.formState.errors.password && <p className="text-sm text-destructive">{loginForm.formState.errors.password.message}</p>}
               </div>
 
+              <div className="text-right">
+                <Link to="/forgot-password" className="text-xs text-primary underline-offset-4 hover:underline">Forgot password?</Link>
+              </div>
+
               {showMFA && (
                 <div className="space-y-2">
                   <Label htmlFor="mfaCode">MFA Code</Label>
@@ -156,7 +165,8 @@ export function LoginPage() {
                 </div>
                 {registrationErrors.password && <p className="text-sm text-destructive">{registrationErrors.password.message}</p>}
               </div>
-              <p className="text-xs text-muted-foreground">New accounts receive analyst access. Administrator access cannot be selected here.</p>
+              <MailboxCode email={registrationForm.watch('email')} value={code} onChange={setCode} />
+              <p className="text-xs text-muted-foreground">You will own a new organization with an analyst account. Request a code only for your own email address.</p>
             </form>
           )}
         </CardContent>

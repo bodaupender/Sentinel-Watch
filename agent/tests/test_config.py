@@ -120,7 +120,7 @@ class TestAgentConfig:
 
     def test_invalid_start_type(self):
         """Test that invalid service start_type raises error."""
-        with pytest.raises(ValueError, match="start_type must be 'auto', 'manual', or 'disabled'"):
+        with pytest.raises(ValueError, match="start_type must be 'auto', 'delayed_auto', 'manual', or 'disabled'"):
             AgentConfig(service_install={"start_type": "invalid"})
 
     def test_excluded_names_set(self):

@@ -210,7 +210,7 @@ async def test_cors_preflight_rejects_unknown_origin():
 
 
 def test_expected_migration_head_is_the_verified_revision():
-    assert db_init.expected_migration_head() == "f6a7b8c9d012"
+    assert db_init.expected_migration_head() == "b7e3c1d9a2f4"
 
 
 def test_missing_driver_failure_is_actionable_and_secret_free():
@@ -625,7 +625,7 @@ async def test_ready_endpoint_returns_ready_after_successful_initialization(
     components = {check["component"]: check for check in body["checks"]}
     assert components["schema"]["healthy"] is True
     assert components["migrations"]["healthy"] is True
-    assert components["migrations"]["details"]["version"] == "f6a7b8c9d012"
+    assert components["migrations"]["details"]["version"] == "b7e3c1d9a2f4"
 
 
 async def test_ready_endpoint_returns_503_when_migrations_failed(
@@ -799,10 +799,15 @@ async def test_registration_requires_explicit_opt_in_outside_debug(
         )
 
     assert response.status_code == 403
-    assert "SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED" in response.json()["detail"]
+    assert "Self-registration is disabled" in response.json()["detail"]
 
 
-async def test_registration_and_login_work_with_demo_opt_in(migrated_sqlite_config):
+async def test_registration_and_login_work_with_demo_opt_in(migrated_sqlite_config, monkeypatch):
+    from sentinelwatch_backend.security import mailbox
+    delivered = []
+    async def send(email, code, scope):
+        delivered.append(code)
+    monkeypatch.setattr(mailbox, "deliver", send)
     production = _production_copy(
         migrated_sqlite_config,
         self_registration_enabled=True,
@@ -817,7 +822,15 @@ async def test_registration_and_login_work_with_demo_opt_in(migrated_sqlite_conf
     }
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        registered = await client.post("/api/v1/auth/register", json=payload)
+        path = "/api/v1/auth/register"
+        assert (await client.post(path, json=payload)).status_code == 400
+        sent = await client.post(path + "/code", json={"email": payload["email"]})
+        assert sent.status_code == 202 and delivered[0] not in sent.text
+        assert (await client.post(path + "/code", json={"email": payload["email"]})).status_code == 429
+        payload["verification_code"] = delivered[0]
+        assert (await client.post(path, json={**payload,"email":"different@example.com"})).status_code == 400
+        registered = await client.post(path, json=payload)
+        assert (await client.post(path, json=payload)).status_code == 400
         assert registered.status_code == 201, registered.text
         assert registered.json()["username"] == "demo-analyst"
 

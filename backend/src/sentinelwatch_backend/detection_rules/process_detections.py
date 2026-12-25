@@ -318,19 +318,19 @@ SUSPICIOUS_COMMAND_LINE = DetectionRule(
 PROCESS_BASELINE_DEVIATION = DetectionRule(
     rule_id="PR-009",
     rule_name="Process Baseline Deviation",
-    description="Detects system process names that are new to the endpoint or running outside their expected user context",
+    description="Detects system process names running outside a built-in service account, from a user-writable path, or under a script or Office parent",
     category="process",
     severity="medium",
     confidence=50.0,
-    # The previous condition used "create_time outside {\"min\": 0, \"max\":
-    # 3600}", a syntax the language never supported (an operator that does not
-    # exist plus a dictionary literal), so the rule could not parse. Deviation is
-    # now expressed with the two signals the contract actually provides: first
-    # observation of the name, and a user context that is not SYSTEM.
-    condition='process_name in ["svchost.exe", "lsass.exe", "csrss.exe", "wininit.exe", "services.exe", "smss.exe", "winlogon.exe"] and (is_new_process or process_username != "SYSTEM")',
+    # SYSTEM / LOCAL SERVICE / NETWORK SERVICE are not automatic trust signals.
+    # A system-named binary is actionable when its account is not a built-in
+    # service account, when its path is a user-writable staging location, or when
+    # a script host / Office parent launched it. Legitimate binaries in
+    # Windows\System32 under SYSTEM are not flagged just because they are new.
+    condition='process_name in ["svchost.exe", "lsass.exe", "csrss.exe", "wininit.exe", "services.exe", "smss.exe", "winlogon.exe"] and ((process_username != "SYSTEM" and process_username != "LOCAL SERVICE" and process_username != "NETWORK SERVICE" and process_username != "NT AUTHORITY\\SYSTEM" and process_username != "NT AUTHORITY\\LOCAL SERVICE" and process_username != "NT AUTHORITY\\NETWORK SERVICE") or (process_exe matches regex "(?i)(\\\\temp\\\\|\\\\appdata\\\\|\\\\users\\\\public\\\\|\\\\downloads\\\\|\\\\programdata\\\\|\\\\recycler\\\\)") or (parent_process_name in ["powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe", "excel.exe", "winword.exe", "outlook.exe"]))',
     mitre_techniques=["T1059", "T1053"],
     evidence_requirements=["process_name", "process_username", "process_exe", "is_new_process"],
-    investigation_guidance="A system process name that has never been seen on this endpoint, or that is running outside the SYSTEM account, may indicate name masquerading or account compromise. Verify the executable path and parent process.",
+    investigation_guidance="A system process name running outside SYSTEM or a built-in service account, from a user-writable path, or under a script or Office parent may indicate name masquerading or account compromise. Verify the executable path, account and parent process.",
     version=1,
     enabled=True,
     false_positive_rate=0.25,
@@ -373,7 +373,7 @@ STARTUP_UNEXPECTED_ENTRY = DetectionRule(
     # Values match the agent's StartupSource enum (startup_folder_user /
     # startup_folder_common, not the previously used "startup_folder"), and the
     # five-product allowlist is replaced by the observed baseline.
-    condition='startup_source in ["registry_run", "registry_runonce", "startup_folder_user", "startup_folder_common", "scheduled_task"] and is_new_startup_entry',
+    condition='startup_source in ["registry_run", "registry_runonce", "startup_folder_user", "startup_folder_common"] and is_new_startup_entry',
     mitre_techniques=["T1547.001", "T1053.005"],
     evidence_requirements=["startup_source", "startup_name", "startup_command", "startup_user_context", "is_new_startup_entry"],
     investigation_guidance="Review the new startup entry. Check the executable path, command line, and whether it matches legitimate software. Persistence mechanisms are commonly added to startup locations.",
@@ -391,7 +391,11 @@ STARTUP_NEW_ENTRY = DetectionRule(
     category="startup",
     severity="medium",
     confidence=70.0,
-    condition="is_new_startup_entry",
+    # ST-001 covers Run keys and startup folders. ST-002 reports new entries
+    # from the remaining high-risk locations (for example scheduled tasks,
+    # services and Winlogon keys) so one startup item does not create two
+    # overlapping alerts.
+    condition='is_new_startup_entry and startup_source not in ["registry_run", "registry_runonce", "startup_folder_user", "startup_folder_common"]',
     mitre_techniques=["T1547.001", "T1053.005"],
     evidence_requirements=["startup_source", "startup_name", "startup_command", "startup_user_context", "is_new_startup_entry"],
     investigation_guidance="Review the new startup entry. Verify it corresponds to a recent legitimate software installation or update.",

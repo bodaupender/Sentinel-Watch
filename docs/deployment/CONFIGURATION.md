@@ -166,7 +166,11 @@ audit:
 | `SW_BACKEND_CORS__ALLOWED_ORIGINS` | Allowed origins (exact origins, comma-separated) | `https://dashboard.example.com` |
 | `SW_BACKEND_TLS__TERMINATED_BY_PROXY` | Trust a TLS-terminating proxy (for example Render) and emit Secure cookies/HSTS | `true` on Render |
 | `SW_BACKEND_AUTH__REFRESH_COOKIE_SAMESITE` | Refresh cookie SameSite policy; `none` for a cross-site Vercel dashboard | `strict` (default) |
-| `SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED` | Explicit opt-in for public sign-up outside debug mode | `false` (default) |
+| `SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED` | Explicit opt-in for public sign-up in all modes | `false` (default) |
+| `SW_BACKEND_NOTIFICATIONS__EMAIL_ENABLED` | Enable the centralized email outbox for all mail, including [verification](EMAIL_VERIFICATION.md) | `false` |
+| `SW_BACKEND_NOTIFICATIONS__PROVIDER` | Email provider (`brevo` in production) | `mock` |
+| `SW_BACKEND_NOTIFICATIONS__BREVO_API_KEY` | Backend process secret (entered in the secure secret UI) | unset |
+| `SW_BACKEND_NOTIFICATIONS__BREVO_SENDER_EMAIL` | Verified sender address | unset |
 | `SW_BACKEND_LOGGING__FILE` | Log file path (empty sends logs to stdout) | `/var/log/sentinelwatch/backend.log` |
 
 ---

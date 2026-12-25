@@ -20,6 +20,7 @@ from ...logging import get_logger
 from ...security.audit import record_audit_event
 from ...security.evidence_integrity import verify_evidence_integrity
 from ...realtime import publish_organization_update
+from ...notifications.service import notify_org_security_event, notify_user_in_org
 
 logger = get_logger(__name__)
 
@@ -41,6 +42,9 @@ class AlertResponse(BaseModel):
     mitre_tactics: Optional[list]
     correlation_key: Optional[str]
     finding_count: int
+    first_seen: Optional[datetime] = None
+    last_seen: Optional[datetime] = None
+    occurrence_count: int = 1
     summary: str
     description: Optional[str]
     evidence_id: Optional[str]
@@ -334,17 +338,83 @@ async def triage_alert(
         )
 
     previous_status = alert.status
+    previous_assignee = alert.assignee
     alert.status = triage_data.status
     alert.assignee = triage_data.assignee or current_user.username
     alert.triage_notes = triage_data.notes
     alert.triaged_at = datetime.now(timezone.utc)
     alert.updated_at = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
     db.add(AuditLog.create(
         action="alert.triaged", organization_id=organization.id,
         actor_type=AuditActorType.USER, actor_id=current_user.id,
         actor_name=current_user.username, resource_type="alert", resource_id=alert.id,
         details={"old_status": previous_status, "new_status": alert.status, "notes": triage_data.notes},
     ))
+    context = {
+        "rule_name": alert.rule_name or alert.rule_id or "Security alert",
+        "severity": alert.severity,
+        "message": f"Alert '{alert.rule_name or alert.rule_id}' was assigned to {alert.assignee} by {current_user.username}.",
+        "occurred_at": now.isoformat(timespec="seconds"),
+        "alert_id": alert.id,
+        "status": alert.status,
+    }
+    if alert.assignee and alert.assignee != previous_assignee:
+        kind = "incident_reassigned" if previous_assignee else "incident_assigned"
+        await notify_user_in_org(
+            db,
+            organization_id=organization.id,
+            username_or_email=alert.assignee,
+            kind=kind,
+            severity=alert.severity,
+            context=context,
+            idempotency_base=f"alert|{alert.id}|{kind}|{alert.assignee}|{now.isoformat(timespec='microseconds')}",
+            action_path=f"/alert/{alert.id}",
+        )
+    if alert.status == "investigating" and previous_status != "investigating" and alert.severity in {"high", "critical"}:
+        await notify_org_security_event(
+            db,
+            organization_id=organization.id,
+            kind="incident_escalated",
+            severity=alert.severity,
+            context={
+                **context,
+                "message": f"Alert '{alert.rule_name or alert.rule_id}' is under investigation by {current_user.username}.",
+            },
+            idempotency_base=f"alert|{alert.id}|escalated|{now.isoformat(timespec='microseconds')}",
+            action_path=f"/alert/{alert.id}",
+            respect_cooldown=True,
+            use_min_severity=True,
+        )
+    if alert.status == "resolved" and previous_status != "resolved":
+        resolved_context = {
+            **context,
+            "message": f"Alert '{alert.rule_name or alert.rule_id}' was resolved by {current_user.username}.",
+        }
+        resolved_base = f"alert|{alert.id}|resolved|{now.isoformat(timespec='microseconds')}"
+        if alert.assignee:
+            await notify_user_in_org(
+                db,
+                organization_id=organization.id,
+                username_or_email=alert.assignee,
+                kind="incident_resolved",
+                severity=alert.severity,
+                context=resolved_context,
+                idempotency_base=resolved_base,
+                action_path=f"/alert/{alert.id}",
+            )
+        else:
+            await notify_org_security_event(
+                db,
+                organization_id=organization.id,
+                kind="incident_resolved",
+                severity=alert.severity,
+                context=resolved_context,
+                idempotency_base=resolved_base,
+                action_path=f"/alert/{alert.id}",
+                respect_cooldown=True,
+                use_min_severity=False,
+            )
 
     await db.commit()
     publish_organization_update(organization.id)
@@ -439,6 +509,42 @@ async def resolve_alert(
         details={"old_status": previous_status, "new_status": alert.status,
                  "resolution": resolve_data.resolution, "notes": resolve_data.notes},
     ))
+    resolved_at = datetime.now(timezone.utc)
+    resolved_context = {
+        "rule_name": alert.rule_name or alert.rule_id or "Security alert",
+        "severity": alert.severity,
+        "message": (
+            f"Alert '{alert.rule_name or alert.rule_id}' was resolved as {resolve_data.resolution} "
+            f"by {current_user.username}."
+        ),
+        "occurred_at": resolved_at.isoformat(timespec="seconds"),
+        "alert_id": alert.id,
+        "status": "resolved",
+    }
+    resolved_base = f"alert|{alert.id}|resolved|{resolved_at.isoformat(timespec='microseconds')}"
+    if alert.assignee:
+        await notify_user_in_org(
+            db,
+            organization_id=organization.id,
+            username_or_email=alert.assignee,
+            kind="incident_resolved",
+            severity=alert.severity,
+            context=resolved_context,
+            idempotency_base=resolved_base,
+            action_path=f"/alert/{alert.id}",
+        )
+    else:
+        await notify_org_security_event(
+            db,
+            organization_id=organization.id,
+            kind="incident_resolved",
+            severity=alert.severity,
+            context=resolved_context,
+            idempotency_base=resolved_base,
+            action_path=f"/alert/{alert.id}",
+            respect_cooldown=True,
+            use_min_severity=False,
+        )
 
     await db.commit()
     publish_organization_update(organization.id)

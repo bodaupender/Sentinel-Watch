@@ -77,6 +77,7 @@ describe('axios client configuration', () => {
       username: 'demo',
       email: 'demo@example.test',
       password: demoPassword,
+        verification_code: 'test-code',
     })
     expect(postSpy).toHaveBeenNthCalledWith(
       1,
@@ -85,6 +86,7 @@ describe('axios client configuration', () => {
         username: 'demo',
         email: 'demo@example.test',
         password: demoPassword,
+        verification_code: 'test-code',
       },
     )
 

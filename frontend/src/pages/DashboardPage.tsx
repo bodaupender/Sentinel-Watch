@@ -120,9 +120,10 @@ const SEVERITY_COLORS = {
 
 const ENDPOINT_COLORS = {
   online: '#22c55e',
-  stale: '#eab308',
+  degraded: '#eab308',
   offline: '#64748b',
-  unregistered: '#ef4444',
+  pending: '#60a5fa',
+  unknown: '#94a3b8',
 } as const
 
 const rangeLabels: Record<TimeRange, string> = {
@@ -256,10 +257,12 @@ export function DashboardPage() {
 
   const endpointStatusData = useMemo(
     () =>
-      (['online', 'stale', 'offline', 'unregistered'] as const)
+      (['online', 'degraded', 'offline', 'pending', 'unknown'] as const)
         .map((status): { name: string; value: number | null; color: string } => ({
-          name: status === 'stale' ? 'degraded' : status,
-          value: endpointReport ? (endpointReport.by_status?.[status] ?? 0) : null,
+          name: status,
+          value: endpointReport ? (endpointReport.by_status?.[status] ??
+            (status === 'degraded' ? endpointReport.by_status?.stale :
+              status === 'pending' ? endpointReport.by_status?.unregistered : 0) ?? 0) : null,
           color: ENDPOINT_COLORS[status],
         }))
         .filter((item) => (item.value ?? 0) > 0) as Array<{ name: string; value: number; color: string }>,
@@ -304,7 +307,7 @@ export function DashboardPage() {
       value: endpointReport?.by_status?.online ?? null,
       icon: ServerCog,
       tone: 'text-emerald-500',
-      detail: endpointReport ? `${formatNumber(endpointReport.by_status?.stale ?? 0)} degraded · ${formatNumber(endpointReport.by_status?.offline ?? 0)} offline` : undefined,
+      detail: endpointReport ? `${formatNumber(endpointReport.by_status?.degraded ?? endpointReport.by_status?.stale ?? 0)} degraded · ${formatNumber(endpointReport.by_status?.offline ?? 0)} offline` : undefined,
     },
     {
       label: 'Critical alerts',
