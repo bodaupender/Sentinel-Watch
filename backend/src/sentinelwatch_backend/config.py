@@ -163,6 +163,61 @@ class AgentMonitoringConfig(BaseModel):
     offline_alert_after_seconds: int = Field(default=900, ge=180, le=86400)
 
 
+class NotificationsConfig(BaseModel):
+    """Centralized notification delivery settings.
+
+    Email delivery is off by default. Automatic SOC alert email stays off even
+    when email delivery is enabled, until alert quality has been validated.
+    """
+
+    enabled: bool = True
+    email_enabled: bool = False
+    provider: str = "mock"
+    brevo_api_key: str = ""
+    brevo_api_base: str = "https://api.brevo.com/v3"
+    brevo_sender_email: str = ""
+    brevo_sender_name: str = "SentinelWatch"
+    brevo_reply_to: str = ""
+    brevo_timeout_seconds: float = Field(default=10, ge=1, le=60)
+    brevo_webhook_secret: str = ""
+    frontend_url: str = "http://localhost:5173"
+    alert_email_delivery_enabled: bool = False
+    worker_enabled: bool = True
+    worker_interval_seconds: int = Field(default=15, ge=5, le=3600)
+    max_attempts: int = Field(default=5, ge=1, le=20)
+    base_backoff_seconds: int = Field(default=60, ge=1, le=3600)
+    max_backoff_seconds: int = Field(default=3600, ge=1, le=86400)
+    default_cooldown_seconds: int = Field(default=300, ge=0, le=86400)
+    max_emails_per_org_per_hour: int = Field(default=20, ge=1, le=10000)
+    digest_enabled: bool = True
+    password_reset_expire_minutes: int = Field(default=30, ge=5, le=120)
+    email_verify_expire_minutes: int = Field(default=60, ge=5, le=1440)
+    invitation_expire_hours: int = Field(default=168, ge=1, le=720)
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, v: str) -> str:
+        normalized = v.strip().lower()
+        if normalized not in {"mock", "brevo"}:
+            raise ValueError("provider must be 'mock' or 'brevo'")
+        return normalized
+
+    @field_validator("frontend_url")
+    @classmethod
+    def validate_frontend_url(cls, v: str) -> str:
+        value = v.strip().rstrip("/")
+        if not value.startswith(("https://", "http://")):
+            raise ValueError("frontend_url must start with https:// or http://")
+        return value
+
+    def email_provider_ready(self) -> bool:
+        if not self.email_enabled:
+            return False
+        if self.provider == "mock":
+            return True
+        return bool(self.brevo_api_key and self.brevo_sender_email and self.brevo_sender_email.strip())
+
+
 class AuthConfig(BaseModel):
     """Authentication configuration."""
 
@@ -180,7 +235,7 @@ class AuthConfig(BaseModel):
     bcrypt_rounds: int = 12
     mfa_enabled: bool = True
     mfa_issuer: str = "SentinelWatch"
-    # Public sign-up stays off outside debug mode unless explicitly enabled.
+    # Public sign-up stays off in every environment unless explicitly enabled.
     # Demo deployments can set SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED=true.
     self_registration_enabled: bool = False
     # Refresh cookie SameSite policy. Use "none" only when the dashboard is
@@ -440,6 +495,7 @@ class BackendConfig(BaseSettings):
     config_signing: ConfigSigningConfig = Field(default_factory=ConfigSigningConfig)
     agent_monitoring: AgentMonitoringConfig = Field(default_factory=AgentMonitoringConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     rate_limiting: RateLimitingConfig = Field(default_factory=RateLimitingConfig)
     cors: CORSConfig = Field(default_factory=CORSConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)

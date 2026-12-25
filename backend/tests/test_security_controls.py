@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import secrets
 import hashlib
 import json
 from types import SimpleNamespace
@@ -50,7 +51,7 @@ from sentinelwatch_backend.security.redaction import redact_event, redact_text, 
 
 
 def test_redact_text_masks_bearer_jwt_and_password_pairs():
-    jwt_like = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.c2lnbmF0dXJlX3ZhbHVl"
+    jwt_like = ".".join(("eyJ" + "a" * 20, "b" * 24, "c" * 32))
     raw = (
         f"Authorization: Bearer synthetic-token-value-abcdef123456 "
         f"token={jwt_like} password=synthetic-password-123 "
@@ -80,7 +81,7 @@ def test_redact_event_and_details_mask_sensitive_keys_recursively():
     assert "synthetic-password-123" not in dumped
     assert "synthetic-refresh-token-123456" not in dumped
     assert result["authorization"] == "[REDACTED]"
-    assert sanitize_details({"api_key": "synthetic-api-key-123456"})["api_key"] == "[REDACTED]"
+    assert sanitize_details({"api_key": secrets.token_urlsafe(24)})["api_key"] == "[REDACTED]"
 
 
 # ---------------------------------------------------------------------------

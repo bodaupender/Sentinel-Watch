@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -25,6 +27,7 @@ from .api.v1.agent_communication import router as agent_comm_router
 from .api.v1.ai_investigation import ai_status_router, router as ai_investigation_router
 from .api.v1.enrollment_tokens import router as enrollment_tokens_router
 from .api.v1.organizations import router as organizations_router
+from .api.v1.notifications import router as notifications_router
 from .api.v1.events import router as events_router
 from .logging import get_logger, setup_logging, setup_audit_logging
 from .observability import RequestObservabilityMiddleware
@@ -110,13 +113,23 @@ async def lifespan(app: FastAPI):
             )
         )
 
+    # Durable outbox delivery and scheduled digests. One loop per process; the
+    # outbox lives in PostgreSQL on Render so restarts do not lose queued mail.
+    notification_task = None
+    if config.notifications.enabled and config.notifications.worker_enabled:
+        from .notifications.worker import notification_worker_loop
+
+        notification_task = asyncio.create_task(
+            notification_worker_loop(config), name="sentinelwatch-notification-worker"
+        )
+
     logger.info("application_started", duration_ms=round((time.monotonic() - started) * 1000, 2))
 
     try:
         yield
     finally:
         logger.info("application_stopping")
-        for task in (recovery_task, liveness_task):
+        for task in (recovery_task, liveness_task, notification_task):
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -185,6 +198,13 @@ def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
     # ``request.state.request_id`` remains available to handlers.
     app.add_middleware(RequestObservabilityMiddleware)
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        # Pydantic includes invalid inputs in its errors, including passwords.
+        if request.url.path.startswith("/api/v1/auth/"):
+            return JSONResponse(status_code=422, content={"detail": "Invalid authentication input."})
+        return await request_validation_exception_handler(request, exc)
+
     # Global exception handler
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
@@ -218,6 +238,7 @@ def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
     app.include_router(suppression.router, prefix="/api/v1")
     app.include_router(enrollment_tokens_router, prefix="/api/v1")
     app.include_router(organizations_router, prefix="/api/v1")
+    app.include_router(notifications_router, prefix="/api/v1")
     app.include_router(events_router, prefix="/api/v1")
 
     # Agent communication router (prefix is already /agent/v1 in router definition)
