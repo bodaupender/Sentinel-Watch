@@ -79,7 +79,7 @@ export const authApi = {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     })
   },
-  register: (payload: { username: string; email: string; full_name?: string; password: string }) =>
+  register: (payload: { username: string; email: string; full_name?: string; password: string; verification_code: string }) =>
     api.post('/api/v1/auth/register', payload),
   updateProfile: (payload: Record<string, unknown>) => api.patch('/api/v1/auth/me', payload),
   mfaSetup: () => api.post('/api/v1/auth/mfa/setup'),
@@ -87,6 +87,12 @@ export const authApi = {
   mfaDisable: (code: string) => api.post('/api/v1/auth/mfa/disable', { code }),
   changePassword: (current_password: string, new_password: string) =>
     api.post('/api/v1/auth/password/change', { current_password, new_password }),
+  forgotPassword: (email: string) => api.post('/api/v1/auth/password/forgot', { email }),
+  resetPassword: (token: string, new_password: string) =>
+    api.post('/api/v1/auth/password/reset', { token, new_password }),
+  resendVerification: (email: string) => api.post('/api/v1/auth/email/verify/resend', { email }),
+  confirmVerification: (email: string, token: string) =>
+    api.post('/api/v1/auth/email/verify/confirm', { email, token }),
 }
 
 export default api

@@ -19,6 +19,8 @@ import { SettingsPage } from '@pages/SettingsPage'
 import { AIInvestigationPage } from '@pages/AIInvestigationPage'
 import { EnrollmentTokensPage } from '@pages/EnrollmentTokensPage'
 import { NotFoundPage } from '@pages/NotFoundPage'
+import { NotificationsPage } from '@pages/NotificationsPage'
+import { ForgotPasswordPage, InvitationAcceptPage, ResetPasswordPage, VerifyEmailPage } from '@pages/PasswordRecoveryPages'
 import { useAuthStore } from '@hooks/useAuthStore'
 import { Layout } from '@components/layout/Layout'
 
@@ -56,6 +58,10 @@ export default function App() {
           </PublicRoute>
         }
       />
+      <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+      <Route path="/reset-password" element={<ResetPasswordPage />} />
+      <Route path="/verify-email" element={<VerifyEmailPage />} />
+      <Route path="/invitations/accept" element={<InvitationAcceptPage />} />
       <Route
         element={
           <ProtectedRoute>
@@ -82,6 +88,7 @@ export default function App() {
         <Route path="/audit" element={<AuditPage />} />
         <Route path="/enrollment-tokens" element={<EnrollmentTokensPage />} />
         <Route path="/ai-investigation" element={<AIInvestigationPage />} />
+        <Route path="/notifications" element={<NotificationsPage />} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>

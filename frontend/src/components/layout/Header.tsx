@@ -42,6 +42,17 @@ interface AlertSummary {
   created_at: string
 }
 
+interface NotificationSummary {
+  id: string
+  title: string
+  body: string | null
+  category: string
+  severity: string | null
+  action_url: string | null
+  read_at: string | null
+  created_at: string
+}
+
 interface AgentSummary {
   id: string
   hostname: string
@@ -170,18 +181,34 @@ export function Header({
           : 'checking'
 
   const notificationsQuery = useQuery({
-    queryKey: ['alerts', 'notifications'],
-    queryFn: async () => asArray<AlertSummary>((await api.get('/api/v1/alerts?limit=50&sort=created_at&order=desc')).data),
+    queryKey: ['notifications', 'header', selectedOrganizationId],
+    queryFn: async () =>
+      (await api.get<{ data: NotificationSummary[]; unread_count: number; total: number }>(
+        '/api/v1/notifications?limit=8&unread_only=true',
+      )).data,
     enabled: isAuthenticated,
     refetchInterval: 30_000,
   })
-  const notifications = useMemo(
-    () =>
-      (notificationsQuery.data ?? [])
-        .filter((alert) => alert.status === 'new' && (alert.severity === 'critical' || alert.severity === 'high'))
-        .slice(0, 8),
-    [notificationsQuery.data],
-  )
+  const notifications = notificationsQuery.data?.data ?? []
+  const unreadNotificationCount = notificationsQuery.data?.unread_count ?? 0
+
+  const openNotification = async (item: NotificationSummary) => {
+    setShowNotifications(false)
+    try {
+      await api.post(`/api/v1/notifications/${item.id}/read`)
+    } catch {
+      // Opening the target is still useful if the read receipt fails.
+    }
+    void queryClient.invalidateQueries({ queryKey: ['notifications'] })
+    if (!item.action_url) return
+    try {
+      const target = new URL(item.action_url, window.location.origin)
+      if (target.origin === window.location.origin) navigate(target.pathname + target.search + target.hash)
+      else if (target.protocol === 'https:' || target.protocol === 'http:') window.location.assign(target.toString())
+    } catch {
+      // Ignore malformed legacy links.
+    }
+  }
 
   const alertsSearch = useQuery({
     queryKey: ['global-search', 'alerts', debouncedSearch],
@@ -391,14 +418,14 @@ export function Header({
             variant="ghost"
             size="icon"
             className="relative"
-            aria-label={`Notifications${notifications.length ? `, ${notifications.length} new high or critical severity alerts` : ''}`}
+            aria-label={`Notifications${unreadNotificationCount ? `, ${unreadNotificationCount} unread` : ''}`}
             aria-expanded={showNotifications}
             onClick={() => setShowNotifications((value) => !value)}
           >
             <Bell className="h-5 w-5" />
-            {notifications.length > 0 && (
+            {unreadNotificationCount > 0 && (
               <span className="absolute right-1.5 top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-semibold text-destructive-foreground">
-                {notifications.length > 9 ? '9+' : notifications.length}
+                {unreadNotificationCount > 9 ? '9+' : unreadNotificationCount}
               </span>
             )}
           </Button>
@@ -409,36 +436,35 @@ export function Header({
                 <div className="flex items-center justify-between border-b px-4 py-3">
                   <div>
                     <p className="text-sm font-semibold">Notifications</p>
-                    <p className="text-xs text-muted-foreground">New critical and high alerts</p>
+                    <p className="text-xs text-muted-foreground">Unread account and SOC notifications</p>
                   </div>
-                  <Button variant="ghost" size="sm" onClick={() => goTo('/alerts')}>
+                  <Button variant="ghost" size="sm" onClick={() => goTo('/notifications')}>
                     View all
                   </Button>
                 </div>
                 <div className="max-h-96 overflow-y-auto p-2">
-                  {notificationsQuery.isLoading && <p className="px-3 py-6 text-center text-sm text-muted-foreground">Loading alerts…</p>}
+                  {notificationsQuery.isLoading && <p className="px-3 py-6 text-center text-sm text-muted-foreground">Loading notifications…</p>}
                   {notificationsQuery.isError && (
-                    <p className="px-3 py-6 text-center text-sm text-destructive">Could not load alerts: {getApiError(notificationsQuery.error)}</p>
+                    <p className="px-3 py-6 text-center text-sm text-destructive">Could not load notifications: {getApiError(notificationsQuery.error)}</p>
                   )}
                   {!notificationsQuery.isLoading && !notificationsQuery.isError && notifications.length === 0 && (
-                    <p className="px-3 py-6 text-center text-sm text-muted-foreground">No new critical or high alerts.</p>
+                    <p className="px-3 py-6 text-center text-sm text-muted-foreground">No unread notifications.</p>
                   )}
-                  {notifications.map((alert) => (
+                  {notifications.map((item) => (
                     <button
-                      key={alert.id}
+                      key={item.id}
                       type="button"
-                      onClick={() => goTo(`/alert/${alert.id}`)}
+                      onClick={() => void openNotification(item)}
                       className="flex w-full items-start gap-3 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-accent"
                     >
-                      <AlertTriangle
-                        className={cn('mt-0.5 h-4 w-4 shrink-0', alert.severity === 'critical' ? 'text-red-500' : 'text-orange-500')}
+                      <Bell
+                        className={cn('mt-0.5 h-4 w-4 shrink-0', item.severity === 'critical' ? 'text-red-500' : item.severity === 'high' ? 'text-orange-500' : 'text-primary')}
                         aria-hidden="true"
                       />
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium">{alert.summary}</span>
-                        <span className="mt-0.5 block text-xs text-muted-foreground">
-                          {alert.agent_hostname ?? 'Unknown endpoint'} · {formatRelative(alert.created_at)}
-                        </span>
+                        <span className="block truncate text-sm font-medium">{item.title}</span>
+                        {item.body && <span className="mt-0.5 block line-clamp-2 text-xs text-muted-foreground">{item.body}</span>}
+                        <span className="mt-0.5 block text-xs text-muted-foreground">{formatRelative(item.created_at)}</span>
                       </span>
                     </button>
                   ))}
