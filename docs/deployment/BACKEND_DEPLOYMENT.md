@@ -8,7 +8,7 @@
 > [RENDER_VERCEL_DEPLOYMENT.md](RENDER_VERCEL_DEPLOYMENT.md) and the root
 > `render.yaml`. The repository's Python requirement is 3.12. Redis is not used
 > by the delivered runtime; remove it unless a separate component needs it. The
-> verified latest database migration head is `f6a7b8c9d012`. Use
+> verified latest database migration head is `b7e3c1d9a2f4`. Use
 > [FINAL_DEPLOYMENT_CHECKLIST.md](FINAL_DEPLOYMENT_CHECKLIST.md) before exposing
 > the service.
 
@@ -109,7 +109,7 @@ sudo -u sentinelwatch ./venv/bin/python -m alembic upgrade head
 
 Run the migration from the `backend` directory with `SW_BACKEND_DATABASE__URL`
 (or the configured database) pointing at the intended database. The verified
-head is `f6a7b8c9d012`.
+head is `b7e3c1d9a2f4`.
 
 ---
 

@@ -47,7 +47,7 @@ Out of scope:
 
 ## Implemented Security Controls
 
-See [docs/security/ENTERPRISE_SECURITY_CONTROLS.md](docs/security/ENTERPRISE_SECURITY_CONTROLS.md) for the implemented controls, configuration options, deployment prerequisites and known limitations (including that end-to-end mTLS requires deployment provisioning and that agent tamper detection is not prevention). Executed verification results are recorded in [deliverables/ENTERPRISE_SECURITY_IMPLEMENTATION_REPORT_2026-12-23.md](deliverables/ENTERPRISE_SECURITY_IMPLEMENTATION_REPORT_2026-12-23.md) and [deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md](deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md).
+See [docs/security/ENTERPRISE_SECURITY_CONTROLS.md](docs/security/ENTERPRISE_SECURITY_CONTROLS.md) for the implemented controls, configuration options, deployment prerequisites and known limitations (including that end-to-end mTLS requires deployment provisioning and that agent tamper detection is not prevention). See the [email verification guide](docs/deployment/EMAIL_VERIFICATION.md) for registration controls and test procedures.
 
 ## Security Expectations for Deployments
 

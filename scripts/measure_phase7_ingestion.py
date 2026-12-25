@@ -11,6 +11,7 @@ deduplication, persistence and detection evaluation), not estimates.
 from __future__ import annotations
 
 import asyncio
+import secrets
 import statistics
 import sys
 import time
@@ -46,7 +47,7 @@ async def main(db_path: Path) -> int:
     config = BackendConfig(
         database={"url": f"sqlite+aiosqlite:///{db_path.as_posix()}"},
         server={"debug": True},
-        auth={"jwt_secret": "phase7-perf-secret-0123456789abcdef0123456789abcdef"},
+        auth={"jwt_secret": secrets.token_urlsafe(40)},
     )
     set_config(config)
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine

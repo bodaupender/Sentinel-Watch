@@ -10,6 +10,8 @@ is printed.
 
 from __future__ import annotations
 
+import getpass
+import tempfile
 import json
 import sys
 from pathlib import Path
@@ -18,20 +20,24 @@ import httpx
 
 BASE = "http://127.0.0.1:8001"
 USERNAME = "soc.phase7"
-PASSWORD = "Phase7-Analyst-Password-2026"
-RUNTIME = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent
+
+RUNTIME = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tempfile.mkdtemp(prefix="sw-phase7-"))
 
 
 def main() -> int:
     client = httpx.Client(base_url=BASE, timeout=60)
 
+    email = input("Test mailbox: ").strip()
+    password = getpass.getpass("Disposable test password (12-128 characters): ")
+    client.post("/api/v1/auth/register/code", json={"email": email}).raise_for_status()
     registration = client.post(
         "/api/v1/auth/register",
         json={
             "username": USERNAME,
-            "email": "soc.phase7@example.com",
+            "email": email,
+            "verification_code": getpass.getpass("Verification code: ").strip(),
             "full_name": "Phase 7 Analyst",
-            "password": PASSWORD,
+            "password": password,
         },
     )
     if registration.status_code not in (201, 409):
@@ -40,7 +46,7 @@ def main() -> int:
 
     login = client.post(
         "/api/v1/auth/login",
-        data={"username": USERNAME, "password": PASSWORD},
+        data={"username": USERNAME, "password": password},
     )
     login.raise_for_status()
     access_token = login.json()["access_token"]

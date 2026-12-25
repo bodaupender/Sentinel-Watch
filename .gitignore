@@ -287,3 +287,36 @@ agent/.venv-win/
 # Generated OpenAPI export (verification artifact, not source). Regenerate on
 # demand; do not publish a stale schema snapshot.
 /backend/openapi.json
+
+# Private internship submission materials
+/deliverables/
+
+# Local endpoint state, review material and cloud tooling
+agent_identity.json*
+**/queue/
+**/spool/
+**/eventlog_bookmarks.json*
+.vercel/
+*.db-journal
+/docs/history/
+/docs/development/PHASE*
+/docs/02-phase-reports/PHASE*
+/docs/01-baseline-audit/PHASE*
+/docs/phase6/
+/docs/phase8/*
+!/docs/phase8/wp-08-compression/
+/docs/phase8/wp-08-compression/*
+!/docs/phase8/wp-08-compression/wire/
+
+# Additional local audit records from the original public tree
+/docs/00-project-overview/SENTINELWATCH_REMEDIATION_ROADMAP.md
+/docs/01-baseline-audit/BASELINE_TEST_REPORT.md
+/docs/01-baseline-audit/DETECTION_AUDIT.md
+/docs/01-baseline-audit/DETECTION_REMEDIATION_PLAN.md
+/docs/01-baseline-audit/FEATURE_IMPLEMENTATION_MATRIX.md
+/docs/01-baseline-audit/PROJECT_AUDIT.md
+/docs/01-baseline-audit/REMEDIATION_REPORT.md
+/docs/01-baseline-audit/SECURITY_TEST_RESULTS.md
+/docs/01-baseline-audit/SENTINELWATCH_MASTER_DEFECT_REGISTER.md
+/docs/01-baseline-audit/TECHNICAL_DEBT.md
+/docs/01-baseline-audit/TELEMETRY_AUDIT.md
