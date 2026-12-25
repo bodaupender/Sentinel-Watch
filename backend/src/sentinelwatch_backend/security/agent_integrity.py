@@ -121,6 +121,9 @@ async def raise_integrity_alerts(
                 description=finding["summary"],
                 dedup_key=dedup_key,
                 dedup_window_seconds=INTEGRITY_DEDUP_WINDOW_SECONDS,
+                first_seen=now,
+                last_seen=now,
+                occurrence_count=1,
                 mitre_techniques=["T1562"],
                 mitre_tactics=["defense-evasion"],
                 created_at=now,
@@ -159,6 +162,7 @@ async def check_agent_liveness(
     Returns the list of agent IDs that received a new alert.
     """
     from ..models.agent import Agent
+    from ..models.agent_status import AgentStatus, normalize_agent_status
     from ..models.alert import Alert
     from ..models.audit import AuditLog
 
@@ -178,7 +182,34 @@ async def check_agent_liveness(
     ).scalars().all()
 
     alerted: List[str] = []
+    changed = False
     for agent in rows:
+        last_heartbeat = agent.last_heartbeat
+        if last_heartbeat is not None and last_heartbeat.tzinfo is None:
+            last_heartbeat = last_heartbeat.replace(tzinfo=timezone.utc)
+        silent_seconds = int((now - last_heartbeat).total_seconds()) if last_heartbeat else 0
+        # Persist the offline transition independently of alert throttling so a
+        # stale stored "online" value never survives a backend restart.
+        transitioned_offline = False
+        if silent_seconds > threshold_seconds and normalize_agent_status(
+            getattr(agent, "status", None)
+        ) in (AgentStatus.ONLINE.value, AgentStatus.DEGRADED.value, AgentStatus.STALE.value):
+            agent.status = AgentStatus.OFFLINE.value
+            changed = True
+            transitioned_offline = True
+            from ..notifications.service import notify_endpoint_event
+            await notify_endpoint_event(
+                db,
+                agent=agent,
+                kind="endpoint_offline",
+                severity="high",
+                message=(
+                    f"Endpoint {agent.hostname} has not sent an authenticated heartbeat for "
+                    f"{silent_seconds} seconds (threshold {threshold_seconds} seconds)."
+                ),
+                event_key=(last_heartbeat.isoformat() if last_heartbeat else now.strftime("%Y-%m-%dT%H:%M")),
+            )
+        _ = transitioned_offline
         dedup_key = f"{LIVENESS_ALERT_RULE_ID}|{agent.id}"
         existing = (
             await db.execute(
@@ -191,10 +222,6 @@ async def check_agent_liveness(
         ).first()
         if existing is not None:
             continue
-        last_heartbeat = agent.last_heartbeat
-        if last_heartbeat is not None and last_heartbeat.tzinfo is None:
-            last_heartbeat = last_heartbeat.replace(tzinfo=timezone.utc)
-        silent_seconds = int((now - last_heartbeat).total_seconds()) if last_heartbeat else 0
         summary = f"Agent {agent.hostname} has not sent a heartbeat for {silent_seconds} seconds"
         db.add(
             Alert(
@@ -210,6 +237,9 @@ async def check_agent_liveness(
                 ),
                 dedup_key=dedup_key,
                 dedup_window_seconds=alert_interval_seconds,
+                first_seen=now,
+                last_seen=now,
+                occurrence_count=1,
                 mitre_techniques=["T1562.001"],
                 mitre_tactics=["defense-evasion"],
                 created_at=now,
@@ -230,6 +260,6 @@ async def check_agent_liveness(
         audit_row.timestamp = now
         db.add(audit_row)
         alerted.append(agent.id)
-    if alerted:
+    if alerted or changed:
         await db.commit()
     return alerted

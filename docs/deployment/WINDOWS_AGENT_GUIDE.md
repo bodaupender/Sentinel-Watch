@@ -1,7 +1,7 @@
 # SentinelWatch Windows Agent Installation Guide
 
-**Version:** 1.0
-**Date:** 2026-11-12
+**Version:** 1.1
+**Date:** 2026-12-25
 
 ---
 
@@ -17,50 +17,67 @@ Windows 10 and Windows 11 are the implementation targets. This worktree has not 
 
 The agent requires Python 3.12 or later for the source installation path. The current repository does not provide a signed standalone installer or prebuilt agent binary.
 
+## Installing from a GitHub archive
+
+Use a fresh, administrator-controlled staging folder such as `C:\Program Files\SW`. Download the ZIP for the exact approved commit and verify every file against an independently supplied SHA-256 manifest. Run the commands below from the extracted project root in elevated PowerShell. A standard user needs an administrator for installation. Stop if Windows blocks execution and request an approved signed package or administrator assistance. Do not bypass execution policy. Do not run directly from Downloads, a shared folder, or a network drive.
+
+Keep the default short installation and data paths. Setup uses a protected temporary directory under the installation root to avoid long pywin32 paths. If Windows reports error 206, use a shorter protected extraction path without changing Windows policy. The source ZIP does not include Python or offline dependencies.
+
 ## Runtime and permissions
 
-The repository's service command installs `SentinelWatchAgent` with automatic startup and restart recovery. Its default account is LocalSystem. That account has broad machine privileges; a least-privilege service account is not configured automatically. The installer supports the built-in LocalService and NetworkService accounts, but their collector access must be validated on the target Windows version.
+Use an elevated PowerShell session in a trusted, reviewed release directory. The installer and package build metadata execute with administrator privileges. Protect the release source from modification during setup. Use the standard all-users installation of 64-bit Python 3.12 with venv and ensurepip. The tested interpreter was Python 3.12.10. Provisioning requires HTTPS access to PyPI and files.pythonhosted.org for compatible Windows wheels. New runtimes skip bundled pip and bootstrap pip 26.3.1 from a SHA-256 pinned wheel. Review the pinned URL and digest together before upgrading. A download or checksum error stops installation before service activation. Versions follow agent/pyproject.toml and are not locked.
 
-The agent reads process and service metadata and selected Windows Event Log channels. Access-denied results are reported as collection errors; missing values are not filled with invented data. Protect the agent configuration file because it contains the enrollment token. The agent stores its enrolled identity using Windows DPAPI for the account that runs it. Run the service and agent under one consistent account and do not run a second copy of the agent against the same identity directory.
+The protected installer currently accepts only SentinelWatchAgent running as LocalSystem, with its broad Windows privileges, in the standard paths below. It refuses custom layouts, other accounts and unrecognized legacy registrations. Review legacy migrations separately. Never change the DPAPI account or copy a console identity to a different account.
+
+- Each candidate lives under `C:\Program Files\SentinelWatch\Agent\runtime-<guid>`. Its virtual environment contains a non-editable wheel and its dependencies. The installer checks owners, ACLs and reparse points. New protected directories grant full control to Administrators and SYSTEM.
+- SCM launches the quoted system python.exe directly with `-I -S "<runtime>\service-host.py" serve SentinelWatchAgent`. This avoids relying on a virtual environment launcher forwarding SCM startup, global site initialization, editable .pth files, user packages or PythonService.exe lookup. The host sets its working directory to the candidate and loads its private packages and pywin32 DLLs. It dispatches through servicemanager.
+- Configuration is `C:\ProgramData\SentinelWatch\Agent\config\agent.yaml`. Keep the data root, logs, checkpoints, encrypted queue and identity under this protected ProgramData tree. Preserve it across upgrades. The service ignores SW_AGENT_ overrides. The console has separate configuration discovery and environment settings.
 
 ## Install and run the agent service
 
-On each endpoint, extract or clone the project, then open an elevated PowerShell window in the project folder. Create the agent environment and configuration:
+### Preflight without registration
+
+From the repository root in elevated PowerShell, run
 
 ```powershell
-Push-Location .\agent
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -e .
-Copy-Item .\config\agent.yaml.example .\config\agent.yaml
+.\scripts\install-agent.ps1 -Action Preflight -PythonPath 'C:\Program Files\Python312\python.exe'
 ```
 
-Edit `agent\config\agent.yaml` to set `backend.url` to the central server's HTTPS URL and `agent.enrollment_token` to a token generated for the intended organization. Keep `data_dir` on a local disk. Restrict the config file to Administrators and SYSTEM before installation; do not put the token in a command argument or commit the populated config. Enrollment uses the token only once: after the agent receives its endpoint credentials, it removes the token from its protected identity and keeps only a one-way token marker for restart detection. You may clear `agent.enrollment_token` from the config after successful enrollment; the agent will keep using its saved credentials. To re-enroll, supply a newly generated token.
+This creates a candidate in Program Files and checks package consistency, isolated imports and DLL locations. Expect “Runtime probe passed” and “Candidate verified”. It does not register, start or stop services or use an enrollment token. If blocked, inspect the named path, owner, ACL or missing module. Check PyPI connectivity and Windows wheel support. Avoid user installs and editable installs. Candidates are retained for review. Install and upgrade build fresh candidates and repeat the checks.
 
-Install and start the service while still in the `agent` folder:
+### Installation after separate approval
+
+Use a fresh authorized endpoint and an enrollment token for the intended organization. For a previously enrolled machine, confirm the original account, organization and protected data are correct before proceeding. A new token cannot transfer an existing endpoint between organizations.
 
 ```powershell
-.\.venv\Scripts\sentinelwatch-agent.exe --config .\config\agent.yaml install
-.\.venv\Scripts\sentinelwatch-agent.exe --config .\config\agent.yaml start
-Get-Service SentinelWatchAgent
+$backend = Read-Host 'Approved HTTPS backend base URL'
+.\scripts\install-agent.ps1 -Action Install -PythonPath 'C:\Program Files\Python312\python.exe' -BackendUrl $backend
+.\scripts\install-agent.ps1 -Action Status
 ```
 
-Check `agent\data\logs\agent.log` for enrollment and collection results. The dashboard should show this endpoint after the first successful heartbeat and process/service uploads. Monitoring continues when the browser closes, as long as the service and server remain available.
+Use the secure token prompt. A pre-existing configuration takes precedence. The agent scrubs the token after successful credential persistence. Check SCM image, state, dashboard organization, advancing heartbeat and telemetry. Running alone does not prove enrollment. Delayed automatic startup is the default. Disabled services stay stopped.
 
-Stop or remove the service registration with:
+### Maintenance
+
+Run only the desired operation during an approved maintenance window.
 
 ```powershell
-.\.venv\Scripts\sentinelwatch-agent.exe --config .\config\agent.yaml stop
-.\.venv\Scripts\sentinelwatch-agent.exe --config .\config\agent.yaml remove
+.\scripts\install-agent.ps1 -Action Upgrade
+.\scripts\install-agent.ps1 -Action Repair
+.\scripts\install-agent.ps1 -Action Status
 ```
 
-Service installation and recovery have code paths but have not been exercised against the Windows Service Control Manager in this environment. Validate them on a supported Windows test machine before production use.
+Upgrade and Repair stage new code and switch the existing service image after checks. They retain the account, prior start mode, recovery policy and configuration. A running service is restarted and a stopped one remains stopped. Repair replaces the runtime. It does not reconstruct missing configuration or repair an unrecognized SCM entry. If activation fails, the installer attempts to remove its own new registration or restore the previous image and running state. Check SCM and rollback errors before retrying. Do not delete previous runtime directories or data while investigating.
 
----
+### Verification boundary
+
+Phase 62A verified package creation, pip check, isolated imports, native DLL origins, synthetic configuration preservation and mocked SCM operations. The build trial used a disposable directory with directory protection checks substituted. Elevated directory creation, real SCM registration, startup, recovery, reboot, network loss and uninstall remain unverified. Verify these on an authorized Windows test endpoint before production rollout.
+
+
 
 ## Configuration
 
-Use `agent/config/agent.yaml.example` as the template. It is JSON-formatted YAML and uses nested keys. The agent loads the explicitly supplied `--config` path; without it, it checks `config/agent.yaml`, `../config/agent.yaml`, then `/etc/sentinelwatch/agent.yaml` relative to its working directory.
+Use `agent/config/agent.yaml.example` as the template. It is JSON-formatted YAML and uses nested keys. For console use, the agent loads the explicitly supplied `--config` path; without it, it checks `config/agent.yaml`, `../config/agent.yaml`, then `/etc/sentinelwatch/agent.yaml` relative to its working directory.
 
 Set these fields before first run:
 
@@ -71,14 +88,22 @@ backend:
 agent:
   enrollment_token: "<token generated for the intended organization>"
   tags: "optional,comma,separated,tags"
-data_dir: "data"
+data_dir: 'C:\ProgramData\SentinelWatch\Agent'
 collection:
   process: 30
   service: 30
   heartbeat: 30
+batching:
+  persistent_queue_enabled: true
+  queue_directory: "queue"
+  max_queue_bytes: 268435456
+service_install:
+  start_type: "delayed_auto"
+  failure_restart_delays_ms: [10000, 30000, 120000]
+  failure_reset_seconds: 86400
 ```
 
-The checked-in example contains additional sections and safe sample defaults. Do not commit the populated config or expose its enrollment token. Environment overrides use the `SW_AGENT_` prefix and `__` between nested names, for example `SW_AGENT_BACKEND__URL` and `SW_AGENT_AGENT__ENROLLMENT_TOKEN`.
+The checked-in example contains additional sections and safe sample defaults. Do not commit the populated config or expose its enrollment token. Console environment overrides use the `SW_AGENT_` prefix and `__` between nested names, for example `SW_AGENT_BACKEND__URL` and `SW_AGENT_AGENT__ENROLLMENT_TOKEN`.
 
 ## Signed configuration
 
@@ -108,11 +133,23 @@ Registration and telemetry routes are currently:
 
 ## Collection and privacy
 
-The example defaults to process collection every 30 seconds, service collection every 30 seconds, heartbeat every 30 seconds, event log every 10 seconds and startup inventory every hour. Values are configurable and bounded by the agent schema. The process collector sends command lines by default (`process.collect_cmdline: true`); turn this off where command-line data is not appropriate. The collector applies configured redaction patterns to collected command lines. Process/service hash collection is disabled in the example because it adds file I/O. Failed telemetry uploads are returned to a bounded in-memory queue, controlled by `batching.max_pending_records` (default 10,000). If that queue fills, the oldest queued records are dropped and the agent logs the count; queued data does not currently survive an agent process or machine restart.
+The example defaults to process collection every 30 seconds, service collection every 30 seconds, heartbeat every 30 seconds, event log every 10 seconds and startup inventory every hour. Values are configurable and bounded by the agent schema. The process collector sends command lines by default (`process.collect_cmdline: true`); turn this off where command-line data is not appropriate. The collector applies configured redaction patterns to collected command lines. Process/service hash collection is disabled in the example because it adds file I/O.
+
+Failed telemetry uploads are returned to a bounded in-memory queue (`batching.max_pending_records`, default 10,000; `max_pending_bytes`, default 32 MiB) **and** spooled atomically to `queue_directory` so batches survive a service restart, crash or long backend outage. The disk spool is bounded by `max_queue_bytes` (default 256 MiB); when full, the oldest spooled batches are removed first, every dropped record is counted in health, and the overflow is logged. Spool files are removed only after the backend acknowledges the batch; replay is idempotent. A corrupt spool file is quarantined (renamed) and reported, not loaded.
+
+### Event log checkpoints and channels
+
+The event-log collector reads forward per channel using persistent per-channel record-number bookmarks stored in `eventlog.bookmark_file` (default `state/eventlog_bookmarks.json`). Checkpoints advance in memory while a poll runs and are written atomically only after the polled records were handed to the agent queue. A crash before that commit re-reads the records; backend idempotency removes duplicates using channel + Windows record ID + event ID + original event timestamp.
+
+On first start with no bookmark, the collector reads at most `eventlog.initial_backfill_hours` (default 1 hour) and marks those events with `extracted.backfill = true`; set it to `0` to start at the newest event. Log clearing or rotation (committed bookmark newer than the channel's newest record, or older than the oldest retained record) is detected, logged and reported in heartbeat `eventlog_channels` status. Corrupt bookmark files are quarantined and collection restarts with a fresh backfill window.
+
+Required channels are `Security`, `System`, `Application`. Optional channels — `Microsoft-Windows-PowerShell/Operational`, `Microsoft-Windows-Sysmon/Operational`, `Microsoft-Windows-Windows Defender/Operational`, `Microsoft-Windows-TaskScheduler/Operational` — are collected when installed and enabled. A missing optional channel is recorded as `available: false, reason: channel_not_found` in heartbeat health rather than as a collector failure. Event IDs are filtered by `eventlog.event_ids` (default includes 1102, 4103, 4104, 4624, 4625, 4648, 4672, 4688, 4689, 4697–4702, 4720, 4728, 4732, 4740, 7045, 7036). Sysmon event types depend entirely on the installed Sysmon configuration; the agent neither installs Sysmon nor changes its configuration. Audit policy must enable the relevant events (for example process creation 4688 and PowerShell script-block logging 4104) for them to appear.
 
 Service inventory is enumerated with `psutil`'s Windows service interface. Fields not exposed by that interface, including some service configuration details, are left unavailable rather than fabricated. Process and service telemetry is uploaded in batches; local buffering and Windows service recovery are present in the code but have not been validated in an SCM runtime test here.
 
 The agent identity file is stored beneath `data_dir` and protects credentials with Windows DPAPI for the account that runs the agent. DPAPI data is account-specific. Choose the service account and data directory before first enrollment. Do not run interactively under one account and then switch the same identity directory to LocalSystem or another account. If a prior identity cannot be decrypted, the agent refuses to replace it; preserve it and investigate instead of deleting it.
+
+Normal restarts, upgrades and configuration reloads restore the stored agent ID and credentials without re-enrolling. Hostname or OS-build changes refresh the descriptive fingerprint while keeping the credential. A changed Windows MachineGuid (cloned VM or restored disk) is treated as an identity conflict: the agent keeps the original fingerprint file, refuses automatic re-enrollment, and logs `identity_machine_guid_conflict`. Resolve it by generating a new enrollment token for the intended organization and re-enrolling explicitly; do not copy identity directories between machines. A failed re-enrollment attempt restores the previous working identity. Organization boundaries are enforced by the backend (HTTP 409 for an existing machine GUID enrolled in another organization); endpoints are never moved silently.
 
 ## Troubleshooting
 
@@ -125,21 +162,20 @@ The agent identity file is stored beneath `data_dir` and protects credentials wi
 | Process/service fields are missing | Access-denied and unsupported fields may be omitted. Run under an account with the required read permissions and inspect collector health/logs. |
 | High CPU or disk activity | Leave hash collection disabled unless needed; reduce the collection frequency only within the supported bounds. |
 
-The default log file is `data/logs/agent.log` relative to `data_dir`. Adjust `logging.file` and `logging.level` in the configuration as needed. To check the service state:
+The installer places logs under ProgramData. Adjust `logging.file` and `logging.level` in the configuration as needed. To check the service state:
 
 ```powershell
 Get-Service SentinelWatchAgent
-Get-Content .\data\logs\agent.log -Tail 100
+Get-Content 'C:\ProgramData\SentinelWatch\Agent\logs\agent.log' -Tail 100
 ```
 
 ## Stop, remove, and preserve endpoint data
 
-To stop or remove the SCM registration, run these from the same agent working directory and with the same service name/config used at installation:
+After approval, use the installer to stop and unregister the service. Keep the default data retention. The optional -PurgeData switch destroys endpoint data and requires a separate decision.
 
-```powershell
-.\.venv\Scripts\sentinelwatch-agent.exe --config .\config\agent.yaml stop
-.\.venv\Scripts\sentinelwatch-agent.exe --config .\config\agent.yaml remove
-```
+~~~powershell
+.\scripts\install-agent.ps1 -Action Uninstall
+~~~
 
 Removing the service registration does not revoke the server-side agent credential and does not erase local identity, queue, bookmark or log files. Revoke the endpoint from the SentinelWatch server when it should no longer report. Preserve `data_dir` unless you have separately decided to dispose of its contents; it contains the endpoint identity and may contain queued telemetry.
 
@@ -148,7 +184,11 @@ Removing the service registration does not revoke the server-side agent credenti
 - The configured service account defaults to LocalSystem, which has broad privileges. LocalService and NetworkService are accepted options, but their access requirements have not been validated across Windows versions.
 - The project uses bearer-token authentication over TLS plus optional Ed25519 signed-configuration enforcement. End-to-end mTLS certificate issuance, rotation, revocation and proxy deployment are not operational. It does not provide a signed standalone installer, Windows package deployment, or enforced certificate pinning (`tls.pin_sha256` is not enforced by the HTTP client).
 - Do not expose the backend over plain HTTP outside an isolated development setup. The current application does not enforce HTTPS at every server entry point.
-- Do not treat local logs or telemetry as encrypted at rest based on this guide; storage protection depends on the host and backend database configuration.
+- The offline telemetry spool is encrypted at rest with AES-GCM. Its random key is protected with machine-scope Windows DPAPI (`.spool.key` in the queue directory); the service-account ACL restricts access. Existing plaintext spool records are migrated to encrypted form on startup. If the key file is lost, the affected spool records cannot be decrypted and are quarantined; the endpoint identity is separate and is not lost. Local log files are not encrypted; protect the host and log directory with filesystem ACLs.
+- Persistent endpoint credentials are protected with machine-scope Windows DPAPI so a LocalSystem, LocalService or NetworkService service-account migration keeps the identity readable. Backward compatibility for user-scope DPAPI identities from earlier releases is retained. After confirmed enrollment the one-time `agent.enrollment_token` is scrubbed from `config/agent.yaml`; do not reuse it. If identity files are lost, issue a new enrollment token and configure it explicitly on the endpoint.
+- The queue, identity and config directories must be restricted to the service account, SYSTEM and Administrators. The installer applies restrictive ACLs; verify them after manual changes.
 - Windows 10/11, service startup/recovery, and install/remove flows require validation on supported Windows test machines before production use. Windows Server support is not tested.
+- The agent is distributed as Python source installed into a private runtime under Program Files; there is no signed MSI, EXE or MSIX. Code signing and enterprise application-control approval are external prerequisites. No executable or installer signature is claimed.
+- Endpoint telemetry coverage is partial: process, service, startup and selected event-log channels are implemented; Sysmon, PowerShell, Defender and TaskScheduler coverage depends on installed channels and policy. Dedicated network-connection, DNS, Defender-posture, firewall, BitLocker and Windows Update collectors are not implemented; no EDR-style packet capture or historical network visibility exists.
 
 This guide documents the checked-in implementation, not a security or compliance certification.

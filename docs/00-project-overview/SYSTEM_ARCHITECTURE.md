@@ -28,8 +28,6 @@
 > the intended deployment. The backend also supports SQLite in this repository;
 > the PostgreSQL path has not been verified in this review. See
 > [docs/security/ENTERPRISE_SECURITY_CONTROLS.md](../security/ENTERPRISE_SECURITY_CONTROLS.md)
-> and
-> [deliverables/ENTERPRISE_SECURITY_IMPLEMENTATION_REPORT_2026-12-23.md](../../deliverables/ENTERPRISE_SECURITY_IMPLEMENTATION_REPORT_2026-12-23.md)
 > for verified capabilities and remaining limitations.
 
 ---

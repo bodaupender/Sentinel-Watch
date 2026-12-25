@@ -265,7 +265,10 @@ _IDENTITY_FIELDS = {
     "process": ("pid", "name", "collected_at", "sequence"),
     "service": ("name", "status", "start_type", "collected_at", "sequence"),
     "startup": ("source", "name", "command", "collected_at", "sequence"),
-    "eventlog": ("source", "channel", "record_id", "event_id", "event_timestamp", "sequence"),
+    # Event log identity is the Windows record itself, never the agent's
+    # per-payload ``sequence``. Re-reading the same record after a restart or
+    # checkpoint replay assigns a new sequence and must still deduplicate.
+    "eventlog": ("channel", "record_id", "event_id", "event_timestamp"),
 }
 
 
@@ -284,6 +287,10 @@ def compute_dedup_key(telemetry_type: str, agent_id: str, record: Dict[str, Any]
     identity = {}
     for field in _IDENTITY_FIELDS.get(telemetry_type, ()):
         value = record.get(field)
+        if telemetry_type == "eventlog" and field == "channel":
+            # Ingestion renames ``channel`` to ``source`` before persistence;
+            # accept either spelling so pre- and post-mapping retries match.
+            value = value or record.get("source")
         if isinstance(value, datetime):
             value = value.astimezone(timezone.utc).isoformat()
         identity[field] = value

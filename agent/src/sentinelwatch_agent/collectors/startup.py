@@ -405,16 +405,21 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
     async def _collect_scheduled_tasks(
         self,
     ) -> Tuple[List[StartupTelemetry], List[CollectionError]]:
-        """Collect scheduled tasks using COM interface."""
+        """Query scheduled tasks with the Windows system utility."""
         records: List[StartupTelemetry] = []
         errors: List[CollectionError] = []
 
         try:
             # Use schtasks command for compatibility
             import subprocess
+            import win32api
+            utility = Path(win32api.GetSystemDirectory()) / "schtasks.exe"
+            if not utility.is_absolute():
+                raise ValueError("Missing Windows system directory")
             result = await asyncio.to_thread(
                 subprocess.run,
-                ["schtasks", "/query", "/fo", "csv", "/v"],
+                [str(utility), "/query", "/fo", "csv", "/v"],
+                shell=False,
                 capture_output=True,
                 text=True,
                 timeout=30,

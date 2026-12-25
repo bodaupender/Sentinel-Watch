@@ -6,15 +6,13 @@
 **Base release:** v1.0.1 (`5865fee`)
 **Commits to include:** `889cc8c`, `9b024d1`, plus the remediation changes in the working tree
 
-> The repository owner must review these changes, run the checks in
-> `deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md`, commit them,
-> push, and create the tag. This document does not create a release.
+> Before tagging, review the changes and run the [deployment checklist](FINAL_DEPLOYMENT_CHECKLIST.md).
 
 ## Summary
 
 v1.0.2 fixes the open audit findings from the 21 December 2026 review and adds
 the 12 enterprise security controls recorded in
-`deliverables/ENTERPRISE_SECURITY_IMPLEMENTATION_REPORT_2026-12-23.md`. It
+[Enterprise Security Controls](../security/ENTERPRISE_SECURITY_CONTROLS.md). It
 closes all High Bandit findings in the Windows agent, repairs both Ruff
 configurations, removes dead and duplicate backend code, replaces placeholder
 agent-config signatures with real signatures, and updates the documentation to
@@ -123,8 +121,7 @@ match the code.
 
 ## Verification at preparation time (final integration pass)
 
-- Backend: 561 tests pass; coverage 67%. See
-  `deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md`.
+- Backend: 561 tests pass; coverage 67%.
 - Windows agent: 228 tests pass; coverage 62%.
 - Frontend: 187 tests pass; type check, lint, production build and
   `npm audit` pass (0 vulnerabilities).

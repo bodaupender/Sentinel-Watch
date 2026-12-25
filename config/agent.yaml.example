@@ -64,6 +64,7 @@ collection:
   startup: 3600
   eventlog: 10
   health: 60
+  heartbeat: 30
   config: 300
 
 # Batching configuration
@@ -79,6 +80,12 @@ batching:
   max_pending_bytes: 33554432
   # Collectors slow down once any buffer reaches this fraction of capacity.
   backpressure_threshold: 0.8
+  # Failed batches are written to a bounded on-disk spool so telemetry survives
+  # a service restart or a long backend outage. Oldest batches are removed
+  # first when the spool is full and every dropped record is counted in health.
+  persistent_queue_enabled: true
+  queue_directory: "queue"
+  max_queue_bytes: 268435456
   # Wire compression is not implemented (WP-08): the agent always sends
   # uncompressed JSON with no Content-Encoding. `compress: true` is rejected
   # at startup; `compression_level` is reserved for a future implementation.
@@ -90,18 +97,42 @@ eventlog:
     - 'Security'
     - 'System'
     - 'Application'
+  # Collected only when installed/enabled. Missing optional channels are
+  # reported as unavailable in the heartbeat, not as collector errors.
+  optional_channels:
+    - 'Microsoft-Windows-PowerShell/Operational'
+    - 'Microsoft-Windows-Sysmon/Operational'
+    - 'Microsoft-Windows-Windows Defender/Operational'
+    - 'Microsoft-Windows-TaskScheduler/Operational'
   event_ids:
+    - 1102
+    - 4103
+    - 4104
+    - 4624
+    - 4625
+    - 4648
+    - 4672
     - 4688
     - 4689
-    - 7045
-    - 7036
+    - 4697
     - 4698
     - 4699
     - 4700
     - 4701
     - 4702
+    - 4720
+    - 4728
+    - 4732
+    - 4740
+    - 7045
+    - 7036
   max_events_per_poll: 1000
-  bookmark_file: "data/eventlog_bookmarks.json"
+  # On first start (no bookmark) read at most this many hours of history.
+  # Historical records are marked as backfill in extracted metadata; set 0 to
+  # start at the newest event and wait for new activity.
+  initial_backfill_hours: 1
+  max_scan_per_poll: 5000
+  bookmark_file: "state/eventlog_bookmarks.json"
 
 # Process collection configuration
 process:
@@ -163,9 +194,17 @@ service_install:
   name: "SentinelWatchAgent"
   display_name: "SentinelWatch Monitoring Agent"
   description: "SentinelWatch Windows Endpoint Monitoring Agent"
-  start_type: "auto"
+  # auto, delayed_auto, manual, or disabled. delayed_auto is recommended on
+  # desktops to avoid competing with boot-time services.
+  start_type: "delayed_auto"
+  # LocalSystem can read the Security channel. LocalService/NetworkService
+  # need Event Log Readers group membership or channel ACL review.
   account: "LocalSystem"
   dependencies: ""
+  # SCM restart delays in milliseconds after unexpected exits. No reboot
+  # action is registered.
+  failure_restart_delays_ms: [10000, 30000, 120000]
+  failure_reset_seconds: 86400
 
 # Data directory
 data_dir: "data"

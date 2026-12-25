@@ -297,8 +297,8 @@ class ServiceCollector(BaseCollector[ServiceTelemetry]):
                     if parent_stat.st_mode & stat_module.S_IWOTH:
                         audit.directory_writable_by_user = True
                     audit.is_in_writable_location = audit.directory_writable_by_user
-            except Exception:
-                pass
+            except (OSError, ValueError) as exc:
+                self.logger.warning("service_permission_check_incomplete", error_type=type(exc).__name__)
 
         # Check for suspicious names
         suspicious_keywords = [
@@ -372,12 +372,9 @@ class ServiceCollector(BaseCollector[ServiceTelemetry]):
             if not os.path.exists(clean_path):
                 return None
 
-            # This would use wintrust or similar Windows APIs
-            # For now, return basic info
-            return ServiceSignatureInfo(
-                is_signed=False,
-                verification_error="Signature verification not implemented",
-            )
+            # Signature verification is not implemented yet. Return unknown
+            # (None) instead of falsely reporting the binary as unsigned.
+            return None
         except Exception as e:
             self.logger.debug("signature_check_failed", path=file_path, error=str(e))
             return None

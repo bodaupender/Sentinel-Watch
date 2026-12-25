@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+from phase8_test_mail import test_code
 import signal
 import socket
 import subprocess
@@ -25,6 +27,7 @@ from pathlib import Path
 
 import httpx
 
+TEST_KEY = secrets.token_urlsafe(40)
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
 AGENT = ROOT / "agent"
@@ -33,7 +36,7 @@ if not AGENT_PYTHON.exists():  # pragma: no cover - POSIX contributor machines
     AGENT_PYTHON = AGENT / ".venv" / "bin" / "python"
 
 ANALYST = "soc.phase8"
-PASSWORD = "Phase8-Analyst-Password-2026"
+PASSWORD = secrets.token_urlsafe(24)
 
 
 def free_port() -> int:
@@ -46,7 +49,7 @@ def backend_environment(workdir: Path, port: int) -> dict:
     env = dict(os.environ)
     env.update(
         {
-            "PYTHONPATH": str(BACKEND / "src"),
+            "PYTHONPATH": os.pathsep.join([str(BACKEND / "src"), str(ROOT / "scripts")]),
             "SW_BACKEND_ENVIRONMENT": "test",
             "ENVIRONMENT": "test",
             "SW_BACKEND_SERVER__HOST": "127.0.0.1",
@@ -56,7 +59,9 @@ def backend_environment(workdir: Path, port: int) -> dict:
             "SW_BACKEND_DATABASE__URL": (
                 f"sqlite+aiosqlite:///{(workdir / 'e2e.db').as_posix()}"
             ),
-            "SW_BACKEND_AUTH__JWT_SECRET": "phase8-e2e-secret-not-for-production",
+            "SW_BACKEND_AUTH__JWT_SECRET": TEST_KEY,
+            "SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED": "true",
+            "SW_TEST_INBOX": str(workdir),
             "SW_BACKEND_LOGGING__FILE": str(workdir / "backend.log"),
             "SW_BACKEND_RATE_LIMITING__ENABLED": "false",
             "SW_BACKEND_RETENTION__ENABLED": "false",
@@ -72,7 +77,7 @@ def start_backend(workdir: Path, port: int):
             sys.executable,
             "-m",
             "uvicorn",
-            "sentinelwatch_backend.main:create_app",
+            "phase8_test_mail:create_app",
             "--factory",
             "--host",
             "127.0.0.1",
@@ -169,6 +174,7 @@ def main() -> int:
             json={
                 "username": ANALYST,
                 "email": "soc.phase8@example.com",
+                "verification_code": test_code(client, workdir, "soc.phase8@example.com"),
                 "full_name": "Phase 8 Analyst",
                 "password": PASSWORD,
             },
@@ -301,6 +307,7 @@ def main() -> int:
             json={
                 "username": "soc.phase8.second",
                 "email": "soc.phase8.second@example.com",
+                "verification_code": test_code(client, workdir, "soc.phase8.second@example.com"),
                 "full_name": "Second Tenant",
                 "password": PASSWORD + "-second",
             },

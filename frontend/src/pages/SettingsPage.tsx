@@ -1,3 +1,4 @@
+import { MailboxCode } from '@components/MailboxCode'
 import { useEffect, useMemo, useState } from 'react'
 import { Bell, Copy, KeyRound, Monitor, Moon, Palette, Server, Shield, Sun, User, UserPlus, Users } from 'lucide-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -9,7 +10,7 @@ import { Input } from '@components/ui/input'
 import { Label } from '@components/ui/label'
 import { Badge } from '@components/ui/badge'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@components/ui/tabs'
-import { Switch } from '@components/ui/switch'
+
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@components/ui/table'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@components/ui/dialog'
@@ -19,8 +20,8 @@ import { useAuthStore } from '@hooks/useAuthStore'
 import { useThemeStore } from '@hooks/useThemeStore'
 import api, { authApi } from '@lib/api'
 import { asArray, formatDateTime, getApiError } from '@lib/api-contracts'
-
-type NotificationPrefs = { email: boolean; push: boolean; alerts: boolean }
+import { NotificationPreferencesPanel } from '@components/NotificationPreferencesPanel'
+import { OrganizationInvitationsPanel } from '@components/OrganizationInvitationsPanel'
 
 interface OrgMembership {
   id: string
@@ -55,7 +56,8 @@ export function SettingsPage() {
   const setSelectedOrganizationId = useAuthStore((state) => state.setSelectedOrganizationId)
   const { theme, setTheme } = useThemeStore()
   const queryClient = useQueryClient()
-  const isAdmin = user?.role === 'admin'
+  const [proof, setProof] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
 
   const [activeTab, setActiveTab] = useState('profile')
   const [mfaSetup, setMfaSetup] = useState<{ secret: string; otpauth_url: string } | null>(null)
@@ -66,14 +68,6 @@ export function SettingsPage() {
   const [createUserOpen, setCreateUserOpen] = useState(false)
   const [newUser, setNewUser] = useState({ username: '', email: '', full_name: '', password: '', role: 'viewer' })
   const [deleteTarget, setDeleteTarget] = useState<ManagedUser | null>(null)
-  const [notifications, setNotifications] = useState<NotificationPrefs>(() => {
-    const defaults = { email: false, push: false, alerts: true }
-    try {
-      return { ...defaults, ...JSON.parse(localStorage.getItem('sentinelwatch-notifications') || '{}') }
-    } catch {
-      return defaults
-    }
-  })
 
   useEffect(() => setProfile({ email: user?.email || '', full_name: user?.full_name || '' }), [user])
 
@@ -84,6 +78,8 @@ export function SettingsPage() {
 
   const activeOrganizationId = selectedOrganizationId ?? organizationsQuery.data?.[0]?.id ?? null
 
+  const membershipRole = organizationsQuery.data?.find(org => org.id === activeOrganizationId)?.role
+  const isAdmin = membershipRole === 'owner' || membershipRole === 'admin'
   useEffect(() => {
     if (!selectedOrganizationId && organizationsQuery.data?.[0]?.id) {
       setSelectedOrganizationId(organizationsQuery.data[0].id)
@@ -97,7 +93,7 @@ export function SettingsPage() {
   })
 
   const usersQuery = useQuery({
-    queryKey: ['auth', 'users'],
+    queryKey: ['auth', 'users', activeOrganizationId],
     queryFn: async () => asArray<ManagedUser>((await api.get('/api/v1/auth/users?limit=500')).data),
     enabled: isAdmin,
   })
@@ -110,10 +106,16 @@ export function SettingsPage() {
     }))
   }, [membersQuery.data, usersQuery.data])
 
+  const changingEmail = profile.email.trim().toLowerCase() !== user?.email?.toLowerCase()
+  const [confirmExisting, setConfirmExisting] = useState(false)
+  const needsProof = changingEmail || confirmExisting
   const saveProfile = useMutation({
-    mutationFn: () => authApi.updateProfile({ email: profile.email.trim(), full_name: profile.full_name.trim() || null }),
+    mutationFn: () => authApi.updateProfile({ email: profile.email.trim(), ...(needsProof ? { verification_code: proof, current_password: confirmPassword } : {}), full_name: profile.full_name.trim() || null }),
     onSuccess: async () => {
       await checkAuth()
+      setConfirmExisting(false)
+      setConfirmPassword('')
+      setProof('')
       toast.success('Profile updated')
     },
     onError: (error) => toast.error(getApiError(error)),
@@ -224,14 +226,6 @@ export function SettingsPage() {
     }
   }
 
-  const updateNotification = (key: keyof NotificationPrefs, value: boolean) => {
-    setNotifications((current) => {
-      const next = { ...current, [key]: value }
-      localStorage.setItem('sentinelwatch-notifications', JSON.stringify(next))
-      return next
-    })
-  }
-
   const copySecret = async (secret: string) => {
     try {
       await navigator.clipboard.writeText(secret)
@@ -250,9 +244,9 @@ export function SettingsPage() {
           <>
             <span>Signed in as {user?.username}</span>
             <span aria-hidden="true">·</span>
-            <span className="capitalize">Role: {user?.role}</span>
+            <span className="capitalize">Account: {user?.role} · Organization: {membershipRole ?? '—'}</span>
             <span aria-hidden="true">·</span>
-            <span>Preferences marked local never leave this browser</span>
+            <span>Notification preferences are saved to your account</span>
           </>
         }
       />
@@ -292,7 +286,17 @@ export function SettingsPage() {
                   <Input id="role" value={user?.role ?? ''} disabled className="capitalize" />
                 </div>
               </div>
-              <Button onClick={() => saveProfile.mutate()} disabled={saveProfile.isPending || !profile.email.trim()}>
+              {!changingEmail && !user?.email_verified_at && (
+                <Button type="button" variant="outline" onClick={() => setConfirmExisting(!confirmExisting)}>
+                  {confirmExisting ? 'Cancel verification' : 'Verify existing email'}
+                </Button>
+              )}
+              {needsProof && <>
+                <MailboxCode profile email={profile.email} value={proof} onChange={setProof} />
+                <Label htmlFor="confirm-email-password">Current password</Label>
+                <Input type="password" id="confirm-email-password" autoComplete="current-password" value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} />
+              </>}
+              <Button onClick={() => saveProfile.mutate()} disabled={saveProfile.isPending || !profile.email.trim() || (needsProof && (!proof || !confirmPassword))}>
                 {saveProfile.isPending ? 'Saving…' : 'Save changes'}
               </Button>
             </CardContent>
@@ -423,24 +427,14 @@ export function SettingsPage() {
             <CardHeader>
               <CardTitle className="text-base">Notification preferences</CardTitle>
               <CardDescription>
-                These switches are local browser preferences only. The backend does not expose email, push or webhook delivery configuration,
-                so enabling them does not claim to send external notifications.
+                Preferences are stored by the backend per account and organization. Email delivery requires organization policy and server email configuration.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              {[
-                { key: 'alerts' as const, label: 'In-app alert indicators', description: 'Show unread alert counts and notification panels in the header' },
-                { key: 'email' as const, label: 'Email preference (local only)', description: 'Records your preference for a future backend mail integration; no email is sent' },
-                { key: 'push' as const, label: 'Browser push preference (local only)', description: 'Records your preference only; browser push is not configured in this build' },
-              ].map((item) => (
-                <div key={item.key} className="flex items-center justify-between gap-4 rounded-md border p-4">
-                  <div>
-                    <p className="text-sm font-medium">{item.label}</p>
-                    <p className="text-xs text-muted-foreground">{item.description}</p>
-                  </div>
-                  <Switch checked={notifications[item.key]} onCheckedChange={(checked) => updateNotification(item.key, checked)} />
-                </div>
-              ))}
+              <NotificationPreferencesPanel />
+              <Button variant="outline" asChild>
+                <Link to="/notifications">Open notification center and delivery history</Link>
+              </Button>
             </CardContent>
           </Card>
         </TabsContent>
@@ -483,6 +477,18 @@ export function SettingsPage() {
               )}
             </CardContent>
           </Card>
+
+          {isAdmin && activeOrganizationId && (
+            <Card className="mt-4">
+              <CardHeader>
+                <CardTitle className="text-base">Invitations</CardTitle>
+                <CardDescription>Invite users by email. Invitations expire, can be resent, and can be revoked before acceptance.</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <OrganizationInvitationsPanel organizationId={activeOrganizationId} />
+              </CardContent>
+            </Card>
+          )}
         </TabsContent>
 
         {isAdmin && (
@@ -491,11 +497,11 @@ export function SettingsPage() {
               <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <CardTitle className="text-base">User management</CardTitle>
-                  <CardDescription>Create accounts and manage organization roles. Administrators cannot delete their own account.</CardDescription>
+                  <CardDescription>Manage organization roles. Administrators cannot delete their own account.</CardDescription>
                 </div>
-                <Button onClick={() => setCreateUserOpen(true)} disabled={!activeOrganizationId}>
+                {user?.managed_creation_enabled && <Button onClick={() => setCreateUserOpen(true)} disabled={!activeOrganizationId}>
                   <UserPlus className="mr-2 h-4 w-4" /> Add user
-                </Button>
+                </Button>}
               </CardHeader>
               <CardContent>
                 {usersQuery.isLoading || membersQuery.isLoading ? (

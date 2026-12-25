@@ -71,9 +71,9 @@ Prerequisites: Windows 10/11, Python 3.12, and Node.js 20 or newer (the CI and r
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The installer creates isolated Python environments for the backend and Windows agent, installs the dashboard dependencies, creates a strong local JWT signing key in the ignored `.env` file, and starts the backend and dashboard on `127.0.0.1`. The launcher also starts the endpoint agent on this PC and provisions a random enrollment token in `.env`; collected telemetry is sent only to this PC's local backend. The dashboard opens at http://127.0.0.1:3000; the backend health check is at http://127.0.0.1:8001/health. In this local development setup, use the dashboard registration page to create the first organization owner. Public self-registration is disabled when backend debug mode is off.
+The installer creates isolated Python environments for the backend and Windows agent, installs the dashboard dependencies, creates a strong local JWT signing key in the ignored `.env` file, and starts the backend and dashboard on `127.0.0.1`. The launcher also starts the endpoint agent on this PC and provisions a random enrollment token in `.env`; collected telemetry is sent only to this PC's local backend. The dashboard opens at http://127.0.0.1:3000; the backend health check is at http://127.0.0.1:8001/health. For a new installation, use the first-owner command below. For hosted or local email verification, see the [email setup and rollout guide](docs/deployment/EMAIL_VERIFICATION.md).
 
-### Create the first owner in a production configuration
+### Create the first owner locally or on a private server
 
 After installing the backend and applying database migrations, create the initial owner from the server's local console. This command prompts for the password without echoing it, refuses to run once any user exists, and attaches the owner to the existing active organization when one is already present:
 
@@ -81,13 +81,13 @@ After installing the backend and applying database migrations, create the initia
 Push-Location .\backend
 try {
     .\.venv\Scripts\python.exe -m alembic upgrade head
-    .\.venv\Scripts\sentinelwatch-backend.exe create-owner
+    .\.venv\Scripts\python.exe -m sentinelwatch_backend.cli create-owner
 } finally {
     Pop-Location
 }
 ```
 
-The browser registration endpoint remains disabled outside debug mode. Run the bootstrap command on the server with access to its configured database; do not share the password or put it in a command argument.
+Browser registration requires explicit opt-in and a working email sender, including in debug mode. Run the bootstrap command on the server with access to its configured database; do not share the password or put it in a command argument.
 
 Stop the local agent, backend, and dashboard with:
 
@@ -144,9 +144,7 @@ SentinelWatch/
 ├── docs/                  # Documentation
 │   ├── 00-project-overview/   # Architecture and project overview
 │   ├── 01-baseline-audit/     # Baseline audit, threat model, security design
-│   ├── 02-phase-reports/      # Phase completion and verification reports
-│   ├── deployment/            # Deployment guides
-│   └── phase6/, phase8/       # Verification evidence and screenshots
+│   └── deployment/            # Deployment guides
 └── scripts/               # Development scripts
 ```
 
@@ -155,7 +153,7 @@ SentinelWatch/
 SentinelWatch follows defensive security principles:
 
 - **Least Privilege** - Agent uses read-only collection; run it with only the permissions needed for enabled collectors
-- **Agent Authentication** - Per-agent bearer tokens over TLS, Ed25519-signed configuration with optional fail-closed enforcement, and optional client-certificate fingerprint binding (`tls.require_client_cert`). A proxy certificate header is accepted only from a peer listed in `tls.trusted_proxy_ips`. End-to-end mTLS certificate issuance, rotation, revocation, and reverse-proxy deployment are not operational yet.
+- **Agent authentication** uses per-device credentials over TLS. Optional certificate checks require trusted proxy configuration. End-to-end mTLS provisioning remains incomplete.
 - **Input Validation** - Strict Pydantic validation on all telemetry
 - **Secret Redaction** - Automatic redaction of credentials from command lines
 - **Audit Trail** - Administrative action log with a local hash-chained audit file, no update or delete endpoints, and configured retention. Database audit rows are not hash-chained.
@@ -172,10 +170,7 @@ See [docs/01-baseline-audit/security-design.md](docs/01-baseline-audit/security-
 - [Data Flow](docs/01-baseline-audit/data-flow.md) - Detailed data flow diagrams
 - [Development Plan](docs/01-baseline-audit/development-plan.md) - Phase-by-phase implementation plan
 - [Acceptance Matrix](docs/01-baseline-audit/acceptance-matrix.md) - Implementation and verification status as reviewed on 2026-11-17
-- [API Reference](docs/api.md) - Dashboard and agent endpoint guide; the verified schema contains 92 operations on 73 paths and is served at `/docs` while the backend runs in debug mode
-- [Final Internship Report (PDF)](deliverables/SentinelWatch_Final_Internship_Report.pdf) / [DOCX](deliverables/SentinelWatch_Final_Internship_Report.docx) / [Markdown source](deliverables/SentinelWatch_Final_Internship_Report_2026-12-23.md) - Refreshed report dated 23 December 2026
-- [Final Verification Report](deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md) - Final local test, security, PostgreSQL and Windows runtime evidence
-- [Final Submission Checklist](deliverables/FINAL_SUBMISSION_CHECKLIST_2026-12-23.md) - Automated and manual release steps
+- [API Reference](docs/api.md) - Dashboard and agent endpoint guide; interactive API documentation is served at `/docs` while the backend runs in debug mode
 - [Deployment Security Checklist](docs/deployment/FINAL_DEPLOYMENT_CHECKLIST.md) - Production configuration checks for signing, TLS, MFA, limits and database
 - [Render and Vercel Deployment](docs/deployment/RENDER_VERCEL_DEPLOYMENT.md) - Render backend, PostgreSQL, Vercel frontend, environment variables and troubleshooting
 
@@ -186,17 +181,27 @@ Status distinguishes implementation from verification: a component may be implem
 | Phase | Status | Description |
 |-------|--------|-------------|
 | **Phase 1** | ✅ Complete | Architecture, security design, and project foundation |
-| Phase 2 | ✅ Complete | Windows monitoring agent: process, service, startup, and event-log collectors (228 tests) |
+| Phase 2 | ✅ Complete | Windows monitoring agent: process, service, startup, and event-log collectors |
 | Phase 3 | ✅ Implemented | Backend API and detection engine with a real condition evaluator |
-| Phase 4 | ✅ Implemented | SOC dashboard with 19 pages and 187 component/workflow tests |
+| Phase 4 | ✅ Implemented | SOC dashboard with 19 pages and component and workflow tests |
 | Phase 5 | ✅ Implemented | Detection rules and tests; rule-matrix and tenant-isolation suites |
 | Phase 6 | ✅ Implemented | Installer, release workflow, and security hardening (JWT, refresh rotation, headers, rate limiting) |
 | Phase 7 | ✅ Implemented | Idempotent ingestion, telemetry schema contract, runtime reliability |
 | Phase 8 | ✅ Implemented | Reliability and security: buffering, backpressure, stress verification, multi-tenant isolation |
 
-**Current verification (2026-12-23):** backend 561 tests, Windows agent 228 tests, and dashboard 187 tests pass (976 total); the dashboard type-check, lint, and production build succeed, and `npm audit` reports 0 vulnerabilities. Bandit reports no High or Medium findings in either Python project; `pip-audit`, the secret scan, and the Ruff F/E9/B gate pass. The evidence migration and application checks were also run on a disposable PostgreSQL server, and the agent ran live from source against a disposable backend with signed configuration and tamper detection. Known limitations: end-to-end agent mutual TLS (mTLS) certificate lifecycle and proxy deployment are not operational, AI investigation runs against a local Ollama instance only, the agent supports Windows only, tamper detection is not prevention, and Windows service/SCM behavior and hosted CI remain unverified. See `deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md` for the evidence-based report. [docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md](docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md) records the limitations known at audit time, some of which have since been addressed.
+### Email verification update, 25 December 2026
 
-Earlier baseline audits, per-phase reports, and work-package remediation records are preserved under [docs/01-baseline-audit/](docs/01-baseline-audit/) and [docs/history/](docs/history/). They are historical records and may describe issues that have since been fixed.
+The hosted dashboard uses Vercel, the API runs on Render, and PostgreSQL stores cloud data. For local setup, follow the first-owner instructions above. See the [email verification guide](docs/deployment/EMAIL_VERIFICATION.md) for sender configuration, throttling and rollout checks.
+
+| Test environment | Results |
+| --- | --- |
+| Isolated build | 617 backend and 198 frontend tests passed. PostgreSQL migration and rollback were tested on a disposable database. |
+| Windows checkout | 103 selected backend tests and all 198 frontend tests passed. Type checking, lint and production build succeeded. The repository secret scanner reported no findings. |
+
+The Windows results overlap with the isolated tests. Email tests used simulated delivery. Live inbox delivery and the hosted rollout of this update still need verification. The Windows agent last recorded 228 passing tests on 23 December and was not retested in this update.
+
+**Limitations** — The agent requires Windows. Tamper detection does not prevent changes. End-to-end agent mTLS and proxy provisioning remain incomplete. Windows service behavior and hosted CI remain unverified. When Ollama is unavailable, the dashboard can show a deterministic fallback report. See the [project roadmap](docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md).
+
 
 ## Contributing
 
@@ -213,3 +218,7 @@ MIT License - see [LICENSE](LICENSE) for details.
 ## Support
 
 For issues and questions, please use the GitHub issue tracker.
+
+## Windows endpoints
+
+Cloud users install only the Windows agent. Use [the service guide](docs/deployment/WINDOWS_AGENT_GUIDE.md) with https://api.sentinelwatch.us.ci and a separate organization enrollment token per machine. For self-hosting, use your own trusted HTTPS backend. Keep automatic security alert email disabled during acceptance.

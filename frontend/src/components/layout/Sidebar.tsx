@@ -2,6 +2,7 @@ import { NavLink, useLocation } from 'react-router-dom'
 import {
   AlertTriangle,
   BarChart3,
+  Bell,
   Bot,
   ChevronLeft,
   ChevronRight,
@@ -64,6 +65,7 @@ const navigation: NavGroup[] = [
     label: 'Administration',
     items: [
       { name: 'Reports', href: '/reports', icon: BarChart3, description: 'Security and health reports' },
+      { name: 'Notifications', href: '/notifications', icon: Bell, description: 'Notification center and delivery' },
       { name: 'Audit Log', href: '/audit', icon: ScrollText, description: 'Administrative activity' },
       { name: 'Settings', href: '/settings', icon: Settings, description: 'Account and preferences' },
     ],

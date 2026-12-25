@@ -415,7 +415,7 @@ agent/.venv/Scripts/python -m bandit -r agent/src -q -ll
 python scripts/check_secrets.py --root .
 ```
 
-Final executed results are recorded in `deliverables/ENTERPRISE_SECURITY_IMPLEMENTATION_REPORT_2026-12-23.md` and `deliverables/FINAL_INTEGRATION_VERIFICATION_REPORT_2026-12-23.md`.
+See the [verification summary](../../README.md#email-verification-update-25-december-2026) for test scope and outstanding deployment checks.
 
 ---
 
