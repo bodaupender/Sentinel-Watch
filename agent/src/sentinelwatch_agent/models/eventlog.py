@@ -20,6 +20,7 @@ class EventLogChannel(str, Enum):
     WMI = "Microsoft-Windows-WMI-Activity/Operational"
     TERMINAL_SERVICES = "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational"
     DEFENDER = "Microsoft-Windows-Windows Defender/Operational"
+    TASK_SCHEDULER = "Microsoft-Windows-TaskScheduler/Operational"
 
 
 class EventLevel(str, Enum):
@@ -119,6 +120,7 @@ SECURITY_EVENT_IDS = {
     4688: "Process Creation",
     4689: "Process Termination",
     4697: "Service Installed",
+    1102: "Security Audit Log Cleared",
     4698: "Scheduled Task Created",
     4699: "Scheduled Task Deleted",
     4700: "Scheduled Task Enabled",
@@ -127,6 +129,7 @@ SECURITY_EVENT_IDS = {
     4719: "Audit Policy Changed",
     4720: "User Account Created",
     4722: "User Account Enabled",
+    4728: "Security-Enabled Global Group Member Added",
     4723: "User Account Password Change Attempt",
     4724: "User Account Password Reset Attempt",
     4725: "User Account Disabled",
@@ -168,6 +171,11 @@ SYSTEM_EVENT_IDS = {
     6013: "System Uptime",
 }
 
+POWERSHELL_EVENT_IDS = {
+    4103: "PowerShell Module Logging",
+    4104: "PowerShell Script Block Logging",
+}
+
 SYSMON_EVENT_IDS = {
     1: "Process Creation",
     2: "File Creation Time Changed",
@@ -201,6 +209,7 @@ SYSMON_EVENT_IDS = {
 RECOMMENDED_EVENT_IDS = set(
     list(SECURITY_EVENT_IDS.keys()) +
     list(SYSTEM_EVENT_IDS.keys()) +
+    list(POWERSHELL_EVENT_IDS.keys()) +
     list(SYSMON_EVENT_IDS.keys())
 )
 

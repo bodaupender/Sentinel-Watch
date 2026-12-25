@@ -43,13 +43,18 @@ class HealthMetrics:
     version: str = "0.1.0"
     uptime_seconds: float = 0.0
 
-    # System metrics
+    # System metrics (whole host)
     cpu_percent: float = 0.0
     memory_mb: float = 0.0
     memory_percent: float = 0.0
     disk_free_gb: float = 0.0
     disk_total_gb: float = 0.0
     disk_percent: float = 0.0
+
+    # Agent process resource usage (the agent itself, not the whole host)
+    agent_cpu_percent: float = 0.0
+    agent_memory_mb: float = 0.0
+    agent_memory_percent: float = 0.0
 
     # Network metrics
     network_bytes_sent: int = 0
@@ -99,6 +104,9 @@ class HealthMetrics:
             "disk_free_gb": self.disk_free_gb,
             "disk_total_gb": self.disk_total_gb,
             "disk_percent": self.disk_percent,
+            "agent_cpu_percent": self.agent_cpu_percent,
+            "agent_memory_mb": self.agent_memory_mb,
+            "agent_memory_percent": self.agent_memory_percent,
             "network_bytes_sent": self.network_bytes_sent,
             "network_bytes_recv": self.network_bytes_recv,
             "network_packets_sent": self.network_packets_sent,
@@ -217,6 +225,11 @@ class HealthMonitor:
         self._last_heartbeat: Optional[datetime] = None
         self._last_config_poll: Optional[datetime] = None
         self._process = psutil.Process()
+        try:
+            # Prime the non-blocking CPU counter so the first sample is meaningful.
+            self._process.cpu_percent(interval=None)
+        except (psutil.Error, OSError, RuntimeError):
+            pass
 
     def register_collector(self, name: str) -> CollectorStatus:
         """Register a collector for health tracking."""
@@ -461,6 +474,24 @@ class HealthMonitor:
         net_packets_recv = net_io.packets_recv - self._last_net_io.packets_recv
         self._last_net_io = net_io
 
+        # Agent process resource usage. Failures elsewhere in this method must
+        # not turn the agent's own measurements into host-wide values.
+        agent_cpu = 0.0
+        agent_memory_mb = 0.0
+        agent_memory_percent = 0.0
+        try:
+            agent_cpu = float(self._process.cpu_percent(interval=None))
+        except (psutil.Error, OSError, RuntimeError, ValueError):
+            pass
+        try:
+            rss = float(self._process.memory_info().rss)
+            agent_memory_mb = rss / (1024 * 1024)
+            total_host = float(getattr(memory, "total", 0) or 0)
+            if total_host > 0:
+                agent_memory_percent = (rss / total_host) * 100
+        except (psutil.Error, OSError, RuntimeError, ValueError, AttributeError):
+            pass
+
         # Process metrics
         try:
             process_count = len(psutil.pids())
@@ -493,6 +524,9 @@ class HealthMonitor:
             disk_free_gb=disk.free / (1024 * 1024 * 1024),
             disk_total_gb=disk.total / (1024 * 1024 * 1024),
             disk_percent=(disk.used / disk.total) * 100 if disk.total > 0 else 0,
+            agent_cpu_percent=agent_cpu,
+            agent_memory_mb=agent_memory_mb,
+            agent_memory_percent=agent_memory_percent,
             network_bytes_sent=net_sent,
             network_bytes_recv=net_recv,
             network_packets_sent=net_packets_sent,
