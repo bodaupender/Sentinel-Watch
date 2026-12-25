@@ -41,7 +41,7 @@ export interface Agent {
   os_version: string
   agent_version: string
   ip_address: string | null
-  status: 'online' | 'offline' | 'stale' | 'unregistered' | string
+  status: string
   last_seen: string | null
   last_heartbeat: string | null
   config_version: number
@@ -189,9 +189,10 @@ export function EndpointManagementPage() {
                 <SelectContent>
                   <SelectItem value="all">All connectivity</SelectItem>
                   <SelectItem value="online">Online</SelectItem>
-                  <SelectItem value="stale">Degraded (stale)</SelectItem>
+                  <SelectItem value="degraded">Degraded</SelectItem>
                   <SelectItem value="offline">Offline</SelectItem>
-                  <SelectItem value="unregistered">Unregistered</SelectItem>
+                  <SelectItem value="pending">Pending</SelectItem>
+                  <SelectItem value="unknown">Unknown</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -341,7 +342,7 @@ export function EndpointManagementPage() {
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <p>
             <strong className="font-medium text-foreground">Connectivity is not inferred from registration.</strong> Online means a heartbeat was
-            received within three minutes; degraded means the last heartbeat is between three and fifteen minutes old. Older or missing
+            received within three minutes. Degraded indicates impaired collection or a heartbeat aged three to fifteen minutes. New enrollments remain pending until the first heartbeat. Older
             heartbeats are shown as offline. Open an endpoint to inspect its reported health and telemetry.
           </p>
         </div>

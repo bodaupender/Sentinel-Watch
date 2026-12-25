@@ -54,17 +54,24 @@ export function EndpointStatusBadge({ status, className }: { status: string; cla
       </Badge>
     )
   }
-  if (key === 'stale') {
+  if (key === 'stale' || key === 'degraded') {
     return (
       <Badge className={cn('badge-stale', className)}>
         <AlertCircle className="mr-1 h-3 w-3" /> Degraded
       </Badge>
     )
   }
-  if (key === 'unregistered') {
+  if (key === 'pending' || key === 'unregistered') {
     return (
-      <Badge className={cn('badge-offline', className)}>
-        <HelpCircle className="mr-1 h-3 w-3" /> Unregistered
+      <Badge className={cn('badge-info', className)}>
+        <HelpCircle className="mr-1 h-3 w-3" /> Pending
+      </Badge>
+    )
+  }
+  if (key === 'unknown') {
+    return (
+      <Badge className={cn('badge-info', className)}>
+        <HelpCircle className="mr-1 h-3 w-3" /> Unknown
       </Badge>
     )
   }
