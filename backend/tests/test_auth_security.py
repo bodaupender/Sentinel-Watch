@@ -591,3 +591,111 @@ class TestSecurityConfiguration:
         assert _rate_limit_for_path("/agent/v1/telemetry", config)[0] == "agent"
         assert _rate_limit_for_path("/api/v1/auth/login", config)[0] == "auth"
         assert _rate_limit_for_path("/health", config) is None
+
+
+async def test_enrollment_permissions_follow_selected_membership(client, security_env):
+    async with security_env.factory() as session:
+        session.add(OrganizationMembership(user_id="u-admin", organization_id="org-foreign", role=OrganizationRole.ANALYST))
+        await session.commit()
+    path = "/api/v1/enrollment-tokens"
+    for username, org, expected in [
+        (ADMIN_USERNAME, "org-main", 201),
+        (ADMIN_USERNAME, "org-foreign", 403),
+        (VIEWER_USERNAME, "org-main", 403),
+        (VIEWER_USERNAME, "org-foreign", 403),
+    ]:
+        headers = await _bearer((await _login(client, username)).json()["access_token"])
+        headers["X-Organization-ID"] = org
+        assert (await client.post(path, headers=headers, json={"name": "test"})).status_code == expected
+
+
+async def test_shared_login_cannot_be_reset_by_org_owner(client, security_env):
+    async with security_env.factory() as session:
+        session.add(OrganizationMembership(user_id="u-viewer", organization_id="org-foreign", role=OrganizationRole.OWNER))
+        await session.commit()
+    headers = await _bearer((await _login(client, ADMIN_USERNAME)).json()["access_token"])
+    response = await client.patch("/api/v1/auth/users/u-viewer", headers=headers, json={
+        "username": VIEWER_USERNAME, "password": "different-test-password", "email": "new@example.com"})
+    assert response.status_code == 403
+    assert (await _login(client, VIEWER_USERNAME)).status_code == 200
+
+
+async def test_change_email_requires_account_specific_proof(client, security_env, monkeypatch):
+    from sentinelwatch_backend.security import mailbox
+    sent = []
+    async def send(email, code, scope):
+        sent.append(code)
+    monkeypatch.setattr(mailbox, "deliver", send)
+    path = "/api/v1/auth/me"
+    owner = await _bearer((await _login(client, ADMIN_USERNAME)).json()["access_token"])
+    viewer = await _bearer((await _login(client, VIEWER_USERNAME)).json()["access_token"])
+    body = {"email": "new@example.com"}
+    assert (await client.patch(path, headers=owner, json=body)).status_code == 400
+    assert (await client.post(path + "/email/code", headers=owner, json=body)).status_code == 202
+    body.update(verification_code=sent[0], current_password=PASSWORD)
+    assert (await client.patch(path, headers=viewer, json=body)).status_code == 400
+    changed = await client.patch(path, headers=owner, json=body)
+    assert changed.status_code == 200 and changed.json()["email_verified_at"]
+    assert (await client.get(path, headers=owner)).json()["email"] == body["email"]
+
+
+async def test_registration_abuse_expiry_and_resend(client, security_env, monkeypatch):
+    from sentinelwatch_backend.security import mailbox
+    sent = []
+    async def send(email, code, scope):
+        sent.append(code)
+    monkeypatch.setattr(mailbox, "deliver", send)
+    now = 1800000000
+    monkeypatch.setattr(mailbox, "time", SimpleNamespace(time=lambda: now))
+    path = "/api/v1/auth/register"
+    body = {"email": "fresh@example.com", "password": PASSWORD, "username": "fresh"}
+    assert (await client.post(path + "/code", json=body)).status_code == 403
+    security_env.config.auth.self_registration_enabled = True
+    for _ in range(4):
+        assert (await client.post(path + "/code", json=body)).status_code == 202
+        now += 61
+    assert (await client.post(path + "/code", json=body)).status_code == 429
+    assert (await client.post(path, json={**body,"verification_code": sent[0]})).status_code == 400
+    now += 901
+    body["verification_code"] = sent[-1]
+    for _ in range(10):
+        assert (await client.post(path, json=body)).status_code == 400
+    assert (await client.post(path, json=body)).status_code == 429
+
+
+async def test_no_provider_fails_closed(client, security_env):
+    # Verification codes use the centralized notification service and fail
+    # closed when its email delivery/provider is not ready.
+    security_env.config.notifications.email_enabled = False
+    security_env.config.notifications.provider = "brevo"
+    security_env.config.notifications.brevo_api_key = ""
+    security_env.config.auth.self_registration_enabled = True
+    response = await client.post("/api/v1/auth/register/code", json={"email":"new@example.com"})
+    assert response.status_code == 503
+
+
+async def test_invalid_auth_fields_never_echo_values(client):
+    payload = {"password": "shortxyz", "verification_code": "sensitive" * 10}
+    response = await client.post("/api/v1/auth/register", json=payload)
+    assert response.status_code == 422
+    assert all(value not in response.text for value in payload.values())
+
+
+async def test_shared_signup_budget_across_recipients(client, security_env, monkeypatch):
+    from sentinelwatch_backend.security import mailbox
+    async def send(email, code, scope):
+        pass
+    monkeypatch.setattr(mailbox, "deliver", send)
+    monkeypatch.setattr(mailbox, "time", SimpleNamespace(time=lambda: 1800000000))
+    security_env.config.auth.self_registration_enabled = True
+    for i in range(13):
+        response = await client.post("/api/v1/auth/register/code", json={"email": f"user{i}@example.com"})
+        assert response.status_code == (202 if i < 12 else 429)
+
+
+async def test_public_tenant_cannot_provision_global_account(client, security_env):
+    security_env.config.auth.self_registration_enabled = True
+    headers = await _bearer((await _login(client, ADMIN_USERNAME)).json()["access_token"])
+    response = await client.post("/api/v1/auth/users", headers=headers, json={
+        "username": "someone", "email": "someone@example.com", "password": PASSWORD})
+    assert response.status_code == 403

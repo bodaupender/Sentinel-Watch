@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import Enum, ForeignKey, Index, String, JSON
+from sqlalchemy import BigInteger, Enum, ForeignKey, Index, String, JSON
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.mutable import MutableList
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -46,6 +46,7 @@ class User(Base):
     # Identity
     username: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
     email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
+    email_verified_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     full_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     # Authentication
@@ -173,3 +174,12 @@ class ApiKey(Base):
 
     def __repr__(self) -> str:
         return f"<ApiKey(id={self.id}, name={self.name}, prefix={self.key_prefix})>"
+
+
+class EmailChallenge(Base):
+    """Short-lived, pseudonymous email challenges and fixed-window budgets."""
+    __tablename__ = "email_challenges"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    digest: Mapped[str] = mapped_column(String(64))
+    expires: Mapped[int] = mapped_column(BigInteger, index=True)
+    count: Mapped[int] = mapped_column()

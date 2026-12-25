@@ -454,7 +454,8 @@ class TestBaselineMechanism:
     def test_new_startup_entry_detected(self):
         store = BaselineStore()
         engine = DetectionEngine([RULES_BY_ID["ST-002"]], baseline=store)
-        known = {"source": "startup", "startup_source": "registry_run",
+        # ST-002 covers sources outside the Run keys/startup folders handled by ST-001.
+        known = {"source": "startup", "startup_source": "registry_winlogon",
                  "startup_name": "OneDrive", "startup_command": r"C:\OneDrive.exe",
                  "startup_user_context": "me"}
         engine.evaluate_batch([known], agent_id="a1")

@@ -30,20 +30,32 @@ from sqlalchemy.types import TypeDecorator
 
 
 class AgentStatus(str, enum.Enum):
-    """Agent connection status (canonical, lowercase values)."""
+    """Agent connection status (canonical, lowercase values).
 
+    ``pending`` is the lifecycle state after enrollment until the first
+    authenticated heartbeat. ``online`` requires a fresh authenticated
+    heartbeat. ``degraded`` means the endpoint is reachable but reported
+    impaired collection, or heartbeats are late but not yet offline.
+    ``stale`` and ``unregistered`` are retained as legacy stored spellings:
+    reads normalise them (``stale`` to ``degraded`` presence, ``unregistered``
+    to ``pending``).
+    """
+
+    PENDING = "pending"
     ONLINE = "online"
+    DEGRADED = "degraded"
     OFFLINE = "offline"
-    STALE = "stale"  # Missed heartbeats
-    UNREGISTERED = "unregistered"  # Pending registration
+    UNKNOWN = "unknown"
+    STALE = "stale"  # Legacy stored value for late heartbeats
+    UNREGISTERED = "unregistered"  # Legacy stored value for pending enrollment
 
 
 #: Every status the product actually supports.
 CANONICAL_AGENT_STATUSES = frozenset(member.value for member in AgentStatus)
 
-#: Presence states that may be reported to a dashboard. ``unregistered`` is a
+#: Presence states that may be reported to a dashboard. ``pending`` is a
 #: lifecycle state, not a presence state.
-PRESENCE_STATUSES = frozenset({"online", "offline", "stale"})
+PRESENCE_STATUSES = frozenset({"online", "degraded", "offline", "unknown"})
 
 #: Heartbeat freshness thresholds used by the API and dashboards.
 ONLINE_THRESHOLD_SECONDS = 180
@@ -119,5 +131,5 @@ def status_from_freshness(age_seconds: Optional[float]) -> str:
     if age_seconds <= ONLINE_THRESHOLD_SECONDS:
         return AgentStatus.ONLINE.value
     if age_seconds <= STALE_THRESHOLD_SECONDS:
-        return AgentStatus.STALE.value
+        return AgentStatus.DEGRADED.value
     return AgentStatus.OFFLINE.value

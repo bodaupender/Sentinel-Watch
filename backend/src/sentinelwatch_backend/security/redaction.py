@@ -44,6 +44,7 @@ _SENSITIVE_KEYS = frozenset({
     "password",
     "passwd",
     "current_password",
+    "verification_code",
     "new_password",
     "password_hash",
     "secret",

@@ -47,6 +47,9 @@ def _agent(agent_id, organization_id, status=AgentStatus.ONLINE, heartbeat=None)
         ("Stale", "stale"),
         ("OFFLINE", "offline"),
         ("UNREGISTERED", "unregistered"),
+        ("PENDING", "pending"),
+        ("Degraded", "degraded"),
+        ("unknown", "unknown"),
         (AgentStatus.ONLINE, "online"),
         (None, "offline"),
         ("", "offline"),
@@ -58,7 +61,9 @@ def test_normalisation_covers_every_historical_spelling(raw, expected):
 
 
 def test_canonical_status_set_matches_the_product():
-    assert CANONICAL_AGENT_STATUSES == {"online", "offline", "stale", "unregistered"}
+    assert CANONICAL_AGENT_STATUSES == {
+        "pending", "online", "degraded", "offline", "unknown", "stale", "unregistered"
+    }
 
 
 def test_reported_status_normalises_legacy_uppercase():
@@ -75,9 +80,9 @@ def test_reported_status_normalises_legacy_uppercase():
     weird = SimpleNamespace(status="NOT_A_STATUS", last_heartbeat=None, last_seen=None)
 
     assert _reported_status(fresh) == "online"
-    assert _reported_status(stale) == "stale"
+    assert _reported_status(stale) == "degraded"
     assert _reported_status(offline) == "offline"
-    assert _reported_status(pending) == "unregistered"
+    assert _reported_status(pending) == "pending"
     # Unknown values fail closed: never reported as online on their own.
     assert _reported_status(weird) == "offline"
 
@@ -177,6 +182,6 @@ async def test_status_filters_use_heartbeat_freshness(db_session, test_config):
             assert {row["id"] for row in offline["data"]} == {"gone"}
 
             report = (await client.get("/api/v1/reports/endpoints")).json()
-            assert report["by_status"] == {"online": 1, "stale": 1, "offline": 1}
+            assert report["by_status"] == {"online": 1, "degraded": 1, "offline": 1}
     finally:
         app.dependency_overrides.clear()

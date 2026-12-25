@@ -63,9 +63,12 @@ class Alert(Base):
     correlation_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     finding_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
-    # Deduplication
+    # Deduplication and aggregation
     dedup_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     dedup_window_seconds: Mapped[int] = mapped_column(Integer, default=3600, nullable=False)
+    first_seen: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    last_seen: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    occurrence_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
     # Summary and description
     summary: Mapped[str] = mapped_column(String, nullable=False)
