@@ -102,3 +102,11 @@ SentinelWatch is a professional Windows endpoint process and service monitoring 
 6. **Data Minimization** - Collect only what's needed for detection
 7. **Audit Trail** - All admin actions logged immutably
 8. **Safe Error Handling** - No stack traces to clients, structured error codes
+
+## Final release implementation notes (26 December 2026)
+
+- Collectors stamp a single completion `collected_at` per pass. The backend selects the latest completed snapshot per endpoint using OR-combined predicates with a 15-second tolerance, strict organization filtering and an always-false filter when every snapshot is stale. This fixes the zero-service dashboard result and keeps multi-endpoint inventory queries correct.
+- Windows Authenticode evidence is collected in one cached batch per snapshot and attached to process, service and startup inventory. Detection rules use path, signature trust and source evidence, not filename allowlists.
+- Investigations are alert-backed workspaces served by paginated `GET /api/v1/investigations` and aggregate `GET /api/v1/investigations/stats` endpoints.
+- Telemetry ingestion inserts each accepted batch in one savepoint, with a per-record fallback for concurrent unique-constraint conflicts. Measured 500-record ingest dropped from 6.35 s to 1.32 s locally.
+- Event-log checkpoints initialize overflow accounting, collector health counts one run per collection cycle, optional service metadata failures fall back instead of dropping rows, and health metrics use the enrolled agent ID.

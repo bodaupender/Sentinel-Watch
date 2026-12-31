@@ -89,13 +89,13 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
         # targets of one poll and the (channel, record_id) keys that must be
         # acknowledged before those targets become durable.
         self._ack_barriers: "deque[Dict[str, Any]]" = deque()
-        self._poll_emitted_keys: Set[Tuple[str, int]] = set()
+        self._poll_emitted_keys: Set[Tuple[str, int, Optional[str]]] = set()
         self._channel_status: Dict[str, Dict[str, Any]] = {}
         # Bounded LRU of recently emitted (channel, record_id) pairs. An
         # unbounded set grew by one entry per event for the lifetime of the
         # process, which is a slow but real memory leak on busy endpoints.
         self._max_seen_records = 50_000
-        self._seen_records: "OrderedDict[Tuple[str, int], None]" = OrderedDict()
+        self._seen_records: "OrderedDict[Tuple[str, int, Optional[str]], None]" = OrderedDict()
         self._bookmark_file: Optional[Path] = None
         self._load_bookmarks()
 
@@ -104,6 +104,27 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
         if self.config:
             return self.config.collection.eventlog
         return 10
+
+    def get_capability(self) -> dict:
+        # On Windows the collector is expected to work; missing pywin32 is an
+        # impaired dependency rather than an unsupported platform.
+        supported = os.name == "nt"
+        available = win32evtlog is not None and win32evtlogutil is not None
+        return {
+            "collector_name": self.name,
+            "supported": supported,
+            "available": available,
+            "reason": (
+                None
+                if supported and available
+                else (
+                    "Windows Event Log API unavailable "
+                    f"({_EVENT_LOG_IMPORT_ERROR or 'missing pywin32'})"
+                    if supported
+                    else "Windows Event Log API is only available on Windows"
+                )
+            ),
+        }
 
     # -------------------------------------------------------------- bookmarks
     def _load_bookmarks(self) -> None:
@@ -182,15 +203,20 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
 
     def _advance_ready_barriers(self) -> bool:
         """Promote barriers whose records are all acknowledged, in poll order."""
+        previous = dict(self._bookmarks)
+        ready = []
         promoted = False
         while self._ack_barriers and not self._ack_barriers[0]["keys"]:
             barrier = self._ack_barriers.popleft()
+            ready.append(barrier)
             for channel, record_id in barrier["targets"].items():
                 if channel in barrier["resets"] or record_id > self._bookmarks.get(channel, 0):
                     self._bookmarks[channel] = record_id
                     promoted = True
-        if promoted:
-            return self._save_bookmarks()
+        if promoted and not self._save_bookmarks():
+            self._bookmarks = previous
+            self._ack_barriers.extendleft(reversed(ready))
+            return False
         return True
 
     def commit_checkpoints(self) -> bool:
@@ -212,10 +238,20 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
         resets = set(self._pending_resets)
         self._poll_emitted_keys = set()
         self._pending_resets = set()
+        if not keys and self._ack_barriers and not resets:
+            # During an outage, repeated polls of the same cursor need no new barrier.
+            if targets == self._ack_barriers[-1]["targets"]:
+                return self._advance_ready_barriers()
         if not targets and not keys:
-            return True
+            return self._advance_ready_barriers()
         self._ack_barriers.append({"targets": targets, "keys": keys, "resets": resets})
         return self._advance_ready_barriers()
+
+    @staticmethod
+    def _event_key(record):
+        # A cleared log can reuse an ID while an earlier poll still awaits ACK.
+        data = record.model_dump(mode="json") if hasattr(record, "model_dump") else vars(record)
+        return (data.get("channel"), data.get("record_id"), data.get("event_timestamp"))
 
     def acknowledge_records(self, records: List[Any]) -> bool:
         """Mark emitted event records acknowledged by the backend.
@@ -226,10 +262,7 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
         """
         if not self._ack_barriers or not records:
             return False
-        keys = {
-            (str(getattr(record, "channel", "")), int(getattr(record, "record_id", 0) or 0))
-            for record in records
-        }
+        keys = {self._event_key(record) for record in records}
         matched = False
         for barrier in self._ack_barriers:
             if barrier["keys"] & keys:
@@ -239,17 +272,30 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
             return False
         return self._advance_ready_barriers()
 
+    def rewind_unacknowledged_checkpoints(self) -> None:
+        """Discard in-memory progress so unconfirmed records are re-read.
+
+        Durable bookmarks stay at the last fully acknowledged position. Used
+        when buffered records were evicted or a requeue overflowed: no barrier
+        may keep waiting on a record that will never be acknowledged in this
+        process. Re-read records are deduplicated by the backend.
+        """
+        self._pending_bookmarks = {}
+        self._pending_resets = set()
+        self._poll_emitted_keys = set()
+        self._ack_barriers.clear()
+        self._seen_records.clear()
+
     def discard_pending_checkpoints(self) -> None:
         """Drop uncommitted cursors so the next poll re-reads those records.
 
         Used when records could not be handed to the queue. The replay cache is
         cleared too, so re-read records are not suppressed as duplicates; the
-        backend removes any record that was already delivered.
+        backend removes any record that was already delivered. Any barrier left
+        from earlier polls is dropped as well, so no checkpoint can stall on a
+        record that was lost before acknowledgement.
         """
-        self._pending_bookmarks = {}
-        self._pending_resets = set()
-        self._poll_emitted_keys = set()
-        self._seen_records.clear()
+        self.rewind_unacknowledged_checkpoints()
 
     def checkpoint_state(self) -> Dict[str, Any]:
         """Snapshot of committed, pending and per-channel availability state."""
@@ -264,7 +310,7 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
         """Per-channel availability/health for the heartbeat health block."""
         return {key: dict(value) for key, value in self._channel_status.items()}
 
-    def _remember_event(self, record_key: Tuple[str, int]) -> bool:
+    def _remember_event(self, record_key: Tuple[str, int, Optional[str]]) -> bool:
         """Return True when the event is new, keeping the de-duplication set bounded."""
 
         if record_key in self._seen_records:
@@ -598,7 +644,7 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
                         "last_checked_at": checked_at,
                     }
                     return records, errors
-                if newest > 0 and pending > newest + 1:
+                if newest > 0 and pending > newest:
                     # Log was cleared and new records were written since. Do
                     # not seek past them: resume at the oldest retained record.
                     cleared = True
@@ -631,7 +677,7 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
             flags = forwards | seek
             offset = start_record
             scanned = 0
-            bookmark_floor = committed if not (cleared or backfill) else 0
+            bookmark_floor = pending if not (cleared or backfill) else 0
 
             while events_emitted < max_events and scanned < scan_limit:
                 try:
@@ -666,25 +712,19 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
                     if record_number and record_number <= bookmark_floor:
                         # Already covered by the previous durable checkpoint.
                         continue
-                    try:
-                        with LogContext(channel=channel_name, event_id=event.EventID):
-                            record = await self._create_event_record(
-                                channel_name,
-                                event,
-                                bookmark_floor,
-                                allowed_ids,
-                                is_backfill=backfill,
-                            )
-                    except Exception as e:
-                        self.logger.debug(
-                            "event_record_creation_failed",
-                            event_id=getattr(event, "EventID", None),
-                            error=str(e),
+                    # Propagate parse failures to the channel boundary so the
+                    # durable cursor never advances past a failed record.
+                    with LogContext(channel=channel_name, event_id=event.EventID):
+                        record = await self._create_event_record(
+                            channel_name,
+                            event,
+                            bookmark_floor,
+                            allowed_ids,
+                            is_backfill=backfill,
                         )
-                        continue
                     if record is None:
                         continue
-                    record_key = (channel_name, record.record_id)
+                    record_key = self._event_key(record)
                     if self._remember_event(record_key):
                         records.append(record)
                         self._poll_emitted_keys.add(record_key)
@@ -755,7 +795,7 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
     ) -> Optional[WindowsEventTelemetry]:
         """Create telemetry record from Windows event."""
         try:
-            event_id = int(getattr(event, "EventID", 0) or 0)
+            event_id = int(getattr(event, "EventID", 0) or 0) & 0xFFFF
             # Honor the configured event IDs. The previous implementation only
             # checked the global recommended set and silently ignored the
             # per-channel ``eventlog.event_ids`` configuration.
@@ -851,7 +891,7 @@ class EventLogCollector(BaseCollector[WindowsEventTelemetry]):
                 event_id=getattr(event, "EventID", "unknown"),
                 error=str(e),
             )
-            return None
+            raise
 
     async def _extract_event_data(
         self,

@@ -8,7 +8,7 @@ from copy import deepcopy
 from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import and_, func, desc, asc, or_
 
@@ -497,3 +497,54 @@ async def get_agent_health(
         )
 
     return agent.health_data or {}
+
+
+class StartupReview(BaseModel):
+    revision: str
+    reason: str = Field(min_length=1, max_length=256)
+
+
+@router.get("/{agent_id}/startup-baseline")
+async def review_startup(
+    agent_id: str, db: AsyncSession = Depends(get_db),
+    organization: Organization = Depends(get_current_organization_admin),
+):
+    agent = await db.scalar(select(Agent).where(
+        Agent.id == agent_id, Agent.organization_id == organization.id, Agent.deleted_at.is_(None)
+    ))
+    if not agent:
+        raise HTTPException(status_code=404, detail="Endpoint not found")
+    state = agent.detection_state or {}
+    view = state.get("startup", {}) if state.get("org") == organization.id else {}
+    return {"revision": view.get("revision"), "observed": view.get("rows", {}),
+            "approved": view.get("approved", {}), "pending": bool(view.get("pending"))}
+
+
+@router.post("/{agent_id}/startup-baseline/approve")
+async def approve_startup(
+    agent_id: str, review: StartupReview, db: AsyncSession = Depends(get_db),
+    organization: Organization = Depends(get_current_organization_admin),
+    current_user: User = Depends(get_current_user),
+):
+    # Compare-and-set on the reviewed version. Acquire the SQLite writer before reading.
+    from sqlalchemy import update
+    from sqlalchemy.orm.attributes import flag_modified
+    filters = (Agent.id == agent_id, Agent.organization_id == organization.id, Agent.deleted_at.is_(None))
+    if db.get_bind().dialect.name == "sqlite":
+        await db.execute(update(Agent).where(*filters).values(detection_state=Agent.detection_state))
+    agent = await db.scalar(select(Agent).where(*filters).with_for_update().execution_options(populate_existing=True))
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Endpoint not found")
+    state = agent.detection_state or {}
+    view = state.get("startup", {})
+    if (state.get("org") != organization.id or not view.get("rows") or view.get("pending")
+            or review.revision != view.get("revision") or not review.reason.strip()):
+        raise HTTPException(status_code=409, detail="Review the current complete startup inventory first")
+    view["approved"] = {k: row[0] for k, row in view["rows"].items()}
+    flag_modified(agent, "detection_state")
+    record_audit_event(db, action="startup.approved", organization_id=organization.id,
+                       actor_type=AuditActorType.USER, actor_id=current_user.id, actor_name=current_user.username,
+                       resource_type="agent", resource_id=agent.id,
+                       details={"revision": review.revision, "reason": review.reason})
+    await db.commit()
+    return {"approved": len(view["approved"])}

@@ -136,10 +136,10 @@ export function NotificationsPage() {
     if (!item.action_url) return
     try {
       const target = new URL(item.action_url, window.location.origin)
+      // Notifications may only navigate inside this application. External
+      // links are ignored instead of becoming an open redirect.
       if (target.origin === window.location.origin) {
         navigate(target.pathname + target.search + target.hash)
-      } else if (target.protocol === 'https:' || target.protocol === 'http:') {
-        window.location.assign(target.toString())
       }
     } catch {
       // Ignore malformed legacy links.

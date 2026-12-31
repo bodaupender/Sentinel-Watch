@@ -154,8 +154,8 @@ function Assert-SystemPython([string]$Path) {
             Assert-TrustedPath $item.FullName
         }
     }
-    & $Path -I -S -c "import sys; sys.exit(0 if sys.version_info >= (3,12) and sys.prefix == sys.base_prefix and sys.flags.isolated and sys.flags.no_site else 1)"
-    if ($LASTEXITCODE) { throw 'A working system Python 3.12+ with venv and ensurepip is required.' }
+    & $Path -I -S -c "import sys; sys.exit(0 if sys.version_info >= (3,12) and sys.maxsize > 2**32 and sys.prefix == sys.base_prefix and sys.flags.isolated and sys.flags.no_site else 1)"
+    if ($LASTEXITCODE) { throw 'A working system Python 3.12+ x64 with venv is required.' }
 }
 
 function New-AgentRuntime {
@@ -179,7 +179,7 @@ function New-AgentRuntime {
     $venv = Join-Path $runtime 'venv'
     $python = Join-Path $venv 'Scripts\python.exe'
     # Never seed the new service environment with the base interpreter's bundled pip.
-    & $PythonPath -I -S -m venv --without-pip $venv
+    & $PythonPath -I -S -m venv --without-pip $venv | Out-Host
     if ($LASTEXITCODE) { throw 'Install Python venv support, then retry.' }
     $wheel = Join-Path $runtime 'pip-26.3.1-py3-none-any.whl'
     $uri = 'https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl'
@@ -187,7 +187,7 @@ function New-AgentRuntime {
     if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ne '5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb') {
         throw 'Unexpected pip wheel. Stop and verify the approved release hash.'
     }
-    & $python -I -c 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module(''pip'',run_name=''__main__'')' $wheel --isolated install --no-index --no-deps --ignore-installed --disable-pip-version $wheel
+    & $python -I -c 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module(''pip'',run_name=''__main__'')' $wheel --isolated install --no-index --no-deps --ignore-installed --disable-pip-version $wheel | Out-Host
     if ($LASTEXITCODE) { throw 'Isolated pip bootstrap failed. Check the Python runtime and wheel.' }
     & $python -I -m pip --isolated install --disable-pip-version --no-cache-dir --only-binary=:all: $package | Out-Host
     if ($LASTEXITCODE) { throw 'Provisioning failed. Check HTTPS access to PyPI and availability of Windows wheels for this Python version. Retry with Python 3.12 x64.' }
@@ -342,6 +342,9 @@ if ($Action -eq 'Status') {
         $env:PIP_CONFIG_FILE = 'nul'
         $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
         $entry = New-AgentRuntime
+        if ($entry -isnot [string] -or -not (Test-Path -LiteralPath $entry -PathType Leaf)) {
+            throw 'Runtime provisioning returned an invalid or ambiguous service host path.'
+        }
     } finally {
         Pop-Location
         $env:SENTINELWATCH_ENROLLMENT_TOKEN = $previousToken

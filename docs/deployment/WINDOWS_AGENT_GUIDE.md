@@ -13,7 +13,6 @@ The SentinelWatch Windows Agent is a defensive monitoring agent that collects te
 
 ## Supported Windows Versions
 
-Windows 10 and Windows 11 are the implementation targets. This worktree has not been runtime-validated on either OS version. Windows Server compatibility is also **not tested**; do not treat earlier claims of full Server support as acceptance evidence.
 
 The agent requires Python 3.12 or later for the source installation path. The current repository does not provide a signed standalone installer or prebuilt agent binary.
 
@@ -71,7 +70,7 @@ Upgrade and Repair stage new code and switch the existing service image after ch
 
 ### Verification boundary
 
-Phase 62A verified package creation, pip check, isolated imports, native DLL origins, synthetic configuration preservation and mocked SCM operations. The build trial used a disposable directory with directory protection checks substituted. Elevated directory creation, real SCM registration, startup, recovery, reboot, network loss and uninstall remain unverified. Verify these on an authorized Windows test endpoint before production rollout.
+Phase 62A verified package creation, pip check, isolated imports, native DLL origins, synthetic configuration preservation and mocked SCM operations. Final acceptance on 26 December 2026 exercised real installation, SCM registration and automatic startup, enrollment of two independent endpoints, VM shutdown to offline and restart to online, and real process/service/event uploads. A signed standalone installer, Windows Server, and every uninstall/upgrade layout still need verification on an authorized test endpoint before production rollout. PowerShell syntax validation of `scripts/install-agent.ps1` passes and line 190 contains the required `| Out-Host`.
 
 
 
@@ -145,7 +144,9 @@ On first start with no bookmark, the collector reads at most `eventlog.initial_b
 
 Required channels are `Security`, `System`, `Application`. Optional channels — `Microsoft-Windows-PowerShell/Operational`, `Microsoft-Windows-Sysmon/Operational`, `Microsoft-Windows-Windows Defender/Operational`, `Microsoft-Windows-TaskScheduler/Operational` — are collected when installed and enabled. A missing optional channel is recorded as `available: false, reason: channel_not_found` in heartbeat health rather than as a collector failure. Event IDs are filtered by `eventlog.event_ids` (default includes 1102, 4103, 4104, 4624, 4625, 4648, 4672, 4688, 4689, 4697–4702, 4720, 4728, 4732, 4740, 7045, 7036). Sysmon event types depend entirely on the installed Sysmon configuration; the agent neither installs Sysmon nor changes its configuration. Audit policy must enable the relevant events (for example process creation 4688 and PowerShell script-block logging 4104) for them to appear.
 
-Service inventory is enumerated with `psutil`'s Windows service interface. Fields not exposed by that interface, including some service configuration details, are left unavailable rather than fabricated. Process and service telemetry is uploaded in batches; local buffering and Windows service recovery are present in the code but have not been validated in an SCM runtime test here.
+Service inventory is enumerated with `psutil`'s Windows service interface. Fields not exposed by that interface, including some service configuration details, are left unavailable rather than fabricated. If Windows denies an optional field such as the description, display name, account or binary path, the agent keeps the service row with a safe fallback instead of discarding it.
+
+Each collection pass stamps one completion `collected_at` on every record of that pass. The backend uses the latest completed snapshot for each endpoint, so a slow scan is not mixed with a later one and the Services dashboard shows the current inventory. Process, service and startup records also carry Authenticode evidence (signed state, signer, issuer, trust and verification state) collected once per pass. Detection rules use path and signature evidence rather than filename allowlists. Process and service telemetry is uploaded in batches; the Windows service, automatic startup and restart recovery were exercised on the two acceptance endpoints.
 
 The agent identity file is stored beneath `data_dir` and protects credentials with Windows DPAPI for the account that runs the agent. DPAPI data is account-specific. Choose the service account and data directory before first enrollment. Do not run interactively under one account and then switch the same identity directory to LocalSystem or another account. If a prior identity cannot be decrypted, the agent refuses to replace it; preserve it and investigate instead of deleting it.
 
@@ -155,12 +156,16 @@ Normal restarts, upgrades and configuration reloads restore the stored agent ID 
 
 | Symptom | Checks |
 |---|---|
-| Service does not start | Check `Get-Service SentinelWatchAgent`, Windows Application/System event logs, service account and config path. Service Control Manager runtime has not yet been validated by this project. |
+| Service does not start | Check `Get-Service SentinelWatchAgent`, Windows Application/System event logs, service account and config path. The service was validated on the two acceptance endpoints; check SCM error codes and file ACLs first. |
 | Registration fails | Confirm the enrollment token is valid, unexpired and belongs to the intended organization; verify `backend.url` is reachable and uses HTTPS with a trusted certificate. |
 | Dashboard says offline or has no telemetry | Confirm the service is running, the endpoint is enrolled in the expected organization, the backend URL is correct, and the agent log has no authentication or upload errors. Wait for the first heartbeat and telemetry batch. |
 | TLS verification fails | Check the server certificate chain and hostname; add the required CA certificate via `tls.ca_file` rather than disabling verification. |
 | Process/service fields are missing | Access-denied and unsupported fields may be omitted. Run under an account with the required read permissions and inspect collector health/logs. |
 | High CPU or disk activity | Leave hash collection disabled unless needed; reduce the collection frequency only within the supported bounds. |
+| Services dashboard shows zero services | Confirm the service collector's heartbeat `last_run` is recent and the agent is online. The backend now combines per-endpoint snapshot predicates with OR and applies a 15-second snapshot tolerance; check `/ready` reports the current backend revision. An access-denied optional service field no longer drops the row. |
+| Event-log checkpoint error after an empty scan | Upgrade to the release that initializes overflow accounting in `_on_collector_result`. Empty scans now commit checkpoints normally; if a queue-overflow warning appears, pending checkpoints are discarded so records replay and backend idempotency removes duplicates. |
+| Telemetry uploads are slow or the agent queue grows | Check backend `/ready` and `telemetry_ingest_timing` logs. The backend inserts each accepted batch in one savepoint (with per-record fallback for concurrent conflicts); measured 500-record ingest is about 1.3 s instead of 6.35 s locally. |
+| Heartbeat health shows an empty agent_id | Upgrade to the release that copies the enrolled identity into health metrics before the first heartbeat. If it persists, confirm enrollment completed and the identity file is readable by the service account. |
 
 The installer places logs under ProgramData. Adjust `logging.file` and `logging.level` in the configuration as needed. To check the service state:
 
@@ -192,3 +197,42 @@ Removing the service registration does not revoke the server-side agent credenti
 - Endpoint telemetry coverage is partial: process, service, startup and selected event-log channels are implemented; Sysmon, PowerShell, Defender and TaskScheduler coverage depends on installed channels and policy. Dedicated network-connection, DNS, Defender-posture, firewall, BitLocker and Windows Update collectors are not implemented; no EDR-style packet capture or historical network visibility exists.
 
 This guide documents the checked-in implementation, not a security or compliance certification.
+
+### Endpoint state and deployment changes
+
+Use a reviewed release from a short, administrator-controlled directory and system-wide x64 Python 3.12. Preflight creates a candidate runtime. It does not enroll an endpoint. Install prompts for a one-time organization token. Verify the organization and HTTPS certificate before entering it. Loopback HTTP is for testing on the same machine only.
+
+```powershell
+$installer = '.\scripts\install-agent.ps1'
+& $installer -Action Preflight
+# Only on an approved fresh endpoint
+& $installer -Action Install -BackendUrl 'https://api.sentinelwatch.us.ci' -StartType delayed_auto
+& $installer -Action Status
+Get-Service -Name SentinelWatchAgent
+```
+
+A service can be running before enrollment succeeds. Verify a new authenticated heartbeat and both complete inventories. A VM needs a reachable HTTPS endpoint with a trusted certificate. Its loopback address points to the VM itself.
+
+**Existing installation on the same backend.** Back up the protected state with restricted access, including the DPAPI context. Upgrade and Repair preserve the existing configuration. For a legacy identity without a deployment binding, independently confirm the original backend, tenant and endpoint registration first. Only then set `backend.confirmed_legacy_url` in the protected configuration to the exact original `backend.url` for the default `/agent/v1` path. Preserve all other configuration. Remove this one-time setting after successful binding. A URL alone cannot identify a replaced database. If the database was replaced, use the fresh-state procedure instead.
+
+**Different deployment, rebuilt database or cloned machine.** Do not authorize legacy binding. Never clone enrolled state. Use a generalized Windows image and confirm unique MachineGuid values privately. Revoke obsolete credentials at the original controller where possible. Obtain explicit administrator approval for the service outage, archive, and fresh enrollment. Run from an elevated console after verifying the installation paths and preserving a protected backup. The following commands are for the standard managed layout only. Uninstall keeps data by default. Never supply the purge switch here.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$installer = '.\scripts\install-agent.ps1'
+& $installer -Action Status
+if ((Read-Host 'Type ARCHIVE to remove the service and retain its state') -cne 'ARCHIVE') { throw 'Cancelled' }
+& $installer -Action Uninstall
+if (Get-Service SentinelWatchAgent -ErrorAction SilentlyContinue) { throw 'Wait for SCM removal' }
+$root = 'C:\ProgramData\SentinelWatch\Agent'
+if ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected state path' }
+$archive = 'Agent-archive-' + [guid]::NewGuid().ToString('N')
+Rename-Item -LiteralPath $root -NewName $archive
+# Stop here and verify the archive remains restricted to its authorized administrators and SYSTEM.
+```
+
+Verify no foreground agent is running and use the fresh installation commands with the approved new URL. Never import the archived identity, queue or bookmarks into the new deployment. Investigate ACL failures before continuing. For rollback preserve new state separately and restore the complete previous directory only with its original installation, authorized backend and Windows account. Credential revocation may require a fresh enrollment instead.
+
+**Diagnostics.** The heartbeat system block includes reported active adapters, limited addresses, security status and incomplete inventories. The update service indicates service state only. BitLocker reports system-volume protection only. Missing measurements have availability flags. The host block separates previous successful transmission and heartbeat times. Backend-observed source IP can be a proxy address. No endpoint identity depends on that address.
+
+**Delivery.** Process and service snapshots require the storage migration and compatible backend before upgrading agents. Partial snapshots do not replace a verified snapshot. Zero-row collections do not clear inventory. A bad event acknowledgement holds the cursor for retry. Investigate repeated rejections before the Windows channel rotates. The disk spool defaults to 256 MiB. The default `batching.inventory_max_age_hours` of 72 applies to spooled bulk process and service batches by spool creation time. Event-log and termination batches are exempt from that expiry but still compete for finite capacity. These limits are independent of server retention.

@@ -39,6 +39,17 @@ const loginMock = vi.mocked(authApi.login)
 
 const ORG_KEY = 'sentinelwatch-organization'
 
+it('discards the previous session on sibling-tab sign out', async () => {
+  sessionFor('one', ['alpha'])
+  await useAuthStore.getState().login('one', 'fixture')
+  window.dispatchEvent(new StorageEvent('storage', {
+    key: 'sentinelwatch-session-event', newValue: 'logout:123',
+  }))
+  expect(useAuthStore.getState()).toMatchObject({
+    isAuthenticated: false, accessToken: null, user: null, selectedOrganizationId: null,
+  })
+})
+
 function sessionFor(userId: string, organizations: string[], token = `token-${userId}`) {
   loginMock.mockResolvedValue({ data: { access_token: token } } as never)
   getMock.mockImplementation((async (url: string) => {

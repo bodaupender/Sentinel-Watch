@@ -9,7 +9,6 @@ migration-diff check that catches future schema drift.
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import subprocess
 import sys
@@ -272,7 +271,7 @@ class TestRetentionEnforcement:
         await add_audit(db_session, org, days_ago(10))
         await db_session.commit()
 
-        report = await run_retention_cleanup(session_factory_for(db_session))
+        report = await run_retention_cleanup(session_factory_for(db_session), policy=RetentionConfig(audit_deletion_approved=True))
         audit = next(item for item in report.results if item.table == "audit_log")
         assert audit.deleted == 1
         assert (
@@ -421,7 +420,8 @@ class TestSqliteBehaviour:
 
 
 def _run_alembic(db_path: Path, *args: str) -> subprocess.CompletedProcess:
-    env = dict(os.environ)
+    from sentinelwatch_backend.security.database_isolation import sanitized_subprocess_env
+    env = sanitized_subprocess_env(f"sqlite+aiosqlite:///{db_path.as_posix()}")
     env["PYTHONPATH"] = str(BACKEND_ROOT / "src")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("SW_ALEMBIC_DB_URL", None)
@@ -497,6 +497,13 @@ class TestOperationalReliability:
             assert url == config.database.url
             return True
 
+        # Both the revision probe and the migration must be simulated. No network access.
+        async def pending(url):
+            assert url == config.database.url
+            return True
+
+        monkeypatch.setenv("SW_BACKEND_ENVIRONMENT", "development")
+        monkeypatch.setattr(db_init, "_postgres_migrations_pending", pending)
         monkeypatch.setattr(db_init, "_resolve_sqlite_path", reject_sqlite_path)
         monkeypatch.setattr(db_init, "_run_migrations_via_subprocess", migrations_succeed)
 

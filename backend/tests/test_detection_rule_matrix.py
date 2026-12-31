@@ -473,7 +473,7 @@ class TestBaselineMechanism:
 
         rule = RULES_BY_ID["PR-010"]
         assert "svchost.exe" not in (rule.condition or "")
-        assert rule.condition.strip() == "is_new_process"
+        assert rule.condition.strip() == "is_new_process and not process_trusted_os_binary"
 
 
 # ---------------------------------------------------------------------------
@@ -647,17 +647,26 @@ class TestFieldContract:
         """Every field a rule reads must appear in the documented contract."""
 
         contract = {
+            "process_system_path_mismatch", "inventory_change", "service_image_risky", "failed_auth_burst", "event_log_event_id", "event_log_source",
             "service_name", "service_display_name", "service_binary_path",
             "service_binary_directory", "service_account", "service_start_type",
             "service_status", "service_binary_path_unquoted_with_spaces",
             "service_binary_writable", "service_directory_writable", "is_new_service",
+            "service_trusted_os_binary", "service_signature", "service_signature_verified",
             "process_name", "process_exe", "process_exe_directory", "process_cmdline",
             "process_pid", "parent_pid", "parent_process_name", "parent_process_exe",
             "process_username", "process_integrity_level", "process_signature",
-            "process_signature.is_signed", "process_signature_verified",
+            "process_signature.is_signed", "process_signature.is_trusted",
+            "process_signature_verified", "process_exe_user_writable",
+            "process_exe_in_temp_dir", "process_exe_in_programdata",
+            "process_trusted_os_binary", "process_trusted_signed_non_system",
             "is_new_process", "startup_source", "startup_name", "startup_entry",
             "startup_command", "startup_executable_path", "startup_user_context",
-            "task_actions", "task_triggers", "is_new_startup_entry",
+            "startup_signature_verified", "startup_signature_unsigned_verified",
+            "startup_trusted_signature", "startup_trusted_os_binary",
+            "startup_path_user_writable", "startup_path_in_programdata",
+            "startup_path_windows", "startup_path_program_files", "startup_path_temp",
+            "task_actions", "task_triggers", "task_action_lolbin", "task_managed_by_windows", "is_new_startup_entry",
             "inventory_growth_ratio", "observed_entity_count", "baseline_size",
         }
         for rule in ALL_RULES:
@@ -1088,9 +1097,13 @@ class TestRuleMatrix:
                 agent_id="matrix-agent",
             )
             grown = [
-                {"source": "startup", "startup_name": name, "startup_source": "registry_run",
-                 "startup_command": "c"}
-                for name in ("one", "two", "three")
+                {"source": "startup", "startup_name": "one",
+                 "startup_source": "registry_run", "startup_command": "c"},
+                {"source": "startup", "startup_name": "two",
+                 "startup_source": "registry_run", "startup_command": "c"},
+                {"source": "startup", "startup_name": "three",
+                 "startup_source": "registry_run",
+                 "startup_command": r'"C:\Users\alice\AppData\Roaming\evil.exe" /run'},
             ]
             results = engine.evaluate_batch(grown, agent_id="matrix-agent")
             # One inventory-level fact, one alert: the three records report the

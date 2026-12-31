@@ -21,6 +21,7 @@ from ..config import AgentConfig
 from ..logging import LogContext
 from ..models import ProcessTelemetry, ProcessHashInfo, ProcessSignatureInfo
 from ..models.health import RetryPolicy, CollectionError
+from ..signature import get_file_signature, verify_paths
 
 
 def _pid_changes(previous: Set[int], current: Set[int]) -> Tuple[Set[int], Set[int]]:
@@ -81,6 +82,14 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
             return self.config.collection.process
         return 30
 
+    def get_capability(self) -> dict:
+        return {
+            "collector_name": self.name,
+            "supported": True,
+            "available": True,
+            "reason": None,
+        }
+
     async def collect(self) -> CollectionResult[ProcessTelemetry]:
         """Collect process telemetry from all running processes."""
         start_time = time.monotonic()
@@ -115,8 +124,11 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
 
                     try:
                         record = await self._collect_process_info(process, pid)
-                        if record:
-                            records.append(record)
+                        if record is None:
+                            raise ValueError("Process row unavailable")
+                        records.append(record)
+                    except psutil.NoSuchProcess:
+                        raise
                     except Exception as e:
                         self.logger.error(
                             "process_info_collection_failed",
@@ -199,9 +211,26 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
 
         duration_ms = (time.monotonic() - start_time) * 1000
 
+        # Enrich the completed process snapshot with one signature batch. The
+        # helper caches by path/mtime/size, so unchanged binaries cost no work.
+        current_records = list(records)
+        exe_paths = {record.exe for record in current_records if record.exe}
+        if exe_paths:
+            signatures = await asyncio.to_thread(verify_paths, exe_paths)
+            for record in current_records:
+                info = signatures.get(record.exe) if record.exe else None
+                if info is None:
+                    continue
+                record.signature = ProcessSignatureInfo(
+                    is_signed=info.is_signed,
+                    signer_name=info.signer_name,
+                    issuer_name=info.issuer_name,
+                    is_trusted=info.is_trusted,
+                    verification_error=info.verification_error,
+                )
+
         # Preserve termination events separately from active observations. PID plus
         # process creation time is the stable identity because Windows can reuse PIDs.
-        current_records = list(records)
         records.extend(_create_termination_records(
             self._previous_records,
             current_records,
@@ -222,6 +251,13 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
                 seen_pids.add(identity)
                 unique_records.append(record)
 
+        # One collection pass is one completed snapshot: all records carry the
+        # completion timestamp. Per-record timestamps made the backend snapshot
+        # window drop early rows from a slow scan or merge sequential scans.
+        snapshot_at = datetime.now(timezone.utc)
+        for record in unique_records:
+            record.collected_at = snapshot_at
+
         return CollectionResult(
             records=unique_records,
             errors=errors,
@@ -233,17 +269,24 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
         """Collect detailed information for a single process."""
         try:
             with LogContext(pid=pid):
-                # Basic info - gather concurrently
+                async def optional(reader):
+                    try:
+                        return await asyncio.to_thread(reader)
+                    except (psutil.AccessDenied, PermissionError, NotImplementedError):
+                        return None
+
+                # Read optional attributes independently on protected processes.
                 name = await asyncio.to_thread(proc.name)
-                exe = await asyncio.to_thread(proc.exe)
-                cmdline = await asyncio.to_thread(proc.cmdline)
-                username = await asyncio.to_thread(proc.username)
-                create_time = await asyncio.to_thread(proc.create_time)
+                exe = await optional(proc.exe)
+                cmdline = await optional(proc.cmdline)
+                username = await optional(proc.username)
+                create_time = await optional(proc.create_time)
                 ppid = await asyncio.to_thread(proc.ppid)
-                status = await asyncio.to_thread(proc.status)
-                cpu_percent = await asyncio.to_thread(proc.cpu_percent, interval=0.0)
-                mem_info = await asyncio.to_thread(proc.memory_info)
-                num_threads = await asyncio.to_thread(proc.num_threads)
+                status = await optional(proc.status)
+                # A fresh Process has no prior CPU sample. Its first zero is meaningless.
+                cpu_percent = None
+                mem_info = await optional(proc.memory_info)
+                num_threads = await optional(proc.num_threads)
                 num_handles = None
                 get_num_handles = getattr(proc, "num_handles", None)
                 if callable(get_num_handles):
@@ -279,21 +322,21 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
                 if self.config and self.config.process.collect_hashes and exe and os.path.exists(exe):
                     hashes = await self._compute_hashes(exe)
 
-                # Signature info
+                # Signature info is enriched once for the whole completed
+                # snapshot after collection (see collect()).
                 signature = None
-                if exe and os.path.exists(exe):
-                    signature = await self._get_signature_info(exe)
 
                 # Memory values
-                memory_rss = mem_info.rss
-                memory_vms = mem_info.vms
-                memory_percent = await asyncio.to_thread(proc.memory_percent)
+                memory_rss = mem_info.rss if mem_info else None
+                memory_vms = mem_info.vms if mem_info else None
+                memory_percent = await optional(proc.memory_percent)
 
                 # Network connections (optional)
                 connections = None
                 if self.config and self.config.process.collect_connections:
                     try:
-                        conns = await asyncio.to_thread(proc.connections, kind="inet")
+                        reader = getattr(proc, "net_connections", None) or proc.connections
+                        conns = await asyncio.to_thread(reader, kind="inet")
                         connections = [
                             {
                                 "local_address": f"{c.laddr.ip}:{c.laddr.port}" if c.laddr else None,
@@ -304,7 +347,7 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
                             }
                             for c in conns
                         ]
-                    except (psutil.AccessDenied, psutil.NoSuchProcess):
+                    except (psutil.AccessDenied, PermissionError, NotImplementedError):
                         pass
 
                 # Integrity level is not parsed from the process token yet.
@@ -346,7 +389,9 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
 
                 return record
 
-        except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError) as e:
+        except psutil.NoSuchProcess:
+            raise
+        except (psutil.AccessDenied, PermissionError) as e:
             self.logger.debug(
                 "process_info_collection_failed",
                 pid=pid,
@@ -398,10 +443,16 @@ class ProcessCollector(BaseCollector[ProcessTelemetry]):
     async def _get_signature_info(self, file_path: str) -> Optional[ProcessSignatureInfo]:
         """Get digital signature information for a file (Windows)."""
         try:
-            # Signature verification is not implemented yet. Return no
-            # signature object so rules treat the signature as unknown instead
-            # of falsely reporting every executable as unsigned.
-            return None
+            info = await asyncio.to_thread(get_file_signature, file_path)
+            if info is None:
+                return None
+            return ProcessSignatureInfo(
+                is_signed=info.is_signed,
+                signer_name=info.signer_name,
+                issuer_name=info.issuer_name,
+                is_trusted=info.is_trusted,
+                verification_error=info.verification_error,
+            )
         except Exception as e:
             self.logger.debug("signature_check_failed", path=file_path, error=str(e))
             return None

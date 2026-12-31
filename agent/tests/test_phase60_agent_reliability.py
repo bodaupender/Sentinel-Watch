@@ -502,3 +502,42 @@ class TestEventLogCheckpoints:
             collector._remember_event(("Security", number))
         assert len(collector._seen_records) == 3
         assert ("Security", 1) not in collector._seen_records
+
+
+def test_event_parser_error_does_not_skip_record(tmp_path, monkeypatch):
+    channels = {"Security": [_event(7, 4688, minutes_ago=1)]}
+    _install_fake_eventlog(monkeypatch, channels)
+    collector = eventlog_module.EventLogCollector(_eventlog_config(tmp_path))
+    with monkeypatch.context() as patch:
+        async def fail(*_args, **_kwargs):
+            raise ValueError("bad event")
+
+        patch.setattr(collector, "_create_event_record", fail)
+        assert asyncio.run(collector.collect()).errors
+        collector.commit_checkpoints()
+        assert not collector.checkpoint_state()["committed"]
+    result = asyncio.run(collector.collect())
+    assert [row.record_id for row in result.records] == [7]
+    collector.commit_checkpoints()
+    with monkeypatch.context() as patch:
+        patch.setattr(collector, "_save_bookmarks", lambda: False)
+        assert not collector.acknowledge_records(result.records)
+        assert not collector.checkpoint_state()["committed"]
+    assert collector.commit_checkpoints()
+    assert collector.checkpoint_state()["committed"] == {"Security": 7}
+
+
+def test_one_step_log_clear_reused_id_before_ack(tmp_path, monkeypatch):
+    channels = {"Security": [_event(1, 4688, minutes_ago=4), _event(2, 4688, minutes_ago=3)]}
+    _install_fake_eventlog(monkeypatch, channels)
+    collector = eventlog_module.EventLogCollector(_eventlog_config(tmp_path))
+    before = asyncio.run(collector.collect())
+    collector.commit_checkpoints()
+    channels["Security"] = [_event(1, 4688, minutes_ago=1)]
+    after = asyncio.run(collector.collect())
+    collector.commit_checkpoints()
+    assert len(after.records) == 1
+    assert collector.acknowledge_records(before.records)
+    assert collector.checkpoint_state()["committed"] == {"Security": 2}
+    assert collector.acknowledge_records(after.records)
+    assert collector.checkpoint_state()["committed"] == {"Security": 1}

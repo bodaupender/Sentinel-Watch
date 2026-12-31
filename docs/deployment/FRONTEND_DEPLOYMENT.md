@@ -126,8 +126,30 @@ du -sh dist/
 
 # Preview locally
 npm run preview
-# Opens http://localhost:4173
+# Defaults to http://127.0.0.1:4173
 ```
+
+### Local HTTPS development against the direct-TLS backend
+
+The Vite dev/preview proxy defaults to `https://127.0.0.1:8001` and keeps TLS
+certificate verification enabled. To trust the local backend CA in Node, set
+`NODE_EXTRA_CA_CERTS` to the CA certificate file; never disable verification.
+
+To serve the dashboard itself over HTTPS locally (for example for browser
+session testing), set both private files outside the repository:
+
+```bash
+export VITE_DEV_API_TARGET=https://localhost:8001
+export VITE_DEV_HTTPS_CERT=/path/outside/repo/server.crt
+export VITE_DEV_HTTPS_KEY=/path/outside/repo/server.key
+export NODE_EXTRA_CA_CERTS=/path/outside/repo/ca.crt
+npm run dev
+```
+
+Supply the certificate and key together; Vite fails closed if only one is set.
+When `VITE_API_URL` is empty the SPA calls same-origin `/api` through the
+verified HTTPS proxy, so no credentialed cross-origin CORS is required. The
+development CSP allows both `ws://` and `wss://` loopback HMR sockets.
 
 ---
 
@@ -421,6 +443,14 @@ jobs:
           script: |
             sudo nginx -t && sudo systemctl reload nginx
 ```
+
+---
+
+## Final submission release verification (26 December 2026)
+
+- TypeScript typecheck (`npm run typecheck`), lint (`npm run lint` with zero warnings), tests (`npm run test:run`: 18 files, 200 tests) and production build (`npm run build`) passed locally.
+- `https://sentinelwatch.us.ci/` returned HTTP 200 with the expected CSP `connect-src` allowing `https://api.sentinelwatch.us.ci`.
+- The Investigations page now uses server-side `GET /api/v1/investigations` pagination and `GET /api/v1/investigations/stats` totals instead of treating 500 loaded alerts as the global count. The backend must be deployed with the matching commit for this page to work.
 
 ---
 

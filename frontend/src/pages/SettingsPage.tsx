@@ -22,6 +22,7 @@ import api, { authApi } from '@lib/api'
 import { asArray, formatDateTime, getApiError } from '@lib/api-contracts'
 import { NotificationPreferencesPanel } from '@components/NotificationPreferencesPanel'
 import { OrganizationInvitationsPanel } from '@components/OrganizationInvitationsPanel'
+import { StoragePanel } from '@components/StoragePanel'
 
 interface OrgMembership {
   id: string
@@ -561,6 +562,8 @@ export function SettingsPage() {
                 </p>
               </CardContent>
             </Card>
+
+            <StoragePanel isAdmin={isAdmin} />
 
             <Card>
               <CardHeader>

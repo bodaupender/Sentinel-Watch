@@ -29,6 +29,7 @@ class FakeSession:
         self.requests = 0
 
     def request(self, _method, _url, **kwargs):
+        assert kwargs["allow_redirects"] is False
         self.request_headers.append(kwargs.get("headers", {}))
         self.requests += 1
         if self.requests == 1:
@@ -36,6 +37,7 @@ class FakeSession:
         return FakeResponse(200, {"status": "ok"})
 
     def post(self, _url, **kwargs):
+        assert kwargs["allow_redirects"] is False
         assert kwargs["json"]["refresh_token"] == "old-refresh"
         return FakeResponse(200, {
             "agent_token": "new-access",

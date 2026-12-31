@@ -64,6 +64,9 @@ class Alert(Base):
     finding_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
     # Deduplication and aggregation
+    escalation: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    active_fingerprint: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    confidence: Mapped[Optional[float]] = mapped_column(nullable=True)
     dedup_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     dedup_window_seconds: Mapped[int] = mapped_column(Integer, default=3600, nullable=False)
     first_seen: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
@@ -76,6 +79,8 @@ class Alert(Base):
 
     # Evidence reference
     evidence_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True, index=True)
+
+    evidence_pinned: Mapped[bool] = mapped_column(default=False, server_default="0", nullable=False)
 
     # Triage
     assignee: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
@@ -105,6 +110,7 @@ class Alert(Base):
     evidence = relationship("Evidence", back_populates="alert", uselist=False)
 
     __table_args__ = (
+        Index("ux_alerts_active_fingerprint", "active_fingerprint", unique=True),
         Index("ix_alerts_agent_status", "agent_id", "status"),
         Index("ix_alerts_severity_created", "severity", "created_at"),
         Index("ix_alerts_correlation", "correlation_key"),

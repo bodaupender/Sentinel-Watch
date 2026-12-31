@@ -65,27 +65,40 @@ class CollectorStats(BaseModel):
     records_sent: int = Field(0, description="Records successfully sent")
     records_failed: int = Field(0, description="Records failed to send")
 
-    def record_success(self, duration_ms: float, record_count: int) -> None:
-        """Record a successful collection run."""
+    def record_success(
+        self, duration_ms: float, record_count: int, error_count: int = 0
+    ) -> None:
+        """Record a successful collection run.
+
+        ``error_count`` counts recoverable errors seen during an otherwise
+        successful run without turning it into a failed run.
+        """
         self.runs_count += 1
         self.successful_runs += 1
         self.last_run_at = datetime.now(timezone.utc)
         self.last_success_at = datetime.now(timezone.utc)
         self.consecutive_errors = 0
+        self.total_errors += max(0, error_count)
         self.total_duration_ms += duration_ms
         self.avg_duration_ms = self.total_duration_ms / self.runs_count
         self.max_duration_ms = max(self.max_duration_ms, duration_ms)
         self.records_collected += record_count
         self.status = CollectorStatus.HEALTHY
 
-    def record_error(self, error: CollectionError, duration_ms: float) -> None:
-        """Record a failed collection run."""
+    def record_error(
+        self, error: CollectionError, duration_ms: float, error_count: int = 1
+    ) -> None:
+        """Record one failed collection run.
+
+        ``error_count`` counts all errors reported by that run while the run
+        itself is counted once in ``runs_count`` and ``failed_runs``.
+        """
         self.runs_count += 1
         self.failed_runs += 1
         self.last_run_at = datetime.now(timezone.utc)
         self.last_error_at = datetime.now(timezone.utc)
         self.consecutive_errors += 1
-        self.total_errors += 1
+        self.total_errors += max(1, error_count)
         self.total_duration_ms += duration_ms
         self.avg_duration_ms = self.total_duration_ms / self.runs_count
         self.max_duration_ms = max(self.max_duration_ms, duration_ms)

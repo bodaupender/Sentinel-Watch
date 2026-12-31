@@ -37,6 +37,16 @@ This guide covers monitoring, alerting, and operational procedures for the Senti
 
 ---
 
+## Final release monitoring notes (26 December 2026)
+
+- Backend ingestion logs `telemetry_ingest_timing` per accepted batch with `received`, `accepted`, `duplicates`, `rejected`, `insert_ms`, `detect_ms`, `evaluate_ms`, `total_ms` and `findings`. A healthy local 500-record process batch took about 1.3 s total and 0.094 s insert after the batch-savepoint change (previously 6.35 s total and 5.81 s insert).
+- Agent heartbeats report `agent_health.agent_id`, per-collector `runs_count`, `successful_runs`, `failed_runs`, `total_errors`, `records_collected` and `last_run_at`. One collection cycle counts as one run even when it returns several errors.
+- Event-log checkpoint status is visible under heartbeat `eventlog_channels`. Queue overflow logs `checkpoint_discarded_after_queue_overflow` and rewinds pending checkpoints; delivery repeats are removed by backend idempotency.
+- Investigations load server-side totals and pages from `GET /api/v1/investigations/stats` and `GET /api/v1/investigations`; monitor those responses instead of counting the first alert page.
+- `GET /api/v1/investigations` is not present on an older deployed backend and returns 404 until the release is deployed; public unauthenticated requests should not return data.
+
+---
+
 ## Key Metrics to Monitor
 
 ### Backend Metrics (Prometheus)

@@ -179,3 +179,9 @@ match the code.
 - Docker images or multi-worker shared rate limits and metrics.
 
 These remain listed as limitations in the project status and audit reports.
+
+## Final submission release (26 December 2026)
+
+This working-tree release completes the internship submission fixes. It adds OR-combined multi-endpoint snapshot SQL with stale-as-false semantics, one completed timestamp per collector snapshot, Authenticode evidence and evidence-based detection, event-log overflow initialization for empty scans, accurate collector health and enrolled health agent ID, resilient optional service metadata, organization-scoped investigations stats/pagination, and a batch-savepoint ingestion insert with concurrent-conflict fallback.
+
+Validation: 285 agent tests passed; 667 backend tests passed with one live PostgreSQL test skipped (no isolated PostgreSQL URL); 200 frontend tests passed with typecheck, lint and production build; SQLite migration verification passed; installer PowerShell parsing passed; pip-audit, npm audit and secret scan reported no findings. Local ingestion benchmark: 500 process records 6.35 s to 1.32 s. Public checks returned 200 from the Vercel dashboard and Render `/health` and `/ready` (migration `b7e3c1d9a2f4`), but the hosted backend still returned 404 for `/api/v1/investigations`, so this release is not yet deployed. See [FINAL_SUBMISSION_REPORT.md](../00-project-overview/FINAL_SUBMISSION_REPORT.md).

@@ -202,15 +202,21 @@ export function EndpointDetailPage() {
   const diskFree = numeric(health.disk_free_gb)
   const diskTotal = numeric(health.disk_total_gb)
   const queueDepth = numeric(health.queue_depth)
+  const queueBytes = numeric(health.queue_bytes)
   const batchesFailed = numeric(health.batches_failed)
   const eventsRejected = numeric(health.events_rejected)
   const diskUsedPercent = diskFree !== null && diskTotal ? Math.max(0, Math.min(100, ((diskTotal - diskFree) / diskTotal) * 100)) : null
+  const collectorStats = isRecord(health.collectors) ? health.collectors : {}
+  const collectorCapabilities = isRecord(health.collector_capabilities) ? health.collector_capabilities : {}
+  const collectorEntries = Array.from(
+    new Set([...Object.keys(collectorStats), ...Object.keys(collectorCapabilities)]),
+  ).sort()
 
   const healthItems = [
     { label: 'CPU utilisation', value: cpu, suffix: '%', icon: Cpu, warn: 85 },
     { label: 'Memory utilisation', value: memoryPercent, suffix: '%', icon: Activity, warn: 85 },
     { label: 'Disk used', value: diskUsedPercent, suffix: '%', icon: HardDrive, warn: 90 },
-    { label: 'Telemetry queue', value: queueDepth, suffix: ' batches', icon: Network, warn: 100 },
+    { label: 'Telemetry queue', value: queueDepth, suffix: ' records', icon: Network, warn: 1000 },
   ]
 
   return (
@@ -327,6 +333,7 @@ export function EndpointDetailPage() {
                       </div>
                     ))}
                     <dl className="grid grid-cols-2 gap-3 border-t pt-3 text-xs">
+                      <DetailItem label="Queue size">{formatBytes(queueBytes)}</DetailItem>
                       <DetailItem label="Memory reported">{memoryMb !== null ? `${formatNumber(Math.round(memoryMb))} MB` : '—'}</DetailItem>
                       <DetailItem label="Disk free">
                         {diskFree !== null ? `${diskFree.toFixed(1)} / ${diskTotal?.toFixed(1) ?? '?'} GB` : '—'}
@@ -336,6 +343,31 @@ export function EndpointDetailPage() {
                       <DetailItem label="Network sent">{formatBytes(numeric(health.network_bytes_sent))}</DetailItem>
                       <DetailItem label="Network received">{formatBytes(numeric(health.network_bytes_recv))}</DetailItem>
                     </dl>
+                    {collectorEntries.length > 0 && (
+                      <div className="space-y-2 border-t pt-3">
+                        <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Collectors</p>
+                        {collectorEntries.map((name) => {
+                          const stat = isRecord(collectorStats[name]) ? collectorStats[name] : {}
+                          const capability = isRecord(collectorCapabilities[name]) ? collectorCapabilities[name] : {}
+                          const status = typeof stat.status === 'string' ? stat.status : capability.available === false ? 'unavailable' : 'unknown'
+                          const unsupported = capability.supported === false
+                          const impaired = capability.supported === true && capability.available === false
+                          const reason = typeof capability.reason === 'string' && capability.reason ? capability.reason : null
+                          return (
+                            <div key={name} className="text-xs">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-medium capitalize">{name}</span>
+                                <span className={unsupported || impaired || ['failed', 'error', 'degraded', 'unhealthy'].includes(status) ? 'text-amber-500' : 'text-muted-foreground'}>
+                                  {status}
+                                  {unsupported ? ' · unsupported on this OS' : impaired ? ' · unavailable' : ''}
+                                </span>
+                              </div>
+                              {reason && <p className="mt-0.5 text-muted-foreground">{reason}</p>}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
                   </>
                 )}
               </CardContent>

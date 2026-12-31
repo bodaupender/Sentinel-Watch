@@ -580,4 +580,12 @@ SentinelWatch/
 
 ---
 
-*This document represents the current system architecture as of Phase 6.5 preparation. Update with each major release.*
+## Final release architecture updates (26 December 2026)
+
+- **Completed snapshot model.** Each collector stamps one completion `collected_at` on every record of a pass. The backend selects the newest snapshot per endpoint (15-second tolerance), combines per-endpoint predicates with OR, filters by organization and returns no rows when all snapshots are stale. This prevents slow scans from being cut in half and resolves the zero-service dashboard result.
+- **Evidence-based detection.** Process, service and startup records carry Windows Authenticode evidence (signer, issuer, trust and verification state) collected once per snapshot in a batch. Rules use path, signature trust and source evidence instead of filename allowlists; scheduled-task and registry paths are parsed before evaluation.
+- **Investigations workspace.** `GET /api/v1/investigations` returns organization-scoped, paginated alert-backed workspaces; `GET /api/v1/investigations/stats` returns total and status counts. The dashboard no longer treats 500 loaded alerts as the global investigation count.
+- **Ingestion path.** The telemetry endpoint filters duplicates with one indexed lookup per batch and inserts the accepted batch in one savepoint with a per-record fallback for concurrent conflicts. Detection and alert dedup state are prefetched once per batch.
+- **Agent reliability.** Event-log checkpoint bookkeeping always initializes overflow accounting, so empty scans commit barriers without exceptions; one collection run is counted once in collector health (with aggregated error count); optional service metadata failures fall back instead of dropping the service; health metrics carry the enrolled agent ID.
+
+*This document represents the current system architecture as of final internship submission preparation, 26 December 2026. Update with each major release.*

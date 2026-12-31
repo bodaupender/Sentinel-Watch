@@ -305,6 +305,23 @@ class TestIngestionIdempotency:
         assert count == 2
 
     @pytest.mark.asyncio
+    async def test_duplicate_inside_one_batch_falls_back_and_stores_one_row(
+        self, ingestion_client
+    ):
+        client, db, agent = ingestion_client
+        first = _proc(pid=99, name="same.exe", sequence=1)
+        second = dict(first)
+        response = await _post(client, agent.id, "process", [first, second])
+        payload = response.json()
+        assert response.status_code == 200
+        assert payload["accepted"] == 1
+        assert payload["duplicates"] == 1
+        count = (
+            await db.execute(select(func.count()).select_from(ProcessTelemetry))
+        ).scalar_one()
+        assert count == 1
+
+    @pytest.mark.asyncio
     async def test_same_identity_from_another_agent_is_not_suppressed(self, ingestion_client):
         client, db, agent = ingestion_client
         org = Organization(id="org-p7b", name="Phase 7 B", slug="org-p7b")

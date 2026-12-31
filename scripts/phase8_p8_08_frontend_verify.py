@@ -40,7 +40,6 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -313,7 +312,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
 # --------------------------------------------------------------------- backend
 def backend_env(workdir: Path, database: Path) -> dict:
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("SW_", "PG", "SENTINELWATCH_", "DATABASE_URL"))}
     env.update({
         "PYTHONPATH": os.pathsep.join([str(BACKEND / "src"), str(ROOT / "scripts")]),
         "SW_BACKEND_ENVIRONMENT": "test",
@@ -331,6 +331,8 @@ def backend_env(workdir: Path, database: Path) -> dict:
         "SW_BACKEND_RETENTION__ENABLED": "false",
         "SW_BACKEND_AI__PROVIDER": "ollama",
     })
+    env["SW_TEST_DATABASE_ISOLATION"] = "1"
+    env["SW_TEST_DATABASE_URL"] = env["SW_BACKEND_DATABASE__URL"]
     return env
 
 

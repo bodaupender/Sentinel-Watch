@@ -70,6 +70,15 @@ async function resolveOrganizationForSession(
   }
 }
 
+// All tabs share the rotating cookie. Only a change marker crosses tabs.
+const SESSION_EVENT = 'sentinelwatch-session-event'
+let generation = 0
+
+function signalSession(action: 'login' | 'logout') {
+  generation++
+  window.localStorage.setItem(SESSION_EVENT, action + ':' + Date.now())
+}
+
 export const useAuthStore = create<AuthState>()(
   persist(
     (set, get) => ({
@@ -109,6 +118,7 @@ export const useAuthStore = create<AuthState>()(
             selectedOrganizationId: organizationId,
           })
           persistOrganizationSelection(organizationId)
+          signalSession('login')
 
           // The refresh token is never exposed to script: the backend returns
           // it only as an HttpOnly cookie. We keep the access token in memory.
@@ -132,15 +142,21 @@ export const useAuthStore = create<AuthState>()(
             selectedOrganizationId: null,
           })
           persistOrganizationSelection(null)
+          signalSession('logout')
         }
       },
 
       refreshAccessToken: async () => {
         try {
           // Rotation happens server-side against the HttpOnly cookie.
-          const response = await api.post('/api/v1/auth/refresh')
-          const { access_token } = response.data
-          set({ accessToken: access_token })
+          const current = generation
+          const rotate = async () => {
+            if (current !== generation) return
+            const response = await api.post('/api/v1/auth/refresh')
+            if (current === generation) set({ accessToken: response.data.access_token })
+          }
+          if (navigator.locks) await navigator.locks.request('sentinelwatch-refresh', rotate)
+          else await rotate()
         } catch (error) {
           endSession(set)
           throw error
@@ -149,10 +165,11 @@ export const useAuthStore = create<AuthState>()(
 
       checkAuth: async () => {
         try {
+          const current = generation
           if (!get().accessToken) await get().refreshAccessToken()
           if (!get().accessToken) throw new Error('Session expired')
           const response = await api.get('/api/v1/auth/me')
-          set({ user: response.data, isAuthenticated: true })
+          if (current === generation) set({ user: response.data, isAuthenticated: true })
         } catch {
           endSession(set)
         } finally {
@@ -188,5 +205,14 @@ export const useAuthStore = create<AuthState>()(
 
 // Initialize auth on app load
 if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== SESSION_EVENT || !event.newValue) return
+    generation++
+    useAuthStore.setState({
+      user: null, accessToken: null, isAuthenticated: false, selectedOrganizationId: null,
+    })
+    // Drop cached tenant data before using the new identity.
+    if (event.newValue.startsWith('login:')) window.location.reload()
+  })
   useAuthStore.getState().checkAuth()
 }

@@ -53,7 +53,8 @@ def free_port() -> int:
 
 
 def server_env(db_path: Path) -> dict[str, str]:
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("SW_", "PG", "SENTINELWATCH_", "DATABASE_URL"))}
     env.update(
         {
             "SW_BACKEND_ENVIRONMENT": "test",
@@ -66,6 +67,8 @@ def server_env(db_path: Path) -> dict[str, str]:
             "PYTHONUNBUFFERED": "1",
         }
     )
+    env["SW_TEST_DATABASE_ISOLATION"] = "1"
+    env["SW_TEST_DATABASE_URL"] = env["SW_BACKEND_DATABASE__URL"]
     return env
 
 

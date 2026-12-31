@@ -36,6 +36,8 @@ class StartupTelemetry(BaseModel):
 
     agent_id: str = Field(..., description="Unique agent identifier")
     collected_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    snapshot_size: int | None = None
+    snapshot_slot: int | None = None
     sequence: int = Field(..., description="Monotonically increasing sequence number")
 
     # Entry identification
@@ -61,6 +63,10 @@ class StartupTelemetry(BaseModel):
     # Signature information
     is_signed: bool = Field(False, description="Whether executable is digitally signed")
     signer_name: Optional[str] = Field(None, description="Certificate signer name")
+    issuer_name: Optional[str] = Field(None, description="Certificate issuer name")
+    is_trusted: bool = Field(False, description="Whether the signature chain is trusted")
+    verification_error: Optional[str] = Field(None, description="Signature verification error if any")
+    signature_verified: bool = Field(False, description="Whether signature verification actually ran")
 
     # Status
     enabled: bool = Field(True, description="Whether entry is enabled")

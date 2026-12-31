@@ -78,8 +78,38 @@ function dashboardFixtures() {
   return {
     '/api/v1/alerts/stats/summary': {
       total: 3,
+      unique_alerts: 3,
+      total_occurrences: 5,
+      unassigned_active: 2,
       by_severity: { critical: 1, high: 2 },
       by_status: { new: 3 },
+    },
+    '/api/v1/investigations/stats': {
+      total: 3,
+      active: 3,
+      new: 3,
+      investigating: 0,
+      unassigned: 2,
+      critical_active: 1,
+      resolved: 0,
+      suppressed: 0,
+      total_occurrences: 5,
+      mean_time_to_resolve_hours: null,
+      resolved_sample_size: 0,
+    },
+    '/api/v1/storage/policy': {
+      hosted: true,
+      scheduled: true,
+      dry_run: false,
+      days: { process_days: 3 },
+      audit_deletion: false,
+      exceptions: ['investigating', 'pinned'],
+    },
+    '/api/v1/storage/status': {
+      state: 'normal',
+      bytes_and_counters: { database: 1048576 },
+      budget_gb: 45,
+      reserve_gb: 25,
     },
     '/api/v1/telemetry/processes': { data: [], total: 0, snapshot_at: now, is_stale: false },
     '/api/v1/telemetry/services': { data: [], total: 0, snapshot_at: now, is_stale: false },
@@ -136,23 +166,55 @@ afterEach(() => {
 })
 
 describe('dashboard to alerts journey', () => {
+  it('advances the alert window on dashboard refresh', async () => {
+    installDispatcher(dashboardFixtures())
+    renderAt(<App />, '/')
+    await screen.findByRole('heading', { name: 'Security Operations Dashboard' }, { timeout: 5000 })
+    const endTimes = () => getMock.mock.calls
+      .map(([url]) => String(url))
+      .filter(url => url.startsWith('/api/v1/alerts/stats/summary?'))
+      .map(url => new URL(url, 'https://example.invalid').searchParams.get('end_time'))
+    await waitFor(() => expect(endTimes().length).toBeGreaterThan(0))
+    const initial = endTimes()[0]
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh dashboard' }))
+    await waitFor(() => expect(endTimes().some(end => end && initial && end > initial)).toBe(true))
+  })
+
+  it('distinguishes zero critical alerts and ongoing investigations from open alerts', async () => {
+    const fixtures = dashboardFixtures()
+    Reflect.deleteProperty((fixtures['/api/v1/alerts/stats/summary'] as { by_severity: object }).by_severity, 'critical')
+    installDispatcher(fixtures)
+    renderAt(<App />, '/')
+    for (const label of ['Critical alerts', 'Investigations in progress']) {
+      const title = await screen.findByText(label, {}, { timeout: 5000 })
+      await waitFor(() => expect(title.parentElement?.parentElement?.querySelector('.text-2xl')?.textContent).toBe('0'))
+    }
+  })
+
   it('renders the dashboard summary and follows View all into the alerts list', async () => {
     installDispatcher(dashboardFixtures())
 
     renderAt(<App />, '/')
 
-    expect(await screen.findByRole('heading', { name: 'Security Operations Dashboard' })).toBeTruthy()
-    expect(screen.getByText('Registered endpoints')).toBeTruthy()
+    // Dashboard and Alerts pages load as lazy route chunks.
+    expect(await screen.findByRole('heading', { name: 'Security Operations Dashboard' }, { timeout: 5000 })).toBeTruthy()
+    expect(screen.getByText('Endpoint inventory')).toBeTruthy()
     await waitFor(() => expect(document.body.textContent).toContain(alertSummary.summary))
 
     fireEvent.click(screen.getByRole('link', { name: /all alerts/i }))
 
-    expect(await screen.findByRole('heading', { name: 'Alerts' })).toBeTruthy()
+    expect(await screen.findByRole('heading', { name: 'Alerts' }, { timeout: 5000 })).toBeTruthy()
     expect(screen.getByText('Triage detections, assign investigation work and record dispositions.')).toBeTruthy()
     // The destination route actually loads its own data (the list UI is covered in WP-01).
     expect(getMock.mock.calls.some((call) => String(call[0]).startsWith('/api/v1/alerts'))).toBe(true)
     expect(screen.getByText('Shell nav')).toBeTruthy()
   })
+})
+
+it('expires cached connectivity after two polling intervals', async () => {
+  const { endpointExpired } = await import('@lib/queryState')
+  expect(endpointExpired(1000, 60999)).toBe(false)
+  expect(endpointExpired(1000, 61000)).toBe(true)
 })
 
 describe('alert investigation', () => {

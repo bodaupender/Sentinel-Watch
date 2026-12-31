@@ -27,6 +27,22 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/alerts", tags=["alerts"])
 
 
+async def _check_assignment(db, organization, assignee):
+    if assignee is None:
+        return
+    from ...models.organization import OrganizationMembership, OrganizationRole
+    from ...models.user import UserStatus
+    matches = (await db.scalars(
+        select(User.id).join(OrganizationMembership, OrganizationMembership.user_id == User.id)
+        .where(OrganizationMembership.organization_id == organization.id,
+               OrganizationMembership.role.in_([OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.ANALYST]),
+               User.status == UserStatus.ACTIVE,
+               or_(User.username == assignee, User.email == assignee))
+    )).all()
+    if len(matches) != 1:
+        raise HTTPException(status_code=422, detail="Select an active analyst in this organization")
+
+
 def _organization_agents(organization_id: str):
     return select(Agent.id).where(Agent.organization_id == organization_id, Agent.deleted_at.is_(None))
 
@@ -44,6 +60,8 @@ class AlertResponse(BaseModel):
     finding_count: int
     first_seen: Optional[datetime] = None
     last_seen: Optional[datetime] = None
+    escalation: Optional[dict] = None
+    confidence: Optional[float] = None
     occurrence_count: int = 1
     summary: str
     description: Optional[str]
@@ -55,6 +73,7 @@ class AlertResponse(BaseModel):
     resolution_notes: Optional[str]
     resolved_at: Optional[datetime]
     resolved_by: Optional[str]
+    evidence_pinned: bool = False
     created_at: datetime
     updated_at: datetime
     agent_hostname: Optional[str] = None
@@ -137,7 +156,7 @@ async def list_alerts(
     current_user: User = Depends(get_current_analyst),
     organization: Organization = Depends(get_current_organization),
 ):
-    filters = [Alert.agent_id.in_(_organization_agents(organization.id))]
+    filters = [Alert.deleted_at.is_(None), Alert.agent_id.in_(_organization_agents(organization.id))]
     if agent_id: filters.append(Alert.agent_id == agent_id)
     requested_status = status_filter or status_query
     if requested_status: filters.append(Alert.status == requested_status)
@@ -180,7 +199,7 @@ async def get_alert(
     organization: Organization = Depends(get_current_organization),
 ):
     """Get alert details."""
-    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
+    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.deleted_at.is_(None), Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
     if not alert:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -206,7 +225,7 @@ async def get_alert_evidence(
     organization: Organization = Depends(get_current_organization),
 ):
     """Get evidence for an alert with an integrity verification result."""
-    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
+    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.deleted_at.is_(None), Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
     if not alert:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -271,7 +290,7 @@ async def bulk_triage(
 ):
     """Triage multiple alerts at once."""
     alerts = (await db.execute(select(Alert).where(
-        Alert.id.in_(bulk_data.alert_ids), Alert.agent_id.in_(_organization_agents(organization.id))
+        Alert.deleted_at.is_(None), Alert.id.in_(bulk_data.alert_ids), Alert.agent_id.in_(_organization_agents(organization.id))
     ))).scalars().all()
     if len(alerts) != len(bulk_data.alert_ids):
         raise HTTPException(
@@ -280,6 +299,7 @@ async def bulk_triage(
         )
 
     valid_statuses = ["new", "investigating", "true_positive", "false_positive", "benign", "resolved", "suppressed"]
+    await _check_assignment(db, organization, bulk_data.assignee)
     if bulk_data.status not in valid_statuses:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -323,7 +343,7 @@ async def triage_alert(
     organization: Organization = Depends(get_current_organization),
 ):
     """Triage an alert."""
-    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
+    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.deleted_at.is_(None), Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
     if not alert:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -331,6 +351,7 @@ async def triage_alert(
         )
 
     valid_statuses = ["new", "investigating", "true_positive", "false_positive", "benign", "resolved", "suppressed"]
+    await _check_assignment(db, organization, triage_data.assignee)
     if triage_data.status not in valid_statuses:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -433,7 +454,7 @@ async def reopen_alert(
     organization: Organization = Depends(get_current_organization),
 ):
     """Reopen a closed alert, clearing the resolution it was closed with."""
-    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
+    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.deleted_at.is_(None), Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
     if not alert:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -481,7 +502,7 @@ async def resolve_alert(
     organization: Organization = Depends(get_current_organization),
 ):
     """Resolve an alert."""
-    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
+    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.deleted_at.is_(None), Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
     if not alert:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -564,7 +585,7 @@ async def get_alert_history(
     current_user: User = Depends(get_current_analyst),
     organization: Organization = Depends(get_current_organization),
 ):
-    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
+    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.deleted_at.is_(None), Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
     if alert is None:
         raise HTTPException(status_code=404, detail="Alert not found")
     rows = (await db.execute(select(AuditLog).where(
@@ -591,7 +612,7 @@ async def get_alert_notes(
     current_user: User = Depends(get_current_analyst),
     organization: Organization = Depends(get_current_organization),
 ):
-    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
+    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.deleted_at.is_(None), Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
     if alert is None:
         raise HTTPException(status_code=404, detail="Alert not found")
     rows = (await db.execute(select(AuditLog).where(
@@ -612,7 +633,7 @@ async def add_alert_note(
     current_user: User = Depends(get_current_analyst),
     organization: Organization = Depends(get_current_organization),
 ):
-    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
+    alert = (await db.execute(select(Alert).where(Alert.id == alert_id, Alert.deleted_at.is_(None), Alert.agent_id.in_(_organization_agents(organization.id))))).scalar_one_or_none()
     if alert is None:
         raise HTTPException(status_code=404, detail="Alert not found")
     note = str(note_data.get("note", "")).strip()
@@ -640,7 +661,7 @@ async def get_alert_stats(
     organization: Organization = Depends(get_current_organization),
 ):
     """Get alert statistics using the async database session."""
-    filters = [Alert.agent_id.in_(_organization_agents(organization.id))]
+    filters = [Alert.deleted_at.is_(None), Alert.agent_id.in_(_organization_agents(organization.id))]
     if start_time:
         filters.append(Alert.created_at >= start_time)
     if end_time:
@@ -653,4 +674,25 @@ async def get_alert_stats(
     by_status = dict((await db.execute(
         select(Alert.status, func.count(Alert.id)).where(*filters).group_by(Alert.status)
     )).all())
-    return {"total": total, "by_severity": by_severity, "by_status": by_status}
+    # Unique alert records differ from correlated occurrences: a recurring
+    # detection increments occurrence_count on the same alert instead of
+    # creating a new row. Both totals are returned so the UI can label them
+    # accurately.
+    total_occurrences = int((await db.execute(
+        select(func.coalesce(func.sum(func.coalesce(Alert.occurrence_count, 1)), 0)).where(*filters)
+    )).scalar_one() or 0)
+    unassigned_active = int((await db.execute(
+        select(func.count(Alert.id)).where(
+            *filters,
+            Alert.status.in_(["new", "investigating"]),
+            or_(Alert.assignee.is_(None), Alert.assignee == ""),
+        )
+    )).scalar_one() or 0)
+    return {
+        "total": total,
+        "unique_alerts": total,
+        "total_occurrences": total_occurrences,
+        "unassigned_active": unassigned_active,
+        "by_severity": by_severity,
+        "by_status": by_status,
+    }

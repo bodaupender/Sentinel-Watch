@@ -13,10 +13,11 @@ import time
 import urllib.parse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Response, Form, Cookie
+from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from ...security import mailbox
 from sqlalchemy.exc import IntegrityError
@@ -43,7 +44,12 @@ from ...auth import (
     create_refresh_token,
     decode_token,
 )
-from ...auth.jwt import REFRESH_TOKEN_TYPE
+from ...auth.jwt import (
+    ACCESS_TOKEN_TYPE,
+    REFRESH_TOKEN_TYPE,
+    access_token_matches_password_state,
+    password_state_micros,
+)
 
 logger = get_logger(__name__)
 
@@ -78,6 +84,16 @@ class UserCreate(BaseModel):
     email: EmailStr
     full_name: Optional[str] = None
     password: str
+    role_id: Optional[str] = None
+
+
+class UserUpdate(BaseModel):
+    """Partial admin update. Omitted fields are left unchanged."""
+
+    username: Optional[str] = Field(None, min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    email: Optional[EmailStr] = None
+    full_name: Optional[str] = Field(None, max_length=255)
+    password: Optional[str] = Field(None, min_length=12, max_length=128)
     role_id: Optional[str] = None
 
 class UserResponse(BaseModel):
@@ -141,6 +157,41 @@ def _resolve_refresh_token(body_token: Optional[str], cookie_token: Optional[str
     return token
 
 
+REFRESH_TOKEN_DIGEST_PREFIX = "sha256:"
+
+
+def _refresh_token_digest(raw_token: str) -> str:
+    """Keyed-at-rest opaque digest of a refresh JWT.
+
+    Refresh tokens are bearer credentials until they expire, so the database
+    stores only their digest. The prefix distinguishes digests from legacy raw
+    entries written before hashing was introduced.
+    """
+    return REFRESH_TOKEN_DIGEST_PREFIX + hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _refresh_token_entry_matches(entry: object, raw_token: str) -> bool:
+    if not isinstance(entry, str):
+        return False
+    digest = _refresh_token_digest(raw_token)
+    if hmac.compare_digest(entry, digest):
+        return True
+    # Transitional support: an already-issued token stored verbatim before
+    # digests were introduced still matches once and is upgraded on rotation.
+    return (
+        not entry.startswith(REFRESH_TOKEN_DIGEST_PREFIX)
+        and hmac.compare_digest(entry, raw_token)
+    )
+
+
+def _refresh_token_candidates(body_token: Optional[str], cookie_token: Optional[str]) -> list[str]:
+    candidates: list[str] = []
+    for value in (body_token, cookie_token):
+        if value and value not in candidates:
+            candidates.append(value)
+    return candidates
+
+
 REFRESH_COOKIE_NAME = "refresh_token"
 REFRESH_COOKIE_PATH = "/api/v1/auth"
 
@@ -183,6 +234,22 @@ def _clear_refresh_cookie(response: Response, config) -> None:
         samesite=samesite,
         path=REFRESH_COOKIE_PATH,
     )
+
+
+def _refresh_failure(config, detail: str) -> JSONResponse:
+    """Return a 401 that also clears the refresh cookie in the browser.
+
+    Headers attached to an injected ``Response`` are discarded when an
+    ``HTTPException`` is raised, so failed refreshes build the response
+    explicitly to make sure a stale/invalid cookie is expired client-side.
+    """
+    failure = JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={"detail": detail},
+        headers={"Cache-Control": "no-store"},
+    )
+    _clear_refresh_cookie(failure, config)
+    return failure
 
 
 def _valid_totp(secret: str, code: str) -> bool:
@@ -305,6 +372,29 @@ def _register_failed_attempt(user: User) -> bool:
     return False
 
 
+def _check_session_origin(request: Request, config) -> None:
+    # CORS alone cannot prevent a cross-site form from changing cookie state.
+    origin = request.headers.get("origin")
+    if origin is None and request.headers.get("sec-fetch-site") != "cross-site":
+        return
+    if origin and origin != "null" and (
+        origin in config.cors.allowed_origins_list
+        or (request.headers.get("sec-fetch-site") == "same-origin"
+            and _cookie_samesite(config) != "none")
+    ):
+        return
+    raise HTTPException(status_code=403, detail="Untrusted session origin")
+
+
+async def _session_user(db: AsyncSession, user_id: str):
+    # Serialize read/modify/write of the per-user list. SQLite ignores FOR UPDATE.
+    if db.get_bind().dialect.name == "sqlite":
+        await db.execute(update(User).where(User.id == user_id).values(refresh_tokens=User.refresh_tokens))
+    return await db.scalar(
+        select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)
+    )
+
+
 @router.post("/login", response_model=Token)
 async def login(
     response: Response,
@@ -317,8 +407,17 @@ async def login(
     config = get_config()
     client_ip, user_agent = _client_context(http_request)
 
-    result = await db.execute(select(User).where(User.username == form_data.username))
+    _check_session_origin(http_request, config)
+    login_name = form_data.username.strip()
+    result = await db.execute(select(User).where(User.username == login_name).limit(1))
     user = result.scalar_one_or_none()
+    if user is None:
+        # Registration and admin creation enforce case-insensitive uniqueness;
+        # accept the identifier regardless of the casing the user types.
+        result = await db.execute(
+            select(User).where(func.lower(User.username) == login_name.lower()).limit(1)
+        )
+        user = result.scalar_one_or_none()
 
     if not user:
         logger.warning("login_failed_user_not_found", username=form_data.username)
@@ -519,7 +618,11 @@ async def login(
 
     # Create tokens
     access_token = create_access_token(
-        data={"sub": user.id, "role": user.role},
+        data={
+            "sub": user.id,
+            "role": user.role,
+            "pwd_ts": password_state_micros(user.password_changed_at),
+        },
         expires_delta=timedelta(minutes=config.auth.access_token_expire_minutes)
     )
     refresh_token = create_refresh_token(
@@ -527,10 +630,14 @@ async def login(
         expires_delta=timedelta(days=config.auth.refresh_token_expire_days)
     )
 
-    # Store refresh token for revocation/rotation
+    # Store a digest of the refresh token for revocation/rotation. The raw
+    # bearer credential never lands in the database.
     if user.refresh_tokens is None:
         user.refresh_tokens = []
-    user.refresh_tokens.append(refresh_token)
+    user.refresh_tokens = [
+        *user.refresh_tokens,
+        _refresh_token_digest(refresh_token),
+    ]
     await db.commit()
 
     logger.info("login_success", user_id=user.id, username=user.username)
@@ -559,6 +666,7 @@ async def login(
 
 @router.post("/refresh", response_model=Token)
 async def refresh_token(
+    http_request: Request,
     response: Response,
     token_data: Optional[TokenRefresh] = None,
     refresh_cookie: Optional[str] = Cookie(None, alias="refresh_token"),
@@ -566,45 +674,48 @@ async def refresh_token(
 ):
     """Refresh access token using refresh token with rotation and revocation."""
     config = get_config()
-    raw_refresh_token = _resolve_refresh_token(
-        token_data.refresh_token if token_data else None,
-        refresh_cookie,
-    )
+    _check_session_origin(http_request, config)
+    try:
+        raw_refresh_token = _resolve_refresh_token(
+            token_data.refresh_token if token_data else None,
+            refresh_cookie,
+        )
+    except HTTPException as exc:
+        return _refresh_failure(config, str(exc.detail))
 
     try:
         # An access token must never be exchanged for a new session.
         payload = decode_token(raw_refresh_token, expected_type=REFRESH_TOKEN_TYPE)
         user_id = payload.get("sub")
     except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid refresh token"
-        ) from None
+        return _refresh_failure(config, "Invalid refresh token")
     if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid refresh token"
-        )
+        return _refresh_failure(config, "Invalid refresh token")
 
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
+    user = await _session_user(db, user_id)
     if not user or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found or inactive"
-        )
+        return _refresh_failure(config, "User not found or inactive")
 
-    # Verify the refresh token is in user's active tokens (revocation check)
+    # Verify the refresh token is in user's active tokens (revocation check).
     refresh_tokens = user.refresh_tokens or []
-    if raw_refresh_token not in refresh_tokens:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token revoked or invalid"
-        )
+    if not any(_refresh_token_entry_matches(entry, raw_refresh_token) for entry in refresh_tokens):
+        # A cryptographically valid token that is no longer active indicates
+        # replay of a rotated/revoked credential. Revoke every remaining
+        # session for the account so a thief cannot keep using another token
+        # from the same compromised login chain.
+        if refresh_tokens:
+            user.refresh_tokens = []
+            await db.commit()
+            logger.warning("refresh_token_reuse_detected", user_id=user.id)
+        return _refresh_failure(config, "Refresh token revoked or invalid")
 
     # Create new tokens
     access_token = create_access_token(
-        data={"sub": user.id, "role": user.role},
+        data={
+            "sub": user.id,
+            "role": user.role,
+            "pwd_ts": password_state_micros(user.password_changed_at),
+        },
         expires_delta=timedelta(minutes=config.auth.access_token_expire_minutes)
     )
     new_refresh_token = create_refresh_token(
@@ -612,9 +723,13 @@ async def refresh_token(
         expires_delta=timedelta(days=config.auth.refresh_token_expire_days)
     )
 
-    # Revoke old token, add new one (rotation)
-    updated_tokens = [t for t in refresh_tokens if t != raw_refresh_token]
-    updated_tokens.append(new_refresh_token)
+    # Revoke old token, add new one (rotation). Only the presented entry is
+    # replaced; other devices stay signed in unless reuse was detected above.
+    updated_tokens = [
+        entry for entry in refresh_tokens
+        if not _refresh_token_entry_matches(entry, raw_refresh_token)
+    ]
+    updated_tokens.append(_refresh_token_digest(new_refresh_token))
     user.refresh_tokens = updated_tokens
     await db.commit()
 
@@ -628,39 +743,110 @@ async def refresh_token(
     )
 
 
+async def _optional_access_user(http_request: Request, db: AsyncSession) -> Optional[User]:
+    """Resolve a valid bearer access token for logout without requiring one.
+
+    Logout must still revoke the refresh cookie when the short-lived access
+    token has already expired. Invalid, expired or revoked access tokens are
+    ignored rather than failing the request; the refresh credential itself is
+    validated separately before any session is revoked.
+    """
+    header = http_request.headers.get("authorization") or ""
+    scheme, _, raw_token = header.partition(" ")
+    if scheme.lower() != "bearer" or not raw_token.strip():
+        return None
+    try:
+        payload = decode_token(raw_token.strip(), expected_type=ACCESS_TOKEN_TYPE)
+        user_id = payload.get("sub")
+    except ValueError:
+        return None
+    if not user_id:
+        return None
+    user = await db.get(User, user_id)
+    if user is None or not user.is_active:
+        return None
+    if not access_token_matches_password_state(payload, user.password_changed_at):
+        return None
+    return user
+
+
 @router.post("/logout")
 async def logout(
     response: Response,
     http_request: Request,
     token_data: Optional[TokenRefresh] = None,
     refresh_cookie: Optional[str] = Cookie(None, alias="refresh_token"),
-    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Logout current user."""
+    """Logout current user and revoke presented refresh credentials.
+
+    The endpoint is idempotent and succeeds even when the access token has
+    expired, so an expired browser session can always clear its HttpOnly
+    refresh cookie and server-side token.
+    """
     config = get_config()
+    _check_session_origin(http_request, config)
     client_ip, user_agent = _client_context(http_request)
-    raw_refresh_token = token_data.refresh_token if token_data else refresh_cookie
-    if raw_refresh_token:
-        current_user.refresh_tokens = [
-            token for token in (current_user.refresh_tokens or [])
-            if token != raw_refresh_token
-        ]
+    actor = await _optional_access_user(http_request, db)
+
+    candidates = _refresh_token_candidates(
+        token_data.refresh_token if token_data else None,
+        refresh_cookie,
+    )
+    tokens_by_user: dict[str, list[str]] = {}
+    for raw in candidates:
+        try:
+            payload = decode_token(raw, expected_type=REFRESH_TOKEN_TYPE)
+        except ValueError:
+            continue
+        user_id = payload.get("sub")
+        if user_id:
+            tokens_by_user.setdefault(user_id, []).append(raw)
+
+    revoked = False
+    for user_id, raw_tokens in tokens_by_user.items():
+        # A bearer identity, when present, may only revoke its own sessions.
+        if actor is not None and user_id != actor.id:
+            continue
+        user = await _session_user(db, user_id)
+        if user is None or not user.refresh_tokens:
+            continue
+        remaining = list(user.refresh_tokens)
+        user_revoked = False
+        for raw in raw_tokens:
+            if any(_refresh_token_entry_matches(entry, raw) for entry in remaining):
+                remaining = [
+                    entry for entry in remaining
+                    if not _refresh_token_entry_matches(entry, raw)
+                ]
+                user_revoked = True
+        if user_revoked:
+            user.refresh_tokens = remaining
+            revoked = True
+            if actor is None:
+                actor = user
+    if revoked:
         await db.commit()
+
     # Clear refresh token cookie (same path used when it was set).
     _clear_refresh_cookie(response, config)
+    response.headers["Cache-Control"] = "no-store"
 
-    logger.info("logout_success", user_id=current_user.id)
-    audit_log(
-        action="auth.logout",
-        actor_type="user",
-        actor_id=current_user.id,
-        resource_type="user",
-        resource_id=current_user.id,
-        ip_address=client_ip,
-        user_agent=user_agent,
-        result="success",
-    )
+    if actor is not None:
+        logger.info("logout_success", user_id=actor.id)
+        audit_log(
+            action="auth.logout",
+            actor_type="user",
+            actor_id=actor.id,
+            resource_type="user",
+            resource_id=actor.id,
+            ip_address=client_ip,
+            user_agent=user_agent,
+            result="success",
+            details={"refresh_token_revoked": bool(revoked)},
+        )
+    else:
+        logger.info("logout_without_valid_credentials")
 
     return {"message": "Successfully logged out"}
 
@@ -760,8 +946,10 @@ async def create_user(
     if get_config().auth.self_registration_enabled:
         raise HTTPException(403, "Ask the user to verify their own account, then add their membership.")
     user_data.email = str(user_data.email).lower()
-    # Check if username or email exists
-    result = await db.execute(select(User).where(User.username == user_data.username))
+    # Check if username or email exists (usernames are case-insensitive).
+    result = await db.execute(
+        select(User).where(func.lower(User.username) == user_data.username.strip().lower())
+    )
     if result.first():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -788,7 +976,7 @@ async def create_user(
 
     # Create user
     user = User(
-        username=user_data.username,
+        username=user_data.username.strip(),
         email=user_data.email,
         full_name=user_data.full_name,
         password_hash=password_hash,
@@ -900,13 +1088,13 @@ async def get_user(
 @router.patch("/users/{user_id}", response_model=UserResponse)
 async def update_user(
     user_id: str,
-    user_data: UserCreate,
+    user_data: UserUpdate,
     http_request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_admin),
     organization: Organization = Depends(get_current_organization),
 ):
-    """Update user (admin only)."""
+    """Update user (admin only). Omitted fields keep their current values."""
     result = await db.execute(
         select(User).join(OrganizationMembership).where(
             User.id == user_id, OrganizationMembership.organization_id == organization.id
@@ -925,20 +1113,35 @@ async def update_user(
         (OrganizationMembership.role == OrganizationRole.OWNER),
     )):
         raise HTTPException(403, "Manage shared accounts and owners through membership controls.")
-    if str(user_data.email).lower() != user.email.lower():
+    changes = user_data.model_dump(exclude_unset=True)
+    if user_data.email is not None and str(user_data.email).lower() != user.email.lower():
         raise HTTPException(403, "Email changes require account holder verification.")
     previous_role = user.role
-    user.username = user_data.username
-    user.full_name = user_data.full_name
-    if user_data.password:
+    if user_data.username is not None:
+        username = user_data.username.strip()
+        duplicate = await db.scalar(
+            select(User.id).where(
+                func.lower(User.username) == username.lower(),
+                User.id != user.id,
+            )
+        )
+        if duplicate:
+            raise HTTPException(status_code=409, detail="Username already exists")
+        user.username = username
+    if "full_name" in changes:
+        user.full_name = user_data.full_name
+    password_reset = user_data.password is not None
+    if password_reset:
         user.password_hash = hash_password(user_data.password)
+        user.password_changed_at = datetime.now(timezone.utc)
+        user.refresh_tokens = []
     membership_result = await db.execute(select(OrganizationMembership).where(
         OrganizationMembership.user_id == user.id,
         OrganizationMembership.organization_id == organization.id,
     ))
     membership = membership_result.scalar_one()
-    role = UserRole.VIEWER
-    if user_data.role_id:
+    role = user.role
+    if user_data.role_id is not None:
         role_result = await db.execute(select(Role).where(Role.id == user_data.role_id, Role.is_active.is_(True)))
         role_record = role_result.scalar_one_or_none()
         if not role_record or role_record.name.lower() not in {"admin", "analyst", "viewer"}:
@@ -965,13 +1168,13 @@ async def update_user(
             "previous_role": str(getattr(previous_role, "value", previous_role)),
             "new_role": role.value,
             "membership_role": membership.role.value if hasattr(membership.role, "value") else str(membership.role),
-            "password_reset": bool(user_data.password),
+            "password_reset": password_reset,
         },
         request=http_request,
     )
 
     previous_role_value = str(getattr(previous_role, "value", previous_role)).lower()
-    if previous_role_value != role.value or bool(user_data.password):
+    if previous_role_value != role.value or password_reset:
         await queue_account_notification(
             db,
             user=user,
@@ -1260,7 +1463,9 @@ async def reset_password(
         await db.commit()
         raise HTTPException(status_code=400, detail="Invalid or expired reset link.")
     if verify_password(body.new_password, user.password_hash):
-        await db.commit()
+        # The reset has not been accepted; roll back the token consumption so
+        # the user can retry with a different password from the same link.
+        await db.rollback()
         raise HTTPException(status_code=400, detail="Choose a different password")
     user.password_hash = hash_password(body.new_password)
     user.password_changed_at = datetime.now(timezone.utc)

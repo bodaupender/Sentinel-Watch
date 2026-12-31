@@ -20,7 +20,7 @@ import { PageHeader } from '@components/PageHeader'
 import { EndpointStatusBadge } from '@components/StatusBadge'
 import { EmptyState, LoadingState } from '@components/ui/states'
 import { ApiErrorState, ApiPendingState } from '@components/ApiState'
-import { isQueryPaused } from '@lib/queryState'
+import { isQueryPaused, useEndpointStale } from '@lib/queryState'
 import { EnrollAgentHelp } from '@components/EnrollAgentHelp'
 import { toast } from 'sonner'
 import {
@@ -139,6 +139,7 @@ export function EndpointManagementPage() {
     onError: () => toast.error('Unable to unenroll endpoint. Check your access and try again.'),
   })
 
+  const staleEndpoints = useEndpointStale(agentsQuery)
   const result = agentsQuery.data
   const agents = useMemo(() => result?.data ?? [], [result])
 
@@ -249,7 +250,7 @@ export function EndpointManagementPage() {
                         </TableCell>
                         <TableCell className="font-mono text-xs">{agent.agent_version}</TableCell>
                         <TableCell>
-                          <EndpointStatusBadge status={agent.status} />
+                          {staleEndpoints || agentsQuery.isPlaceholderData ? 'Status unverified' : <EndpointStatusBadge status={agent.status} />}
                         </TableCell>
                         <TableCell className="whitespace-nowrap text-sm">
                           {agent.last_seen ? (
