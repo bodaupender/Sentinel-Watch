@@ -26,7 +26,7 @@ class HTTPClientConfig:
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:8001",
+        base_url: str = "https://127.0.0.1:8001",
         api_prefix: str = "/agent/v1",
         timeout: int = 30,
         max_retries: int = 3,
@@ -45,7 +45,9 @@ class HTTPClientConfig:
         self.retry_base_delay = retry_base_delay
         self.retry_max_delay = retry_max_delay
         self.circuit_reset_seconds = circuit_reset_seconds
-        self.verify_ssl = verify_ssl
+        if not verify_ssl:
+            raise ValueError("TLS verification is required")
+        self.verify_ssl = True
         self.ca_cert_path = ca_cert_path
         self.client_cert_path = client_cert_path
         self.client_key_path = client_key_path
@@ -114,7 +116,9 @@ class HTTPClient:
         session = await self._get_session()
         url = f"{self.config.base_url}{self.config.api_prefix}/token/refresh"
         try:
-            async with session.post(url, json={"refresh_token": self._agent_refresh_token}) as response:
+            async with session.post(
+                url, json={"refresh_token": self._agent_refresh_token}, allow_redirects=False
+            ) as response:
                 if response.status != 200:
                     return False
                 payload = await response.json()
@@ -136,21 +140,23 @@ class HTTPClient:
             return self._ssl_context
 
         context = ssl.create_default_context()
-        context.check_hostname = self.config.verify_ssl
-        context.verify_mode = ssl.CERT_REQUIRED if self.config.verify_ssl else ssl.CERT_NONE
+        context.check_hostname = True
+        context.verify_mode = ssl.CERT_REQUIRED
 
         # Load CA certificate if provided
-        if self.config.ca_cert_path and Path(self.config.ca_cert_path).exists():
+        if self.config.ca_cert_path:
             context.load_verify_locations(self.config.ca_cert_path)
 
         # Load client certificate and key if provided
+        if bool(self.config.client_cert_path) != bool(self.config.client_key_path):
+            raise ValueError("Configure both client certificate and key")
         if self.config.client_cert_path and self.config.client_key_path:
             cert_path = Path(self.config.client_cert_path)
             key_path = Path(self.config.client_key_path)
             if cert_path.exists() and key_path.exists():
                 context.load_cert_chain(cert_path, key_path)
             else:
-                self.logger.warning("client_cert_or_key_not_found")
+                raise FileNotFoundError("Configured client certificate or key was not found")
 
         self._ssl_context = context
         return context
@@ -285,6 +291,7 @@ class HTTPClient:
                 async with session.request(
                     method,
                     url,
+                    allow_redirects=False,
                     json=json_data,
                     data=body,
                     headers=request_headers,
@@ -308,10 +315,11 @@ class HTTPClient:
 
                     elif response.status == 429:
                         # Rate limited
-                        retry_after = min(
-                            int(response.headers.get("Retry-After", "1")),
-                            self.config.retry_max_delay,
-                        )
+                        try:
+                            seconds = int(response.headers.get("Retry-After", "1"))
+                        except (ValueError, TypeError):
+                            seconds = 1
+                        retry_after = min(max(1, seconds), self.config.retry_max_delay)
                         error = CollectionError(
                             collector_name="http_client",
                             error_type="RateLimited",
@@ -358,7 +366,7 @@ class HTTPClient:
                     elif 500 <= response.status < 600:
                         # Server error - retry
                         circuit_breaker.record_failure()
-                        last_error = Exception(f"HTTP {response.status}: {response_text}")
+                        last_error = Exception(f"HTTP {response.status}")
                         self.logger.warning(
                             "backend_server_error",
                             status=response.status,
@@ -371,7 +379,7 @@ class HTTPClient:
                         return None, CollectionError(
                             collector_name="http_client",
                             error_type=f"HTTP{response.status}",
-                            error_message=f"HTTP {response.status}: {response_text}",
+                            error_message=f"HTTP {response.status}",
                             is_recoverable=False,
                         )
 

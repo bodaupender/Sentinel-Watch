@@ -42,6 +42,12 @@ __all__ = [
     "is_windows_path_equal",
     "is_unquoted_path_with_spaces",
     "windows_basename",
+    "is_user_writable_location",
+    "is_temp_directory_location",
+    "is_programdata_location",
+    "is_windows_directory_location",
+    "is_program_files_location",
+    "extract_windows_executable_path",
 ]
 
 
@@ -113,6 +119,10 @@ def normalize_windows_path(path: object, *, expand_env: bool = True) -> Optional
     value = value.replace("/", "\\")
 
     # Volume/device prefixes carry no meaning for containment comparisons.
+    if value.startswith("\\??\\"):
+        value = "\\\\?\\" + value[4:]
+    if value.casefold().startswith("\\systemroot\\"):
+        value = "c:\\windows\\" + value[12:]
     if value.startswith("\\\\?\\"):
         value = value[4:]
         if value[:4].upper() == "UNC\\":
@@ -232,14 +242,115 @@ def is_unquoted_path_with_spaces(command_line: object) -> bool:
         # Quoted image path: the executable is unambiguous even with spaces.
         return False
 
-    first_space = value.find(" ")
+    # Analyse only the executable path. Arguments after the executable may
+    # contain spaces or backslashes (for example ``svchost.exe -k netsvcs`` or
+    # ``SearchIndexer.exe /Embedding``) and must never make a safe image path
+    # look like an unquoted directory with spaces.
+    executable = extract_windows_executable_path(value)
+    if not executable:
+        return False
+    executable = executable.strip()
+    first_space = executable.find(" ")
     if first_space == -1:
         return False
 
-    last_separator = max(value.rfind("\\"), value.rfind("/"))
+    last_separator = max(executable.rfind("\\"), executable.rfind("/"))
     if last_separator == -1:
         return False
 
     # The space must fall inside the directory portion, i.e. before the final
     # separator that precedes the executable name.
     return first_space < last_separator
+
+
+def _directory_segments(path: object):
+    """Normalised, case-folded directory segments (basename excluded)."""
+    normalized = normalize_windows_path(path)
+    if normalized is None:
+        return None
+    segments = [segment.casefold() for segment in normalized.split("\\")]
+    # A trailing separator means the final component is a directory too.
+    if normalized.endswith("\\"):
+        return segments
+    return segments[:-1]
+
+
+_TEMP_SEGMENTS = frozenset({"temp", "tmp"})
+_USER_SUBDIR_SEGMENTS = frozenset({
+    "appdata", "downloads", "desktop", "documents", "pictures", "music",
+    "videos", "public",
+})
+
+
+def is_temp_directory_location(path: object) -> bool:
+    """True only when a *directory* segment is Temp/Tmp.
+
+    Substring matching flagged paths such as ``C:\\Windows\\System32\\attempt
+    \\x.exe``. Segment comparison avoids that class of false positive.
+    """
+    directories = _directory_segments(path)
+    if directories is None:
+        return False
+    return any(segment in _TEMP_SEGMENTS for segment in directories)
+
+
+def is_user_writable_location(path: object) -> bool:
+    """True for temp directories and common user-writable profile locations."""
+    directories = _directory_segments(path)
+    if directories is None:
+        return False
+    if any(segment in _TEMP_SEGMENTS for segment in directories):
+        return True
+    if "users" in directories:
+        index = directories.index("users")
+        user_subpath = directories[index + 1:]
+        if any(segment in _USER_SUBDIR_SEGMENTS for segment in user_subpath):
+            return True
+    return False
+
+
+def is_programdata_location(path: object) -> bool:
+    directories = _directory_segments(path)
+    return bool(directories and "programdata" in directories)
+
+
+def is_windows_directory_location(path: object) -> bool:
+    """True when the path is under a Windows installation directory."""
+    directories = _directory_segments(path)
+    if not directories:
+        return False
+    for index, segment in enumerate(directories):
+        if segment.endswith(":") and index + 1 < len(directories):
+            return directories[index + 1] == "windows"
+    return "windows" in directories[:2]
+
+
+def is_program_files_location(path: object) -> bool:
+    directories = _directory_segments(path)
+    if not directories:
+        return False
+    joined = "|".join(directories)
+    return "program files" in joined or "program files (x86)" in joined
+
+
+def extract_windows_executable_path(command: object) -> Optional[str]:
+    """Best-effort executable path from a Windows command line."""
+    if not isinstance(command, str):
+        return None
+    value = command.strip()
+    if not value:
+        return None
+    if value.startswith('"'):
+        end = value.find('"', 1)
+        if end > 0:
+            candidate = value[1:end]
+            return expand_windows_env_vars(candidate) if candidate else None
+    match = re.match(
+        r"(?i)^(.*?\.(?:exe|com|bat|cmd|ps1|dll|lnk|url|ini|scr|pif|cpl|msc))(?=[\"\s]|$)",
+        value,
+    )
+    if match:
+        candidate = match.group(1).rstrip('"')
+        return expand_windows_env_vars(candidate) if candidate else None
+    candidate = value.split(None, 1)[0].rstrip('"')
+    return expand_windows_env_vars(candidate) if candidate else None

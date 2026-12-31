@@ -3,6 +3,7 @@ Pytest configuration for SentinelWatch Backend tests.
 """
 
 import sys
+import os
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,13 @@ from sqlalchemy import event
 
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+
+# Settings classes may read process values at import time. Keep application secrets
+# and connection overrides out of the test process before importing the backend.
+for _key in tuple(os.environ):
+    if _key.upper().startswith(("SW_BACKEND_", "PG", "SW_ALEMBIC_")):
+        os.environ.pop(_key)
+os.environ["SW_BACKEND_ENVIRONMENT"] = "test"
 
 from sentinelwatch_backend import db_init
 from sentinelwatch_backend.config import BackendConfig, set_config
@@ -92,7 +100,7 @@ async def client(app):
 
 
 @pytest.fixture(autouse=True)
-def reset_config(monkeypatch: pytest.MonkeyPatch):
+def reset_config(monkeypatch: pytest.MonkeyPatch, request):
     """Reset global config before each test.
 
     Tests must run in an explicit test environment so the production JWT
@@ -101,6 +109,13 @@ def reset_config(monkeypatch: pytest.MonkeyPatch):
     """
     monkeypatch.setenv("SW_BACKEND_ENVIRONMENT", "test")
     monkeypatch.setenv("ENVIRONMENT", "test")
+    if request.node.name not in {
+        "test_postgres_staging_label",
+        "test_postgresql_runtime_snapshot_window_when_configured",
+        "test_isolated_postgres_auth_email_invitation_and_outbox_flow",
+    }:
+        for key in ("SW_TEST_DATABASE_ISOLATION", "SW_TEST_DATABASE_URL", "SW_TEST_DATABASE_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
     set_config(None)
     db_init.reset_startup_state()
     yield

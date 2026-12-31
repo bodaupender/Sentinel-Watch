@@ -15,6 +15,7 @@ from ...logging import get_logger
 from ...models import Alert, Agent, AgentCredential, Organization, User
 from ...models.audit import AuditActorType, AuditResult
 from ...security.audit import record_audit_event
+from ...security.csv_safety import sanitize_csv_row
 from ...security.evidence_integrity import verify_evidence_integrity
 from ..deps import get_current_analyst, get_current_organization
 from .agents import _reported_status
@@ -337,7 +338,7 @@ async def export_alerts_csv(
     ])
 
     for alert, agent_hostname in alert_rows:
-        writer.writerow([
+        writer.writerow(sanitize_csv_row([
             alert.id,
             alert.rule_id or "",
             alert.rule_name or "",
@@ -350,7 +351,7 @@ async def export_alerts_csv(
             alert.resolved_at.isoformat() if alert.resolved_at else "",
             alert.resolution or "",
             alert.assignee or "",
-        ])
+        ]))
 
     record_audit_event(
         db,
@@ -371,4 +372,170 @@ async def export_alerts_csv(
         io.BytesIO(output.getvalue().encode()),
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename=alerts_{datetime.now().strftime('%Y%m%d')}.csv"}
+    )
+
+
+@router.get("/endpoints/export")
+async def export_endpoints_csv(
+    http_request: Request = None,
+    start_time: Optional[datetime] = Query(None),
+    end_time: Optional[datetime] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_analyst),
+    organization: Organization = Depends(get_current_organization),
+):
+    """Export the organization's endpoint inventory as CSV (max 10,000 rows)."""
+    from fastapi.responses import StreamingResponse
+    import csv
+    import io
+
+    statement = select(Agent).where(
+        Agent.organization_id == organization.id, Agent.deleted_at.is_(None)
+    )
+    if start_time:
+        statement = statement.where(Agent.created_at >= start_time)
+    if end_time:
+        statement = statement.where(Agent.created_at <= end_time)
+    agents = (await db.execute(
+        statement.order_by(Agent.hostname).limit(10000)
+    )).scalars().all()
+
+    enrolled_ids = set((await db.execute(
+        select(AgentCredential.agent_id).join(Agent, Agent.id == AgentCredential.agent_id).where(
+            Agent.organization_id == organization.id,
+            Agent.deleted_at.is_(None),
+            AgentCredential.credential_version == Agent.credential_version,
+            AgentCredential.revoked_at.is_(None),
+        )
+    )).scalars().all())
+    requested_status = (status_filter or "").strip().lower()
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "Endpoint ID", "Hostname", "OS Version", "Agent Version", "Status",
+        "Enrolled", "Last Heartbeat", "Last Seen", "IP Address", "Created At",
+    ])
+    written = 0
+    for agent in agents:
+        reported = _reported_status(agent)
+        if requested_status and requested_status != "all" and reported != requested_status:
+            continue
+        writer.writerow(sanitize_csv_row([
+            agent.id,
+            agent.hostname,
+            agent.os_version or "",
+            agent.agent_version or "",
+            reported,
+            "yes" if agent.id in enrolled_ids else "no",
+            agent.last_heartbeat.isoformat() if agent.last_heartbeat else "",
+            agent.last_seen.isoformat() if agent.last_seen else "",
+            agent.ip_address or "",
+            agent.created_at.isoformat() if agent.created_at else "",
+        ]))
+        written += 1
+
+    record_audit_event(
+        db,
+        action="report.endpoints.export",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=getattr(current_user, "id", None),
+        actor_name=getattr(current_user, "username", None),
+        resource_type="report",
+        resource_id="endpoints_csv",
+        details={"row_count": written, "format": "csv"},
+        request=http_request,
+    )
+    await db.commit()
+
+    return StreamingResponse(
+        io.BytesIO(output.getvalue().encode()),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=endpoints_{datetime.now().strftime('%Y%m%d')}.csv"}
+    )
+
+
+@router.get("/events/export")
+async def export_events_csv(
+    http_request: Request = None,
+    start_time: Optional[datetime] = Query(None),
+    end_time: Optional[datetime] = Query(None),
+    agent_id: Optional[str] = Query(None),
+    event_id: Optional[int] = Query(None),
+    channel: Optional[str] = Query(None),
+    level: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_analyst),
+    organization: Organization = Depends(get_current_organization),
+):
+    """Export Windows event telemetry for the organization as CSV (max 10,000 rows)."""
+    from fastapi.responses import StreamingResponse
+    import csv
+    import io
+    from ...models import EventLogEntry
+
+    org_agents = select(Agent.id).where(
+        Agent.organization_id == organization.id, Agent.deleted_at.is_(None)
+    )
+    filters = [EventLogEntry.agent_id.in_(org_agents)]
+    if start_time:
+        filters.append(EventLogEntry.event_timestamp >= start_time)
+    if end_time:
+        filters.append(EventLogEntry.event_timestamp <= end_time)
+    if agent_id:
+        filters.append(EventLogEntry.agent_id == agent_id)
+    if event_id is not None:
+        filters.append(EventLogEntry.event_id == event_id)
+    if channel:
+        filters.append(EventLogEntry.source.ilike(f"%{channel}%"))
+    if level:
+        filters.append(EventLogEntry.level.ilike(level))
+
+    rows = (await db.execute(
+        select(EventLogEntry, Agent.hostname)
+        .join(Agent, Agent.id == EventLogEntry.agent_id)
+        .where(*filters)
+        .order_by(desc(EventLogEntry.event_timestamp), EventLogEntry.id)
+        .limit(10000)
+    )).all()
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "Event ID", "Channel", "Provider", "Level", "Timestamp",
+        "Endpoint", "Computer", "Message",
+    ])
+    for event, hostname in rows:
+        extracted = event.extracted or {}
+        writer.writerow(sanitize_csv_row([
+            event.event_id,
+            event.source or "",
+            extracted.get("provider_name", event.source or ""),
+            event.level or "",
+            (event.event_timestamp or event.collected_at).isoformat() if (event.event_timestamp or event.collected_at) else "",
+            hostname or "",
+            event.computer or "",
+            (event.message or "")[:4000],
+        ]))
+
+    record_audit_event(
+        db,
+        action="report.events.export",
+        organization_id=organization.id,
+        actor_type=AuditActorType.USER,
+        actor_id=getattr(current_user, "id", None),
+        actor_name=getattr(current_user, "username", None),
+        resource_type="report",
+        resource_id="events_csv",
+        details={"row_count": len(rows), "format": "csv"},
+        request=http_request,
+    )
+    await db.commit()
+
+    return StreamingResponse(
+        io.BytesIO(output.getvalue().encode()),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename=events_{datetime.now().strftime('%Y%m%d')}.csv"}
     )

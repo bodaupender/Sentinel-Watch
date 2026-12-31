@@ -17,7 +17,6 @@ import ctypes
 import importlib.util
 import json
 import os
-import socket
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -34,20 +33,14 @@ def is_elevated() -> bool | None:
 
 
 def postgres_probe() -> dict:
-    url_env = os.getenv("SW_PHASE8_POSTGRES_URL") or os.getenv("SW_BACKEND_DATABASE__URL")
+    url_env = os.getenv("SW_PHASE8_POSTGRES_URL")
     url_supplied = bool(url_env and url_env.startswith(("postgresql", "postgres")))
     driver = importlib.util.find_spec("asyncpg") is not None
-    try:
-        with socket.create_connection(("127.0.0.1", 5432), timeout=2):
-            listener = True
-    except OSError:
-        listener = False
-
     result = {
         "id": "SW-201",
         "url_supplied": url_supplied,
         "asyncpg_installed": driver,
-        "tcp_5432_listening": listener,
+        "tcp_5432_listening": None,
         "available": url_supplied and driver,
         "prerequisite": (
             "a reachable PostgreSQL server plus SW_PHASE8_POSTGRES_URL (with credentials) "
@@ -55,7 +48,7 @@ def postgres_probe() -> dict:
         ),
     }
     if result["available"]:
-        result["note"] = "URL and driver present; run the Alembic chain against that URL"
+        result["note"] = "URL and driver present. Verify the disposable database using phase8_postgres_probe.py first."
     else:
         result["blocked_because"] = (
             "no PostgreSQL URL was supplied"

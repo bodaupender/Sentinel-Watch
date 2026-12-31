@@ -137,3 +137,18 @@ def test_refresh_payload_is_json():
     """Sanity: the refresh request body stays the documented shape."""
     payload = json.dumps({"refresh_token": "x"})
     assert json.loads(payload) == {"refresh_token": "x"}
+
+
+def test_https_defaults_and_explicit_ca_fail_closed(tmp_path):
+    import asyncio
+    import ssl
+
+    assert HTTPClientConfig().base_url.startswith("https://")
+    ctx = asyncio.run(_client()._create_ssl_context())
+    assert ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
+    with pytest.raises(ValueError):
+        _client(verify_ssl=False)
+    with pytest.raises(FileNotFoundError):
+        asyncio.run(_client(ca_cert_path=str(tmp_path / "missing.crt"))._create_ssl_context())
+    with pytest.raises(ValueError):
+        asyncio.run(_client(client_cert_path="unpaired.crt")._create_ssl_context())

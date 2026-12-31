@@ -3,6 +3,35 @@
 All notable changes to SentinelWatch are recorded in this file. Dates use ISO
 8601 format. This project follows semantic versioning for release tags.
 
+## [1.0.3] - Unreleased (Release Candidate)
+
+Phase 70A stabilization candidate. Not committed, tagged, pushed, or deployed.
+
+### Fixed
+
+- Startup snapshots with recoverable Windows registry/task read errors are no longer marked partial, preserving full record count and multipart slots so backend behavioral baseline seeding uses the complete inventory.
+- Detection false positives and normalization: Windows service DACL checks, account normalization, argument-space handling, startup path matching, Defender path handling, and `-NoProfile` argument parsing.
+- Alert correlation groups related findings from the same telemetry batch into one alert with ordered evidence and occurrence counts.
+- Snapshot compaction and notification fan-out no longer execute inside the ingestion transaction; agent row locks are not held across detection.
+- Agent delivery accounting distinguishes session vs lifetime counters and failed/retried attempts from validation rejects; encrypted disk queue spooling/acknowledgement covers graceful shutdown and restart recovery.
+- Dashboard query state and rolling-window totals accuracy; endpoint management and health-metric display corrections.
+- Controlled backend/agent restart, stop marker, supervision watcher and manifest preflight checks preserve endpoint identity, config, credentials and queue.
+
+### Added
+
+- Service collection Windows DACL audit (read-only).
+- Release-candidate documentation: `docs/deployment/INSTALLATION_GUIDE.md`, `docs/deployment/RELEASE_NOTES_v1.0.3.md`, submission package index and Phase 70A acceptance evidence summaries.
+
+### Changed
+
+- README status, limitations and documentation links updated for the local Windows/self-hosted release candidate.
+- Schema migration head for new installs is `e65000000001` (27 tables); existing deployed Render/Vercel revision is not updated by this candidate.
+
+### Security notes
+
+- No production deployment, tag, push, commit, migration on live acceptance DB, or email delivery was performed for this candidate.
+- Readiness memory threshold (`< 90%`) is unchanged; host memory must be managed by the operator.
+
 ## [1.0.2] - Unreleased
 
 ### Added

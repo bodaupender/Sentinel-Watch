@@ -21,7 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parents[1] / "backend"
@@ -34,10 +34,11 @@ PRE_STATUS_REVISION = "c1f4a7d92b30"
 
 
 def run_alembic(db_path: Path, *args: str) -> subprocess.CompletedProcess:
-    env = dict(os.environ)
-    # env.py creates an async engine; the sync URL is used only for direct
-    # inspection below.
-    env["SW_ALEMBIC_DB_URL"] = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+    from sentinelwatch_backend.security.database_isolation import sanitized_subprocess_env
+
+    url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+    env = sanitized_subprocess_env(url, {**os.environ, "SW_TEST_DATABASE_ISOLATION": "1",
+                                          "SW_TEST_DATABASE_URL": url})
     return subprocess.run(
         [sys.executable, "-m", "alembic", "-c", str(ALEMBIC_INI), *args],
         cwd=str(BACKEND),
@@ -155,6 +156,8 @@ def verify_fresh_sqlite(workdir: Path) -> dict:
     status_columns = sqlite_columns(db_path, "agents")
     assert status_columns["status"]["notnull"] is True
 
+    with engine.connect() as conn:
+        revision = conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
     engine.dispose()
     return {
         "database": "fresh-sqlite",
@@ -164,7 +167,7 @@ def verify_fresh_sqlite(workdir: Path) -> dict:
         "dedup_unique_index": True,
         "utc_timestamp_roundtrip": True,
         "application_smoke": "passed",
-        "alembic_revision": STATUS_MIGRATION,
+        "alembic_revision": revision,
     }
 
 
@@ -179,50 +182,32 @@ def verify_populated_sqlite(workdir: Path) -> dict:
 
     from sentinelwatch_backend.models import (
         Agent,
-        Organization,
         ProcessTelemetry,
     )
 
     engine = create_engine(f"sqlite:///{db_path.as_posix()}")
     past = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
-    with Session(engine) as session:
-        # The organisation migration seeds a default tenant with slug
-        # "legacy"; use a distinct tenant for this populated-database test.
-        session.add(
-            Organization(id="org-phase8", name="Phase 8 Legacy", slug="phase8-legacy")
-        )
-        for agent_id, status in (
-            ("agent-upper", "online"),
-            ("agent-lower", "online"),
-            ("agent-stale", "online"),
-            ("agent-weird", "online"),
-        ):
-            session.add(
-                Agent(
-                    id=agent_id,
-                    organization_id="org-phase8",
-                    hostname=agent_id,
-                    machine_guid=f"guid-{agent_id}",
-                    os_version="Windows 10",
-                    agent_version="0.0.9",
-                    status=status,
-                    last_seen=past,
-                    last_heartbeat=past,
-                )
-            )
-        session.add(
-            ProcessTelemetry(
-                id="process-legacy",
-                agent_id="agent-lower",
-                collected_at=past,
-                sequence=7,
-                pid=1234,
-                ppid=1,
-                name="legacy.exe",
-                dedup_key="b" * 64,
-            )
-        )
-        session.commit()
+    # Populate the historical schema directly. Current ORM inserts reference
+    # snapshot and detection fields that do not exist before the upgrade.
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO organizations (id, name, slug, created_at, updated_at) "
+            "VALUES ('org-phase8', 'Phase 8 Legacy', 'phase8-legacy', :stamp, :stamp)"
+        ), {"stamp": past.isoformat()})
+        for agent_id in ("agent-upper", "agent-lower", "agent-stale", "agent-weird"):
+            conn.execute(text(
+                "INSERT INTO agents (id, organization_id, hostname, machine_guid, os_version, "
+                "agent_version, status, config_version, created_at, updated_at, "
+                "re_enrollment_count, credential_version, last_seen, last_heartbeat) "
+                "VALUES (:id, 'org-phase8', :id, :guid, 'Windows 10', '0.0.9', 'online', "
+                "1, :stamp, :stamp, 0, 1, :stamp, :stamp)"
+            ), {"id": agent_id, "guid": f"guid-{agent_id}", "stamp": past.isoformat()})
+        conn.execute(text(
+            "INSERT INTO process_telemetry "
+            "(id, agent_id, collected_at, sequence, pid, ppid, name, dedup_key) "
+            "VALUES ('process-legacy', 'agent-lower', :stamp, 7, 1234, 1, 'legacy.exe', :key)"
+        ), {"stamp": past.isoformat(), "key": "b" * 64})
+    engine.dispose()
 
     # Simulate the historical enum-name spelling and unexpected values.
     con = sqlite3.connect(str(db_path))
@@ -327,12 +312,7 @@ def main() -> int:
         results["sqlite"].append(verify_populated_sqlite(workdir))
         results["postgresql"] = {
             "status": "NOT TESTED",
-            "reason": (
-                "A local postgres.exe is listening on 127.0.0.1:5432 but no "
-                "credential candidate connected and no psql client is installed. "
-                "Set SW_PHASE8_POSTGRES_URL to an isolated test database to "
-                "enable runtime PostgreSQL verification."
-            ),
+            "reason": "SQLite only. Use the isolated PostgreSQL verification separately.",
         }
         results["status"] = "passed"
     except Exception as exc:  # noqa: BLE001 - report the real failure

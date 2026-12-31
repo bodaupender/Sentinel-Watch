@@ -25,11 +25,13 @@ def load_yaml(path: Path) -> dict:
 class BackendConfig(BaseModel):
     """Backend API configuration."""
 
-    url: str = "http://127.0.0.1:8001"
+    url: str = "https://127.0.0.1:8001"
     # Root path of the agent-facing API on the backend. The backend mounts its
     # agent router at /agent/v1 (not under /api/v1), so this value must not
     # include the dashboard's /api/v1 prefix.
     api_prefix: str = "/agent/v1"
+    # Explicit one-time operator attestation for identities predating URL binding.
+    confirmed_legacy_url: str | None = None
     timeout: int = 30
     max_retries: int = 3
     retry_base_delay: float = Field(default=1.0, ge=0.05, le=60.0)
@@ -149,6 +151,7 @@ class BatchingConfig(BaseModel):
     # removed record is counted in health metrics.
     persistent_queue_enabled: bool = True
     queue_directory: str = "queue"
+    inventory_max_age_hours: int = Field(default=72, ge=1, le=8760)
     max_queue_bytes: int = Field(default=256 * 1024 * 1024, ge=1024 * 1024)
     # WP-08 (SW-008): wire compression is not implemented. The HTTP transport
     # sends uncompressed JSON with no Content-Encoding, and the backend has no

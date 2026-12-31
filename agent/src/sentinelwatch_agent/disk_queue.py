@@ -218,6 +218,7 @@ class DiskQueue:
         self.max_bytes = max(1024 * 1024, int(max_bytes))
         self.enabled = bool(enabled and self.directory is not None)
         self.dropped_records = 0
+        self.expired_records = 0
         self.overflow_events = 0
         self.last_error: Optional[str] = None
         self.quarantined_files: List[str] = []
@@ -453,6 +454,32 @@ class DiskQueue:
         return acknowledged
 
     # ----------------------------------------------------------------- load
+    def verify_owner(self, agent_id: str) -> None:
+        for entry in self._batches.values():
+            if entry["agent_id"] != agent_id or any(
+                row.get("agent_id") != agent_id for row in entry["records"]
+            ):
+                raise RuntimeError("Foreign spool detected. Archive endpoint state before enrollment.")
+
+    def expire_inventory(self, hours: int) -> int:
+        """Expire whole obsolete bulk batches only. Events and exits retain byte-cap protection."""
+        cutoff = time.time() - hours * 3600
+        expired = 0
+        for key, entry in list(self._batches.items()):
+            if entry["telemetry_type"] not in {"process", "service"}:
+                continue
+            if entry["created_at"] >= cutoff or any(r.get("terminated_at") for r in entry["records"]):
+                continue
+            try:
+                Path(entry["path"]).unlink()
+            except OSError:
+                self.last_error = "Inventory expiration failed"
+                continue
+            del self._batches[key]
+            expired += len(entry["records"])
+        self.expired_records += expired
+        return expired
+
     def load_records(self) -> List[Tuple[str, List[SpoolRecord]]]:
         """Return spooled batches in oldest-first order without deleting them."""
         batches: List[Tuple[str, List[SpoolRecord]]] = []
@@ -472,6 +499,7 @@ class DiskQueue:
     def stats(self) -> Dict[str, Any]:
         return {
             "enabled": self.enabled,
+            "expired_inventory_records": self.expired_records,
             "spooled_batches": len(self._batches),
             "spooled_records": sum(len(entry.get("records") or []) for entry in self._batches.values()),
             "spooled_bytes": self._total_bytes() if self.enabled else 0,

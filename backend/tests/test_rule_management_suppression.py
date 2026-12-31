@@ -92,6 +92,7 @@ class Harness:
         payload = {
             "name": f"supp-{uuid.uuid4().hex[:8]}",
             "rule_type": "global",
+            "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
             "condition": "",
         }
         payload.update(overrides)
@@ -792,6 +793,13 @@ class TestAlertLifecycle:
         return (await harness.alerts())[0]
 
     async def test_triage_assign_and_investigate(self, harness):
+        other = User(id="assignee", username="analyst-2", email="assignee@example.test",
+                     status=UserStatus.ACTIVE, role=UserRole.ANALYST, password_hash="not-used")
+        harness.db.add(other)
+        await harness.db.flush()
+        harness.db.add(OrganizationMembership(organization_id=harness.org.id, user_id=other.id,
+                                              role=OrganizationRole.ANALYST))
+        await harness.db.commit()
         alert = await self._one_alert(harness)
 
         response = await harness.client.post(

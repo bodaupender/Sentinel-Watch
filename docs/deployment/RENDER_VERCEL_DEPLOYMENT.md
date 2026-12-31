@@ -116,7 +116,7 @@ Never commit real values. Render generates the JWT secret in the Blueprint.
 | `SW_BACKEND_NOTIFICATIONS__WORKER_ENABLED` | `true` (runs the in-process delivery and scheduled-report loop) |
 | `SW_BACKEND_NOTIFICATIONS__WORKER_INTERVAL_SECONDS` | `15` |
 | `SW_BACKEND_NOTIFICATIONS__MAX_ATTEMPTS` | `5` |
-| `SW_BACKEND_NOTIFICATIONS__DIGEST_ENABLED` | `true` (scheduled daily/weekly/monthly report generation) |
+| `SW_BACKEND_NOTIFICATIONS__DIGEST_ENABLED` | `false` until scheduled delivery is explicitly approved |
 
 Notification worker notes:
 
@@ -152,7 +152,7 @@ MFA support and the existing CORS allow-list (`allow_all: false`).
 - Driver: `asyncpg` (runtime dependency). `postgresql://`, `postgres://` and
   `postgresql+asyncpg://` URLs are accepted; the scheme is normalized to
   `postgresql+asyncpg://` in configuration and Alembic.
-- Alembic head revision: `b7e3c1d9a2f4` (adds the notification tables and alert aggregation columns; preceded by `a9cd42bf810e`).
+- Alembic head revision is d63d00000001, after the c2d3e4f5a6b7 PostgreSQL STAGING fix. Review storage holds and the dry run before enabling cleanup.
 - Automatic migration: on startup the backend runs
   `python -m alembic upgrade head` from the `backend` directory, then checks
   that every ORM table exists in the live database (SQLite and PostgreSQL).
@@ -326,6 +326,9 @@ test at production data.
 | Deep link returns 404 on refresh | Vercel rewrite missing or wrong Root Directory | Use `frontend/vercel.json` and Root Directory `frontend` |
 | First request after idle is slow | Render free service spin-down | Wait about one minute; paid instances stay awake |
 | Database stops working after 30 days | Render free PostgreSQL expiry | Upgrade the database before day 30 or recreate and migrate |
+| Services page shows zero current services | Backend revision without OR snapshot predicates, or stale snapshot window | Deploy the release with OR-combined snapshot filters and 15-second tolerance; confirm `/ready` migration and service collector heartbeat |
+| Investigations page always says 500 | Old dashboard counted a 500-alert page globally | Deploy the matching frontend and backend with `/api/v1/investigations` and `/api/v1/investigations/stats` |
+| Telemetry batches time out or queue grows | Old per-record insert path | Deploy the batch-insert backend; check `telemetry_ingest_timing` logs. Local measured 500-record ingest: 1.32 s (was 6.35 s) |
 
 ## 13. Security requirements
 
@@ -358,8 +361,7 @@ test at production data.
   and CORS. Tenant isolation is application-level, not PostgreSQL RLS.
 - End-to-end agent mTLS and the Windows agent deployment are separate from
   this web deployment.
-- Hosted Render and Vercel deployments were not performed from this
-  workspace; local checks do not prove the live hosting environment.
+- Public checks on 26 December 2026 returned HTTP 200 from `https://sentinelwatch.us.ci/` (Vercel) and `https://api.sentinelwatch.us.ci/ready` (Render, migration `b7e3c1d9a2f4`, 27 tables). These checks do not identify the deployed Git revision and do not prove authenticated dashboard or endpoint telemetry behavior; redeploy and verify with an approved release commit.
 - Live Brevo delivery, Brevo IP authorization and webhook delivery were not
   verified from this workspace because no Brevo credentials exist in the local
   environment. Local tests use the mock provider and an HTTP mock for the Brevo

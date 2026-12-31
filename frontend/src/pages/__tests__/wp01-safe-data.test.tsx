@@ -282,7 +282,7 @@ describe('query paused while offline', () => {
 })
 
 describe('authentication and shell are preserved', () => {
-  it('still redirects unauthenticated visitors to the login route', () => {
+  it('still redirects unauthenticated visitors to the login route', async () => {
     useAuthStore.setState({ isAuthenticated: false, isLoading: false })
 
     const client = new QueryClient()
@@ -294,7 +294,8 @@ describe('authentication and shell are preserved', () => {
       </QueryClientProvider>,
     )
 
-    expect(screen.getByText('Login screen')).toBeTruthy()
+    // Pages are route-level lazy chunks, so the login route resolves asynchronously.
+    expect(await screen.findByText('Login screen', {}, { timeout: 5000 })).toBeTruthy()
     expect(screen.queryByRole('heading', { name: 'Agents' })).toBeNull()
   })
 

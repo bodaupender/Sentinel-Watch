@@ -28,6 +28,9 @@ class CollectionResult(Generic[T]):
     duration_ms: float
     record_count: int
     skipped_count: int = 0
+    # False when a source that contributes to this inventory failed or timed
+    # out, so the returned rows are not a complete snapshot of the endpoint.
+    snapshot_complete: bool = True
 
     @property
     def is_success(self) -> bool:
@@ -128,7 +131,8 @@ class BaseCollector(ABC, Generic[T]):
                         error_details=f"Failed after {self.retry_policy.max_retries + 1} attempts",
                         is_recoverable=False,
                     )
-                    self.stats.record_error(error, 0)
+                    # run_continuous records this failed run once from the
+                    # returned result; recording here too double-counted it.
                     return CollectionResult(
                         records=[],
                         errors=[error],
@@ -164,10 +168,27 @@ class BaseCollector(ABC, Generic[T]):
                     duration_ms = (time.monotonic() - start_time) * 1000
 
                     if result.is_success:
-                        self.stats.record_success(duration_ms, result.record_count)
+                        self.stats.record_success(
+                            duration_ms,
+                            result.record_count,
+                            error_count=len(result.errors),
+                        )
+                    elif result.errors:
+                        self.stats.record_error(
+                            result.errors[0],
+                            duration_ms,
+                            error_count=len(result.errors),
+                        )
                     else:
-                        for error in result.errors:
-                            self.stats.record_error(error, duration_ms)
+                        self.stats.record_error(
+                            CollectionError(
+                                collector_name=self.name,
+                                error_type="UnknownError",
+                                error_message="Collection failed without an error detail",
+                                is_recoverable=False,
+                            ),
+                            duration_ms,
+                        )
 
                     # Call callback if provided
                     if callback:
@@ -246,6 +267,20 @@ class BaseCollector(ABC, Generic[T]):
     def get_stats(self) -> CollectorStats:
         """Get collector statistics."""
         return self.stats
+
+    def get_capability(self) -> dict:
+        """Report whether this collector can run on the current endpoint.
+
+        Capabilities describe platform/dependency support rather than the
+        outcome of the last collection run. Runtime errors remain visible in
+        ``get_stats()``.
+        """
+        return {
+            "collector_name": self.name,
+            "supported": True,
+            "available": True,
+            "reason": None,
+        }
 
     def reset_stats(self) -> None:
         """Reset collector statistics."""

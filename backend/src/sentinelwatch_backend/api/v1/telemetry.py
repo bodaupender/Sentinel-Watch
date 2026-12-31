@@ -8,7 +8,7 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Response
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import and_, func, desc, select, or_, false
+from sqlalchemy import case, and_, func, desc, select, or_, false
 
 from ...database import get_db
 from ...models import ProcessTelemetry, ServiceTelemetry, StartupInventory, EventLogEntry, Agent, Organization, User
@@ -22,6 +22,12 @@ def _organization_agents(organization_id: str):
         Agent.organization_id == organization_id,
         Agent.deleted_at.is_(None),
     )
+
+
+# Collectors stamp every record in one collection pass with the same completion
+# timestamp. A small tolerance keeps legacy agents (per-record timestamps) in
+# one snapshot without merging two sequential 30-second snapshots.
+SNAPSHOT_BOUNDARY_TOLERANCE_SECONDS = 15
 
 
 def _classify_snapshot_freshness(snapshots, check_time: datetime):
@@ -41,30 +47,38 @@ def _classify_snapshot_freshness(snapshots, check_time: datetime):
 async def _latest_snapshot_window(
     db: AsyncSession, model, organization_id: str, agent_id: Optional[str] = None
 ):
+    verified = func.max(case((model.snapshot_complete.is_(True), model.collected_at)))
+    legacy = func.max(case((model.snapshot_complete.is_(None), model.collected_at)))
     latest_query = (
-        select(model.agent_id, func.max(model.collected_at).label("latest_at"))
+        select(model.agent_id, func.coalesce(verified, legacy).label("latest_at"), verified.label("verified_at"))
         .join(Agent, Agent.id == model.agent_id)
         .where(Agent.organization_id == organization_id, Agent.deleted_at.is_(None))
         .group_by(model.agent_id)
     )
     if agent_id:
         latest_query = latest_query.where(model.agent_id == agent_id)
-    snapshots = (await db.execute(latest_query)).all()
+    rows = (await db.execute(latest_query)).all()
+    snapshots = [(key, stamp) for key, stamp, _ in rows if stamp is not None]
+    complete = {key for key, _, verified_at in rows if verified_at is not None}
     check_time = datetime.now(timezone.utc)
     reporting_snapshots, snapshot_at, stale_agents = _classify_snapshot_freshness(snapshots, check_time)
     conditions = []
+    tolerance = timedelta(seconds=SNAPSHOT_BOUNDARY_TOLERANCE_SECONDS)
     for current_agent_id, latest_at in reporting_snapshots:
         conditions.append(
             and_(model.agent_id == current_agent_id,
-                 # A large machine may take longer than one collection interval
-                 # to enumerate. Keep a bounded minute so a scan isn't cut in half.
-                 model.collected_at >= latest_at - timedelta(seconds=60))
+                 (model.snapshot_complete.is_(True) & (model.collected_at == latest_at))
+                 if current_agent_id in complete else
+                 ((model.collected_at >= latest_at - tolerance) & model.snapshot_complete.is_(None)))
         )
-    if not conditions:
-        # An empty condition list would expose the entire telemetry history, which
-        # would make old records look current when every agent has stopped reporting.
-        conditions.append(false())
-    return conditions, snapshot_at, not reporting_snapshots, len(reporting_snapshots), stale_agents
+    # Each predicate is scoped to one endpoint. Combining them with where()
+    # (AND) made two fresh endpoints mutually exclusive and returned no rows.
+    if conditions:
+        snapshot_filter = or_(*conditions)
+    else:
+        # Never expose the whole telemetry history when every endpoint is stale.
+        snapshot_filter = false()
+    return [snapshot_filter], snapshot_at, not reporting_snapshots, len(reporting_snapshots), stale_agents
 
 # Response models
 class ProcessTelemetryResponse(BaseModel):
@@ -172,7 +186,13 @@ async def list_processes(
 ):
     """List real process telemetry with the pagination shape used by the UI."""
     snapshot_filters, snapshot_at, is_stale, reporting_agents, stale_agents = await _latest_snapshot_window(db, ProcessTelemetry, organization.id, agent_id)
-    filters = [ProcessTelemetry.agent_id.in_(_organization_agents(organization.id)), *snapshot_filters]
+    filters = [
+        ProcessTelemetry.agent_id.in_(_organization_agents(organization.id)),
+        *snapshot_filters,
+        # Current inventory contains only active rows. Termination history is
+        # retained in the table but must not replace or shadow an active process.
+        ProcessTelemetry.terminated_at.is_(None),
+    ]
     if agent_id: filters.append(ProcessTelemetry.agent_id == agent_id)
     if name: filters.append(ProcessTelemetry.name.ilike(f"%{name}%"))
     if username: filters.append(ProcessTelemetry.username.ilike(f"%{username}%"))
@@ -192,10 +212,7 @@ async def list_processes(
         ProcessTelemetry.terminated_at.label("terminated_at"),
     ).where(*filters).subquery()
     total = (await db.execute(
-        select(func.count()).select_from(ranked).where(
-            ranked.c.row_number == 1,
-            ranked.c.terminated_at.is_(None),
-        )
+        select(func.count()).select_from(ranked).where(ranked.c.row_number == 1)
     )).scalar_one()
     sort_column = getattr(ProcessTelemetry, sort, ProcessTelemetry.collected_at)
     sort_order = desc(sort_column) if order == "desc" else sort_column.asc()
@@ -204,8 +221,8 @@ async def list_processes(
         select(ProcessTelemetry, Agent.hostname)
         .outerjoin(Agent, ProcessTelemetry.agent_id == Agent.id)
         .join(ranked, and_(ProcessTelemetry.id == ranked.c.id, ranked.c.row_number == 1))
-        .where(*filters, ProcessTelemetry.terminated_at.is_(None))
-        .order_by(sort_order).offset(offset).limit(limit)
+        .where(*filters)
+        .order_by(sort_order, ProcessTelemetry.id).offset(offset).limit(limit)
     )).all()
 
     data = []
@@ -254,22 +271,39 @@ async def export_processes_csv(
     import csv
     import io
 
+    snapshot_filters, _, _, _, _ = await _latest_snapshot_window(
+        db, ProcessTelemetry, organization.id
+    )
+    filters = [
+        ProcessTelemetry.agent_id.in_(_organization_agents(organization.id)),
+        *snapshot_filters,
+        ProcessTelemetry.terminated_at.is_(None),
+    ]
+    ranked = select(
+        ProcessTelemetry.id.label("id"),
+        func.row_number().over(
+            partition_by=(ProcessTelemetry.agent_id, ProcessTelemetry.pid, ProcessTelemetry.create_time),
+            order_by=desc(ProcessTelemetry.collected_at),
+        ).label("row_number"),
+    ).where(*filters).subquery()
     rows = (await db.execute(
         select(ProcessTelemetry, Agent.hostname)
         .join(Agent, ProcessTelemetry.agent_id == Agent.id)
+        .join(ranked, and_(ProcessTelemetry.id == ranked.c.id, ranked.c.row_number == 1))
         .where(Agent.organization_id == organization.id, Agent.deleted_at.is_(None))
-        .order_by(desc(ProcessTelemetry.collected_at)).limit(10000)
+        .order_by(desc(ProcessTelemetry.collected_at), ProcessTelemetry.id).limit(10000)
     )).all()
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["Collected At", "Agent", "PID", "Parent PID", "Process", "User", "CPU %", "Memory MB", "Executable", "Command Line", "SHA-256"])
+    from ...security.csv_safety import sanitize_csv_row
     for record, hostname in rows:
-        writer.writerow([
+        writer.writerow(sanitize_csv_row([
             record.collected_at.isoformat(), hostname or "", record.pid, record.ppid,
             record.name, record.username or "", record.cpu_percent or 0,
             round(record.memory_rss_bytes / (1024 * 1024), 2) if record.memory_rss_bytes is not None else "",
             record.exe or "", record.cmdline or "", record.exe_sha256 or "",
-        ])
+        ]))
     return Response(
         content=output.getvalue(), media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=sentinelwatch-processes.csv"},
@@ -335,6 +369,8 @@ async def list_services(
     """List service telemetry with filtering and pagination."""
     snapshot_filters, snapshot_at, is_stale, reporting_agents, stale_agents = await _latest_snapshot_window(db, ServiceTelemetry, organization.id, agent_id)
     filters = [ServiceTelemetry.agent_id.in_(_organization_agents(organization.id)), *snapshot_filters]
+    if agent_id:
+        filters.append(ServiceTelemetry.agent_id == agent_id)
 
     if name:
         filters.append(ServiceTelemetry.name.ilike(f"%{name}%"))
@@ -360,7 +396,7 @@ async def list_services(
         select(ServiceTelemetry, Agent.hostname)
         .outerjoin(Agent, ServiceTelemetry.agent_id == Agent.id)
         .join(ranked, and_(ServiceTelemetry.id == ranked.c.id, ranked.c.row_number == 1))
-        .where(*filters).order_by(sort_order).offset(offset).limit(limit)
+        .where(*filters).order_by(sort_order, ServiceTelemetry.id).offset(offset).limit(limit)
     )).all()
     data = []
     for service, hostname in rows:
@@ -402,15 +438,17 @@ async def export_services_csv(
         select(ServiceTelemetry, Agent.hostname)
         .outerjoin(Agent, ServiceTelemetry.agent_id == Agent.id)
         .join(ranked, and_(ServiceTelemetry.id == ranked.c.id, ranked.c.row_number == 1))
-        .order_by(ServiceTelemetry.name)
+        .where(ServiceTelemetry.agent_id.in_(_organization_agents(organization.id)))
+        .order_by(ServiceTelemetry.name, ServiceTelemetry.agent_id)
     )).all()
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["Endpoint", "Service", "Display Name", "Status", "Start Type", "Binary Path", "Account", "Collected At"])
+    from ...security.csv_safety import sanitize_csv_row
     for service, hostname in rows:
-        writer.writerow([hostname or "", service.name, service.display_name or "", service.status,
+        writer.writerow(sanitize_csv_row([hostname or "", service.name, service.display_name or "", service.status,
                          service.start_type, service.binary_path or "", service.account or "",
-                         service.collected_at.isoformat()])
+                         service.collected_at.isoformat()]))
     output.seek(0)
     return StreamingResponse(output, media_type="text/csv", headers={
         "Content-Disposition": "attachment; filename=sentinelwatch-services.csv"

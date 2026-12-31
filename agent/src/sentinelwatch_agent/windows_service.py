@@ -47,6 +47,29 @@ def validate_service_name(name: str) -> str:
     return name
 
 
+def _normalize_account_name(account: Optional[str]) -> str:
+    """Normalize an SCM service-start name for safe comparisons.
+
+    ``QueryServiceConfig`` may report LocalSystem as ``None``, ``LocalSystem``
+    or ``.\\LocalSystem`` depending on the Windows build and pywin32 version.
+    """
+    raw = (account or "LocalSystem").strip()
+    lowered = raw.lower()
+    if lowered.startswith(".\\"):
+        lowered = lowered[2:]
+    aliases = {
+        "localsystem": "localsystem",
+        "local system": "localsystem",
+        "system": "localsystem",
+        "nt authority\\system": "localsystem",
+        "localservice": "nt authority\\localservice",
+        "local service": "nt authority\\localservice",
+        "networkservice": "nt authority\\networkservice",
+        "network service": "nt authority\\networkservice",
+    }
+    return aliases.get(lowered, lowered)
+
+
 def service_account_username(account: str) -> Optional[str]:
     """Map a configured account name to the SCM username parameter.
 
@@ -129,12 +152,19 @@ if win32serviceutil is not None:
             self._loop: asyncio.AbstractEventLoop | None = None
             self._stop_requested: asyncio.Event | None = None
             self._instance_lock: Optional[SingleInstanceLock] = None
+            self._stop_flag = False
 
         def SvcStop(self):
             """Called by SCM when the service must stop."""
+            self._stop_flag = True
             self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
-            if self._loop and self._stop_requested:
-                self._loop.call_soon_threadsafe(self._stop_requested.set)
+            loop = self._loop
+            event = self._stop_requested
+            if loop and event:
+                try:
+                    loop.call_soon_threadsafe(event.set)
+                except RuntimeError:
+                    pass
 
         def SvcShutdown(self):
             """Called during a system shutdown; stop the same way as SvcStop."""
@@ -175,6 +205,11 @@ if win32serviceutil is not None:
                 log_shutdown()
 
         async def _run_agent(self) -> None:
+            self._stop_requested = asyncio.Event()
+            if self._stop_flag:
+                self._stop_requested.set()
+                return
+
             config = self.runtime_config
             set_config(config)
             setup_logging(config)
@@ -188,7 +223,9 @@ if win32serviceutil is not None:
                     "Another SentinelWatch agent instance is already running for this endpoint."
                 )
 
-            self._stop_requested = asyncio.Event()
+            if self._stop_flag:
+                self._stop_requested.set()
+                return
             from .main import SentinelWatchAgent
 
             agent = SentinelWatchAgent(config)
@@ -203,6 +240,11 @@ if win32serviceutil is not None:
             )
             if stop_task in done:
                 agent.stop()
+                # Keep SCM informed while bounded collector work and encrypted
+                # spool writes finish. Never cancel the durable drain on timeout.
+                while not agent_task.done():
+                    self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING, waitHint=15000)
+                    await asyncio.wait({agent_task}, timeout=5)
                 await agent_task
             else:
                 stop_task.cancel()
@@ -364,7 +406,7 @@ def activate_runtime(name, config, host, operation):
         else:
             handle = scm.OpenService(manager, name, scm.SERVICE_ALL_ACCESS)
             old = scm.QueryServiceConfig(handle)
-            if old[7].lower() != (account or "LocalSystem").lower():
+            if _normalize_account_name(old[7]) != _normalize_account_name(account):
                 raise RuntimeError("Account mismatch. Preserve the original DPAPI account.")
             state = _query_state(name)
             if state not in (scm.SERVICE_STOPPED, scm.SERVICE_RUNNING):
@@ -375,7 +417,7 @@ def activate_runtime(name, config, host, operation):
             old_image = old[3]
             _change_image(handle, image)
         actual = scm.QueryServiceConfig(handle)
-        if actual[3] != image or actual[7].lower() != (account or "LocalSystem").lower():
+        if actual[3] != image or _normalize_account_name(actual[7]) != _normalize_account_name(account):
             raise RuntimeError("SCM image or account verification failed")
         if actual[1] != scm.SERVICE_DISABLED and (fresh or was_running):
             if _start_service(name) or _query_state(name) != scm.SERVICE_RUNNING:

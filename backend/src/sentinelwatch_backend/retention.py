@@ -1,22 +1,4 @@
-"""Configurable data-retention enforcement (SW-015).
-
-The retention policy has always been configurable (``RetentionConfig``) but no
-job ever applied it, so telemetry, alerts, evidence and audit rows grew without
-bound. This module implements the policy:
-
-* each data type is deleted only past its configured age, in small committed
-  batches so a purge never holds a long write lock or a huge transaction;
-* evidence is preserved for as long as either its own retention window or its
-  parent alert's window still covers it, and an alert is never deleted while it
-  still has evidence inside the evidence window;
-* a retention value of ``0`` disables purging for that type instead of meaning
-  "delete everything";
-* ``dry_run`` reports what would be deleted without writing.
-
-The job is scheduled from the application lifespan when
-``retention.enabled`` is true and can also be run from the CLI
-(``db-retention``). Deletion is per table, never a blanket truncate.
-"""
+"""Bounded allowlisted historical cleanup. Unknown tables have no deletion path."""
 
 from __future__ import annotations
 
@@ -25,7 +7,22 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import delete, func, select
+import os
+import time
+from pathlib import Path
+from contextlib import asynccontextmanager
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.orm import aliased
+from .models import (
+    ApiKey,
+    EnrollmentToken,
+    Notification,
+    NotificationOutbox,
+    OneTimeToken,
+    OrganizationInvitation,
+)
+from .models.user import EmailChallenge
+from .storage import controller, measure
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .config import RetentionConfig, get_config
@@ -97,246 +94,235 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _cutoff(days: int) -> datetime:
-    return _utcnow() - timedelta(days=days)
+def _plans(p, now):
+    def cutoff(days):
+        return now - timedelta(days=days)
 
-
-async def _purge_table(
-    session: AsyncSession,
-    model,
-    predicate,
-    *,
-    table: str,
-    days: int,
-    batch_size: int,
-    max_batches: int,
-    dry_run: bool,
-) -> TablePurgeResult:
-    """Delete rows matching *predicate* in batches, committing each batch."""
-    cutoff_iso = None
-    if days <= 0:
-        return TablePurgeResult(
-            table=table,
-            older_than_days=days,
-            cutoff=None,
-            deleted=0,
-            matched=0,
-            batches=0,
-            skipped_reason="retention-disabled",
-        )
-
-    id_column = model.__table__.c.id
-    if dry_run:
-        matched = (
-            await session.execute(select(func.count()).select_from(model).where(predicate))
-        ).scalar_one()
-        return TablePurgeResult(
-            table=table,
-            older_than_days=days,
-            cutoff=cutoff_iso,
-            deleted=0,
-            matched=int(matched),
-            batches=0,
-        )
-
-    deleted_total = 0
-    batches = 0
-    truncated = False
-
-    while True:
-        if batches >= max_batches:
-            truncated = True
-            logger.warning("retention_batch_limit_reached", table=table, max_batches=max_batches)
-            break
-
-        ids = (
-            await session.execute(select(id_column).where(predicate).limit(batch_size))
-        ).scalars().all()
-        if not ids:
-            break
-
-        result = await session.execute(delete(model).where(id_column.in_(ids)))
-        await session.commit()
-        deleted_total += int(result.rowcount or 0)
-        batches += 1
-
-        if len(ids) < batch_size:
-            break
-
-    return TablePurgeResult(
-        table=table,
-        older_than_days=days,
-        cutoff=cutoff_iso,
-        deleted=deleted_total,
-        matched=deleted_total,
-        batches=batches,
-        truncated=truncated,
+    for model, days in (
+        (ProcessTelemetry, p.process_telemetry_days),
+        (ServiceTelemetry, p.service_telemetry_days),
+        (StartupInventory, p.startup_inventory_days),
+        (EventLogEntry, p.eventlog_days),
+    ):
+        old = (model.collected_at < cutoff(days)) | (model.received_at < cutoff(days))
+        if model is EventLogEntry:
+            old |= model.event_timestamp < cutoff(days)
+        if model in (ProcessTelemetry, ServiceTelemetry):
+            other = aliased(model)
+            newer = (
+                select(other.id)
+                .where(
+                    other.agent_id == model.agent_id,
+                    other.snapshot_complete.is_(True),
+                    other.collected_at > model.collected_at,
+                )
+                .exists()
+            )
+            old &= model.snapshot_complete.is_not(True) | newer
+        yield model, days, old
+    # Delete parents and children together, with a lock on the parent before reading child IDs.
+    old_alert = (Alert.created_at < cutoff(p.alerts_days)) & (
+        (Alert.last_seen.is_(None)) | (Alert.last_seen < cutoff(p.alerts_days))
     )
+    old_alert &= Alert.evidence_pinned.is_(False) & Alert.status.in_(
+        ["new", "true_positive", "false_positive", "benign", "resolved", "suppressed"]
+    )
+    young = select(Evidence.id).where(Evidence.alert_id == Alert.id)
+    if p.evidence_days:
+        young = young.where(Evidence.collected_at >= cutoff(p.evidence_days))
+    yield Alert, p.alerts_days, old_alert & ~young.exists()
+    yield (
+        AuditLog,
+        p.audit_logs_days if p.audit_deletion_approved else 0,
+        AuditLog.timestamp < cutoff(p.audit_logs_days),
+    )
+    if p.workflow_cleanup:
+        days = p.notifications_days
+        yield Notification, days, Notification.created_at < cutoff(days)
+        yield (
+            NotificationOutbox,
+            days,
+            (
+                NotificationOutbox.status.in_(["sent", "failed", "suppressed"])
+                & (NotificationOutbox.updated_at < cutoff(days))
+                & (
+                    NotificationOutbox.sent_at.is_(None)
+                    | (NotificationOutbox.sent_at < cutoff(days))
+                )
+                & (
+                    NotificationOutbox.delivered_at.is_(None)
+                    | (NotificationOutbox.delivered_at < cutoff(days))
+                )
+            ),
+        )
+        # Require actual expiry, even if revoked, and an additional replay/abuse grace period.
+        for model in (OneTimeToken, OrganizationInvitation, EnrollmentToken, ApiKey):
+            yield model, 3, model.expires_at < cutoff(3)
+        yield EmailChallenge, 3, EmailChallenge.expires < int(cutoff(3).timestamp())
+
+
+@asynccontextmanager
+async def _lease(factory):
+    async with factory() as probe:
+        engine = probe.bind
+        url = probe.get_bind().url
+    if url.get_backend_name() == "postgresql":
+        async with engine.connect() as conn:
+            acquired = await conn.scalar(text("SELECT pg_try_advisory_lock(63004001)"))
+            await conn.commit()
+            try:
+                yield acquired
+            finally:
+                if acquired:
+                    try:
+                        await conn.execute(text("SELECT pg_advisory_unlock(63004001)"))
+                    except BaseException:
+                        await conn.invalidate()
+                        raise
+        return
+    if url.get_backend_name() != "sqlite":
+        raise RuntimeError("Unsupported retention dialect")
+    if url.database in (None, ":memory:"):
+        if id(engine) in _busy:
+            yield False
+            return
+        _busy.add(id(engine))
+        try:
+            yield True
+        finally:
+            _busy.discard(id(engine))
+        return
+    with open(str(Path(url.database).resolve()) + ".retention.lock", "a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+
+
+_busy = set()
+
+
+async def _batch(session, model, predicate, limit, dry):
+    pk = next(iter(model.__table__.primary_key))
+    postgres = session.get_bind().dialect.name == "postgresql"
+    if postgres:
+        await session.execute(text("SET LOCAL statement_timeout='5000ms'"))
+        await session.execute(text("SET LOCAL lock_timeout='1000ms'"))
+    elif not dry:
+        await session.execute(text("BEGIN IMMEDIATE"))
+    query = select(pk).where(predicate).limit(limit)
+    if postgres and not dry:
+        query = query.with_for_update(skip_locked=True)
+    ids = (await session.scalars(query)).all()
+    evidence = 0
+    if ids and model is Alert:
+        where = Evidence.alert_id.in_(ids)
+        if dry:
+            evidence = await session.scalar(select(func.count()).select_from(Evidence).where(where))
+        else:
+            evidence = (await session.execute(delete(Evidence).where(where))).rowcount
+    count = len(ids)
+    if ids and not dry:
+        result = await session.execute(
+            delete(model).where(pk.in_(ids), predicate).execution_options(synchronize_session=False)
+        )
+        if result.rowcount != count:
+            raise RuntimeError("Eligibility changed")
+        await session.commit()
+    else:
+        await session.rollback()
+    return count, evidence
 
 
 async def run_retention_cleanup(
-    session_factory: Optional[async_sessionmaker[AsyncSession]] = None,
-    *,
-    policy: Optional[RetentionConfig] = None,
-    dry_run: Optional[bool] = None,
-    batch_size: Optional[int] = None,
-) -> RetentionReport:
-    """Apply the configured retention policy.
-
-    Deletion order is telemetry, then evidence, then alerts, then audit logs.
-    Each table uses its own predicate and its own committed batches.
-    """
+    session_factory=None, *, policy=None, dry_run=None, batch_size=None
+):
     if session_factory is None:
         from .database import get_session_factory
 
         session_factory = get_session_factory()
-
-    config = get_config()
-    policy = policy or config.retention
-    effective_dry_run = policy.dry_run if dry_run is None else dry_run
-    effective_batch = batch_size or policy.batch_size
-    max_batches = policy.max_batches_per_run
-
+    p = policy or get_config().retention
+    dry = p.dry_run if dry_run is None else dry_run
+    size = p.batch_size if batch_size is None else batch_size
+    if not 1 <= size <= 10000:
+        raise ValueError("Invalid batch size")
     now = _utcnow()
-    report = RetentionReport(
-        started_at=now, dry_run=effective_dry_run, batch_size=effective_batch
-    )
+    report = RetentionReport(started_at=now, dry_run=dry, batch_size=size)
+    deadline = time.monotonic() + p.time_limit_seconds
+    async with _lease(session_factory) as acquired:
+        if not acquired:
+            report.results.append(
+                TablePurgeResult("worker", 0, None, 0, 0, 0, skipped_reason="busy")
+            )
+            report.finished_at = _utcnow()
+            return report
+        async with session_factory() as session:
+            for model, days, predicate in _plans(p, now):
+                count = related = batches = 0
+                reason = None if days else "retention-disabled"
+                truncated = False
+                while days:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or batches >= p.max_batches_per_run:
+                        truncated = True
+                        break
+                    limit = min(size * p.max_batches_per_run, 10000) if dry else size
+                    try:
+                        n, e = await asyncio.wait_for(
+                            _batch(session, model, predicate, limit, dry), remaining
+                        )
+                    except Exception as exc:
+                        await session.rollback()
+                        reason = "error:" + type(exc).__name__
+                        logger.error(
+                            "retention_batch_failed", table=model.__tablename__, reason=reason
+                        )
+                        break
+                    count += n
+                    related += e
+                    batches += int(n > 0 and not dry)
+                    if dry or n < limit:
+                        truncated = n == limit
+                        break
 
-    process_cutoff = _cutoff(policy.process_telemetry_days)
-    service_cutoff = _cutoff(policy.service_telemetry_days)
-    startup_cutoff = _cutoff(policy.startup_inventory_days)
-    eventlog_cutoff = _cutoff(policy.eventlog_days)
-    alert_cutoff = _cutoff(policy.alerts_days)
-    evidence_cutoff = _cutoff(policy.evidence_days)
-    audit_cutoff = _cutoff(policy.audit_logs_days)
-
-    # Evidence is only removable when its parent alert is also past its own
-    # retention window (or the parent is already gone). A correlated EXISTS on
-    # the alert keeps evidence that still protects a live investigation.
-    parent_alert_still_retained = (
-        select(Alert.id)
-        .where(Alert.id == Evidence.alert_id, Alert.created_at >= alert_cutoff)
-        .exists()
-    )
-    evidence_predicate = (Evidence.collected_at < evidence_cutoff) & (~parent_alert_still_retained)
-
-    # An alert is only removable when it has no evidence inside the evidence
-    # retention window; otherwise the FK cascade would destroy protected evidence.
-    evidence_still_retained = (
-        select(Evidence.id)
-        .where(Evidence.alert_id == Alert.id, Evidence.collected_at >= evidence_cutoff)
-        .exists()
-    )
-    alert_predicate = (Alert.created_at < alert_cutoff) & (~evidence_still_retained)
-
-    plans = [
-        (
-            "process_telemetry",
-            ProcessTelemetry,
-            ProcessTelemetry.collected_at < process_cutoff,
-            policy.process_telemetry_days,
-            process_cutoff,
-        ),
-        (
-            "service_telemetry",
-            ServiceTelemetry,
-            ServiceTelemetry.collected_at < service_cutoff,
-            policy.service_telemetry_days,
-            service_cutoff,
-        ),
-        (
-            "startup_inventory",
-            StartupInventory,
-            StartupInventory.collected_at < startup_cutoff,
-            policy.startup_inventory_days,
-            startup_cutoff,
-        ),
-        (
-            "event_log_entries",
-            EventLogEntry,
-            EventLogEntry.collected_at < eventlog_cutoff,
-            policy.eventlog_days,
-            eventlog_cutoff,
-        ),
-        (
-            "evidence",
-            Evidence,
-            evidence_predicate,
-            policy.evidence_days,
-            evidence_cutoff,
-        ),
-        (
-            "alerts",
-            Alert,
-            alert_predicate,
-            policy.alerts_days,
-            alert_cutoff,
-        ),
-        (
-            "audit_log",
-            AuditLog,
-            AuditLog.timestamp < audit_cutoff,
-            policy.audit_logs_days,
-            audit_cutoff,
-        ),
-    ]
-
-    async with session_factory() as session:
-        for table, model, predicate, days, cutoff in plans:
-            try:
-                result = await _purge_table(
-                    session,
-                    model,
-                    predicate,
-                    table=table,
-                    days=days,
-                    batch_size=effective_batch,
-                    max_batches=max_batches,
-                    dry_run=effective_dry_run,
-                )
-            except Exception as exc:  # one table must not abort the run
-                await session.rollback()
-                logger.error("retention_table_failed", table=table, error=str(exc))
-                report.results.append(
-                    TablePurgeResult(
-                        table=table,
-                        older_than_days=days,
-                        cutoff=None,
-                        deleted=0,
-                        matched=0,
-                        batches=0,
-                        skipped_reason=f"error: {exc}",
+                def record(name, age, rows, batches=batches, truncated=truncated, reason=reason):
+                    report.results.append(
+                        TablePurgeResult(
+                            name,
+                            age,
+                            (now - timedelta(days=age)).isoformat() if age else None,
+                            0 if dry else rows,
+                            rows,
+                            batches,
+                            truncated,
+                            reason,
+                        )
                     )
-                )
-                continue
 
-            result = TablePurgeResult(
-                table=result.table,
-                older_than_days=result.older_than_days,
-                cutoff=None if days <= 0 else cutoff.isoformat(),
-                deleted=result.deleted,
-                matched=result.matched,
-                batches=result.batches,
-                truncated=result.truncated,
-                skipped_reason=result.skipped_reason,
-            )
-            report.results.append(result)
-            logger.info(
-                "retention_table_processed",
-                table=table,
-                days=days,
-                deleted=result.deleted,
-                matched=result.matched,
-                batches=result.batches,
-                dry_run=effective_dry_run,
-            )
-
+                record(model.__tablename__, days, count)
+                if model is Alert:
+                    record("evidence", p.evidence_days, related)
     report.finished_at = _utcnow()
+    controller.report = report.as_dict()
+    if any((item.skipped_reason or "").startswith("error:") for item in report.results):
+        controller.failure = report.finished_at.isoformat()
+    else:
+        controller.success = report.finished_at.isoformat()
     logger.info(
-        "retention_run_completed",
-        dry_run=effective_dry_run,
-        total_deleted=report.total_deleted,
-        duration_seconds=round((report.finished_at - report.started_at).total_seconds(), 3),
+        "retention_summary",
+        deleted=report.total_deleted,
+        dry_run=dry,
+        tables={r.table: r.matched for r in report.results},
     )
     return report
 
@@ -363,9 +349,12 @@ class RetentionScheduler:
             return
         self._stopping.clear()
         self._task = asyncio.create_task(self._loop(), name="sentinelwatch-retention")
+        effective_interval = self._policy.effective_interval_seconds(0)
         logger.info(
             "retention_scheduler_started",
-            interval_hours=self._policy.interval_hours,
+            interval_seconds=effective_interval,
+            interval_hours=effective_interval / 3600,
+            configured_interval_hours=self._policy.interval_hours,
             dry_run=self._policy.dry_run,
         )
 
@@ -383,14 +372,34 @@ class RetentionScheduler:
         logger.info("retention_scheduler_stopped")
 
     async def _loop(self) -> None:
-        interval = self._policy.interval_hours * 3600
+        from .database import get_session_factory
+
+        p = self._policy
+        due = 0.0
         while not self._stopping.is_set():
             try:
-                await asyncio.wait_for(self._stopping.wait(), timeout=interval)
-                return
-            except asyncio.TimeoutError:
-                pass
+                factory = self._session_factory or get_session_factory()
+                if p.budget_gb or p.reserve_gb:
+                    try:
+                        controller.observe(p, await asyncio.wait_for(measure(factory, p), 8))
+                    except Exception as exc:
+                        controller.level = max(controller.level, 2)
+                        logger.warning("storage_metrics_unavailable", reason=type(exc).__name__)
+                level = controller.current(p)
+                interval = p.effective_interval_seconds(level)
+                if p.enabled and time.monotonic() >= due:
+                    result = await run_retention_cleanup(factory, policy=p)
+                    due = time.monotonic() + (
+                        15 if any(r.truncated for r in result.results) else interval
+                    )
+                due = min(due, time.monotonic() + interval)
+            except Exception as exc:
+                controller.failure = _utcnow().isoformat()
+                logger.error("retention_run_failed", reason=type(exc).__name__)
+            delay = 15 if controller.level else 60
+            if p.enabled:
+                delay = max(5, min(delay, due - time.monotonic()))
             try:
-                await run_retention_cleanup(self._session_factory, policy=self._policy)
-            except Exception as exc:  # keep the job alive
-                logger.error("retention_run_failed", error=str(exc))
+                await asyncio.wait_for(self._stopping.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                continue

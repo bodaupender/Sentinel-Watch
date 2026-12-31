@@ -26,7 +26,7 @@ class TestAgentConfig:
         """Test default configuration values."""
         config = AgentConfig()
 
-        assert config.backend.url == "http://127.0.0.1:8001"
+        assert config.backend.url == "https://127.0.0.1:8001"
         assert config.backend.timeout == 30
         assert config.collection.process == 30
         assert config.collection.service == 30
@@ -175,7 +175,7 @@ class TestAgentConfig:
 
         config = AgentConfig.load_from_file(config_file)
 
-        assert config.backend.url == "http://127.0.0.1:8001"
+        assert config.backend.url == "https://127.0.0.1:8001"
 
     def test_redaction_patterns_default(self):
         """Test default redaction patterns are loaded."""
