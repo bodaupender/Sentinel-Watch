@@ -427,9 +427,10 @@ class MultiTelemetryBatcher:
         self._batchers: Dict[str, TelemetryBatcher] = {}
         self._running = False
 
-        # Initialize batchers for each telemetry type
-        telemetry_types = ["process", "service", "startup", "eventlog"]
-        for t in telemetry_types:
+        # Service/startup inventory snapshots are small and time-sensitive for
+        # the dashboard, so they flush ahead of high-volume process/event data.
+        self._flush_order = ["service", "startup", "process", "eventlog"]
+        for t in self._flush_order:
             self._batchers[t] = TelemetryBatcher(
                 telemetry_type=t,
                 agent_id=agent_id,
@@ -481,8 +482,33 @@ class MultiTelemetryBatcher:
         """Flush every batcher, returning bounded chunks per telemetry type."""
 
         results: Dict[str, List[TelemetryBatch]] = {}
-        for telemetry_type, batcher in self._batchers.items():
+        ordered_types = [t for t in self._flush_order if t in self._batchers]
+        ordered_types.extend(t for t in self._batchers if t not in ordered_types)
+        for telemetry_type in ordered_types:
+            batcher = self._batchers[telemetry_type]
             batches = await batcher.flush(max_batches=max_batches_per_type)
+            if batches:
+                results[telemetry_type] = batches
+        return results
+
+    async def drain_all(self) -> Dict[str, List[TelemetryBatch]]:
+        """Remove every buffered record as bounded batches for shutdown spooling.
+
+        Used only after producers are stopped so the durable disk spool can
+        receive leftovers without building one oversized payload.
+        """
+
+        results: Dict[str, List[TelemetryBatch]] = {}
+        ordered_types = [t for t in self._flush_order if t in self._batchers]
+        ordered_types.extend(t for t in self._batchers if t not in ordered_types)
+        for telemetry_type in ordered_types:
+            batcher = self._batchers[telemetry_type]
+            batches: List[TelemetryBatch] = []
+            while batcher.buffer_size() > 0:
+                chunk = await batcher.flush(max_batches=10)
+                if not chunk:
+                    break
+                batches.extend(chunk)
             if batches:
                 results[telemetry_type] = batches
         return results

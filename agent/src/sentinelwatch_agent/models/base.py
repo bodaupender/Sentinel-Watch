@@ -27,6 +27,8 @@ class TelemetryBase(BaseModel):
         description="Collection timestamp in UTC",
     )
     sequence: int = Field(..., description="Monotonically increasing sequence number")
+    snapshot_size: int | None = None
+    snapshot_slot: int | None = None
 
 
 class TelemetryBatch(BaseModel, Generic[T]):

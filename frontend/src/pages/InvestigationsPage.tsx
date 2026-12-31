@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { AlertTriangle, CheckCircle2, Clock, FilterX, Search, ShieldAlert, UserCheck } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import api from '@lib/api'
-import { asArray, formatNumber, formatRelative, getApiError } from '@lib/api-contracts'
+import { formatNumber, formatRelative, getApiError } from '@lib/api-contracts'
 import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card'
 import { Input } from '@components/ui/input'
 import { Button } from '@components/ui/button'
@@ -13,8 +13,12 @@ import { PageHeader } from '@components/PageHeader'
 import { AlertStatusBadge, SeverityBadge } from '@components/StatusBadge'
 import { EmptyState, ErrorState, LoadingState } from '@components/ui/states'
 
-interface Alert {
+interface InvestigationWorkspace {
   id: string
+  occurrence_count?: number
+  confidence?: number | null
+  first_seen?: string | null
+  last_seen?: string | null
   summary: string
   description: string | null
   severity: string
@@ -30,7 +34,28 @@ interface Alert {
   resolved_at: string | null
 }
 
-const ACTIVE_STATUSES = new Set(['new', 'investigating'])
+interface InvestigationListResponse {
+  data: InvestigationWorkspace[]
+  total: number
+  page: number
+  page_size: number
+  total_pages: number
+  evidence_note?: string
+}
+
+interface InvestigationStats {
+  total: number
+  active: number
+  new: number
+  investigating: number
+  unassigned: number
+  critical_active: number
+  resolved: number
+  suppressed: number
+  mean_time_to_resolve_hours: number | null
+  resolved_sample_size: number
+  evidence_note?: string
+}
 
 function hoursBetween(from: string, to: string | null): number {
   const end = to ? new Date(to).getTime() : Date.now()
@@ -47,95 +72,102 @@ export function InvestigationsPage() {
   const [search, setSearch] = useState('')
   const [severity, setSeverity] = useState('all')
   const [status, setStatus] = useState('active')
+  const [page, setPage] = useState(1)
+  const pageSize = 25
 
-  const alertsQuery = useQuery({
-    queryKey: ['investigations', 'alerts'],
-    queryFn: async () => asArray<Alert>((await api.get('/api/v1/alerts?limit=500&sort=created_at&order=desc')).data),
+  useEffect(() => {
+    setPage(1)
+  }, [search, severity, status])
+
+  const statsQuery = useQuery<InvestigationStats>({
+    queryKey: ['investigations', 'stats'],
+    queryFn: async () => (await api.get('/api/v1/investigations/stats')).data,
     refetchInterval: 30_000,
   })
 
-  const allAlerts = useMemo(() => alertsQuery.data ?? [], [alertsQuery.data])
+  const listQuery = useQuery<InvestigationListResponse>({
+    queryKey: ['investigations', 'list', page, pageSize, search.trim(), severity, status],
+    queryFn: async () => {
+      const params = new URLSearchParams({
+        page: String(page),
+        limit: String(pageSize),
+        sort: 'created_at',
+        order: 'desc',
+      })
+      if (status !== 'all') params.set('status', status)
+      if (severity !== 'all') params.set('severity', severity)
+      if (search.trim()) params.set('search', search.trim())
+      return (await api.get(`/api/v1/investigations?${params.toString()}`)).data
+    },
+    placeholderData: (previous) => previous,
+    refetchInterval: 30_000,
+  })
 
-  const metrics = useMemo(() => {
-    const active = allAlerts.filter((alert) => ACTIVE_STATUSES.has(alert.status))
-    const unassigned = active.filter((alert) => !alert.assignee)
-    const criticalActive = active.filter((alert) => alert.severity === 'critical')
-    const resolved = allAlerts.filter((alert) => alert.resolved_at)
-    const averageHours =
-      resolved.length === 0
-        ? null
-        : resolved.reduce((total, alert) => total + hoursBetween(alert.created_at, alert.resolved_at), 0) / resolved.length
-    return {
-      active: active.length,
-      investigating: allAlerts.filter((alert) => alert.status === 'investigating').length,
-      unassigned: unassigned.length,
-      criticalActive: criticalActive.length,
-      averageHours,
-    }
-  }, [allAlerts])
-
-  const filtered = useMemo(() => {
-    const term = search.trim().toLowerCase()
-    return allAlerts.filter((alert) => {
-      if (status === 'active' && !ACTIVE_STATUSES.has(alert.status)) return false
-      if (status === 'resolved' && alert.status !== 'resolved') return false
-      if (status !== 'active' && status !== 'all' && status !== 'resolved' && alert.status !== status) return false
-      if (severity !== 'all' && alert.severity !== severity) return false
-      if (!term) return true
-      return (
-        alert.summary.toLowerCase().includes(term) ||
-        (alert.agent_hostname ?? '').toLowerCase().includes(term) ||
-        (alert.rule_name ?? '').toLowerCase().includes(term) ||
-        (alert.assignee ?? '').toLowerCase().includes(term)
-      )
-    })
-  }, [allAlerts, search, severity, status])
+  const stats = statsQuery.data
+  const workspaces = listQuery.data?.data ?? []
+  const total = listQuery.data?.total ?? 0
+  const totalPages = Math.max(1, listQuery.data?.total_pages ?? 1)
+  const averageHours = stats?.mean_time_to_resolve_hours ?? null
 
   const cards = [
-    { label: 'Active investigations', value: metrics.active, icon: ShieldAlert, tone: 'text-primary' },
-    { label: 'In progress', value: metrics.investigating, icon: Clock, tone: 'text-amber-500' },
-    { label: 'Unassigned', value: metrics.unassigned, icon: UserCheck, tone: 'text-orange-500' },
-    { label: 'Critical active', value: metrics.criticalActive, icon: AlertTriangle, tone: 'text-red-500' },
+    { label: 'Active workspaces', value: stats?.active ?? 0, icon: ShieldAlert, tone: 'text-primary' },
+    { label: 'In progress', value: stats?.investigating ?? 0, icon: Clock, tone: 'text-amber-500' },
+    { label: 'Unassigned active', value: stats?.unassigned ?? 0, icon: UserCheck, tone: 'text-orange-500' },
+    { label: 'Critical active', value: stats?.critical_active ?? 0, icon: AlertTriangle, tone: 'text-red-500' },
   ]
+
+  const resetFilters = () => {
+    setSearch('')
+    setSeverity('all')
+    setStatus('active')
+  }
 
   return (
     <div>
       <PageHeader
         title="Investigations"
-        description="Active incident workspaces derived from alerts that require analyst attention."
+        description="Alert-backed investigation workspaces. Each workspace maps to one alert record; there is no separate case record."
         meta={
           <>
-            <span>Source: alert lifecycle records</span>
+            <span>Source: alert lifecycle records (one workspace per alert)</span>
+            <span aria-hidden="true">·</span>
+            <span>Server-side filters and pagination</span>
             <span aria-hidden="true">·</span>
             <span>Refreshes every 30 seconds</span>
-            {metrics.averageHours !== null && (
+            {averageHours !== null && (
               <>
                 <span aria-hidden="true">·</span>
-                <span>Mean time to resolve {formatAge(metrics.averageHours)}</span>
+                <span>Mean time to resolve {formatAge(averageHours)}</span>
               </>
             )}
           </>
         }
       />
 
-      <div className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {cards.map((card) => (
-          <Card key={card.label}>
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-              <CardTitle className="text-sm font-medium text-muted-foreground">{card.label}</CardTitle>
-              <card.icon className={`h-4 w-4 ${card.tone}`} aria-hidden="true" />
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-semibold">{formatNumber(card.value)}</div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
+      {statsQuery.isError ? (
+        <div className="mb-6">
+          <ErrorState message={getApiError(statsQuery.error)} onRetry={() => void statsQuery.refetch()} />
+        </div>
+      ) : (
+        <div className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {cards.map((card) => (
+            <Card key={card.label}>
+              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                <CardTitle className="text-sm font-medium text-muted-foreground">{card.label}</CardTitle>
+                <card.icon className={`h-4 w-4 ${card.tone}`} aria-hidden="true" />
+              </CardHeader>
+              <CardContent>
+                <div className="text-2xl font-semibold">{formatNumber(card.value)}</div>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
 
       <Card>
         <CardHeader>
           <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-            <CardTitle className="text-base">Investigation queue</CardTitle>
+            <CardTitle className="text-base">Alert-backed investigation queue</CardTitle>
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative w-full sm:w-64">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -174,15 +206,7 @@ export function InvestigationsPage() {
                 </SelectContent>
               </Select>
               {(search || severity !== 'all' || status !== 'active') && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setSearch('')
-                    setSeverity('all')
-                    setStatus('active')
-                  }}
-                >
+                <Button variant="ghost" size="sm" onClick={resetFilters}>
                   <FilterX className="mr-2 h-4 w-4" /> Reset
                 </Button>
               )}
@@ -190,18 +214,18 @@ export function InvestigationsPage() {
           </div>
         </CardHeader>
         <CardContent>
-          {alertsQuery.isLoading ? (
+          {listQuery.isLoading ? (
             <LoadingState label="Loading investigation queue…" />
-          ) : alertsQuery.isError ? (
-            <ErrorState message={getApiError(alertsQuery.error)} onRetry={() => void alertsQuery.refetch()} />
-          ) : filtered.length === 0 ? (
+          ) : listQuery.isError ? (
+            <ErrorState message={getApiError(listQuery.error)} onRetry={() => void listQuery.refetch()} />
+          ) : workspaces.length === 0 ? (
             <EmptyState
               icon={<CheckCircle2 className="h-10 w-10 text-emerald-500" />}
-              title={status === 'active' && allAlerts.length > 0 ? 'No active investigations' : 'No investigations found'}
+              title={status === 'active' && total > 0 ? 'No active investigations' : 'No investigations found'}
               description={
-                allAlerts.length === 0
-                  ? 'No alerts have been generated yet. Investigations become available when detection rules match endpoint telemetry.'
-                  : 'No alerts match the current filters.'
+                total === 0
+                  ? 'No alerts match the current filters. This page lists alert-backed workspaces only; it does not create separate case files.'
+                  : 'No alert-backed workspaces match the current filters.'
               }
             />
           ) : (
@@ -219,13 +243,21 @@ export function InvestigationsPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {filtered.map((alert) => (
+                  {workspaces.map((alert) => (
                     <TableRow key={alert.id}>
                       <TableCell className="max-w-md">
                         <Link to={`/alert/${alert.id}`} className="font-medium hover:text-primary hover:underline">
                           {alert.summary}
+                          {alert.occurrence_count && alert.occurrence_count > 1 ? (
+                            <span className="ml-2 text-xs text-muted-foreground">×{alert.occurrence_count}</span>
+                          ) : null}
                         </Link>
-                        <p className="truncate text-xs text-muted-foreground">{alert.rule_name ?? 'Unknown detection rule'}</p>
+                        <div className="text-xs text-muted-foreground">
+                            {alert.confidence != null && <span>Confidence {alert.confidence}% </span>}
+                            {alert.first_seen && <time dateTime={alert.first_seen}>First {new Date(alert.first_seen).toLocaleString()} </time>}
+                            {alert.last_seen && <time dateTime={alert.last_seen}>Last {new Date(alert.last_seen).toLocaleString()}</time>}
+                          </div>
+                          <p className="truncate text-xs text-muted-foreground">{alert.rule_name ?? 'Unknown detection rule'}</p>
                       </TableCell>
                       <TableCell className="font-mono text-xs">{alert.agent_hostname ?? alert.agent_id}</TableCell>
                       <TableCell>
@@ -252,11 +284,31 @@ export function InvestigationsPage() {
               </Table>
             </div>
           )}
-          {!alertsQuery.isLoading && !alertsQuery.isError && filtered.length > 0 && (
-            <p className="mt-4 text-xs text-muted-foreground">
-              Showing {filtered.length} of {allAlerts.length} alerts. A dedicated incident case-management API is not available in this backend;
-              each workspace is backed by the alert lifecycle, evidence, notes and history endpoints.
-            </p>
+          {!listQuery.isLoading && !listQuery.isError && total > 0 && (
+            <div className="mt-4 flex flex-col gap-3 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+              <p>
+                Page {page} of {totalPages} · {formatNumber(total)} alert-backed workspaces in total.
+                Each workspace is one alert record with its evidence, notes and lifecycle history.
+              </p>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={page <= 1}
+                  onClick={() => setPage((current) => Math.max(1, current - 1))}
+                >
+                  Previous
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={page >= totalPages}
+                  onClick={() => setPage((current) => Math.min(totalPages, current + 1))}
+                >
+                  Next
+                </Button>
+              </div>
+            </div>
           )}
         </CardContent>
       </Card>

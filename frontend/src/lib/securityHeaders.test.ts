@@ -80,6 +80,8 @@ describe('buildContentSecurityPolicy — development', () => {
   it('allows the HMR websocket but still forbids eval', () => {
     expect(directives.get('connect-src')).toContain('ws://127.0.0.1:*')
     expect(directives.get('connect-src')).toContain('ws://localhost:*')
+    expect(directives.get('connect-src')).toContain('wss://127.0.0.1:*')
+    expect(directives.get('connect-src')).toContain('wss://localhost:*')
     expect(buildContentSecurityPolicy({ mode: 'development' })).not.toContain('unsafe-eval')
   })
 

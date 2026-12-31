@@ -52,9 +52,11 @@ class HealthMetrics:
     disk_percent: float = 0.0
 
     # Agent process resource usage (the agent itself, not the whole host)
-    agent_cpu_percent: float = 0.0
-    agent_memory_mb: float = 0.0
-    agent_memory_percent: float = 0.0
+    total_memory_mb: Optional[float] = None
+    available_memory_mb: Optional[float] = None
+    agent_cpu_percent: Optional[float] = None
+    agent_memory_mb: Optional[float] = None
+    agent_memory_percent: Optional[float] = None
 
     # Network metrics
     network_bytes_sent: int = 0
@@ -151,8 +153,8 @@ class HealthMetrics:
         if self.cpu_percent > config.health.cpu_threshold:
             alerts.append(f"CPU usage {self.cpu_percent:.1f}% exceeds threshold {config.health.cpu_threshold}%")
 
-        if self.memory_mb > config.health.memory_threshold_mb:
-            alerts.append(f"Memory usage {self.memory_mb:.1f}MB exceeds threshold {config.health.memory_threshold_mb}MB")
+        if self.agent_memory_mb is not None and self.agent_memory_mb > config.health.memory_threshold_mb:
+            alerts.append(f"Agent Memory usage {self.agent_memory_mb:.1f}MB exceeds threshold {config.health.memory_threshold_mb}MB")
 
         if self.disk_free_gb < config.health.disk_threshold_gb:
             alerts.append(f"Disk free space {self.disk_free_gb:.1f}GB below threshold {config.health.disk_threshold_gb}GB")
@@ -222,6 +224,8 @@ class HealthMonitor:
         if metrics_store is not None:
             # Increments the durable restart count before any traffic starts.
             metrics_store.register_start()
+        self.last_transmission: Optional[datetime] = None
+        self._warning_keys: set[str] = set()
         self._last_heartbeat: Optional[datetime] = None
         self._last_config_poll: Optional[datetime] = None
         self._process = psutil.Process()
@@ -339,6 +343,9 @@ class HealthMonitor:
             # Deprecated aggregate kept for one release (COUNTER_SEMANTICS.md).
             events_rejected=rejected,
         )
+        self.last_transmission = datetime.now(timezone.utc)
+
+    def record_heartbeat(self) -> None:
         self._last_heartbeat = datetime.now(timezone.utc)
 
     def record_batch_failed(self, event_count: int, retry: bool = True) -> None:
@@ -461,6 +468,8 @@ class HealthMonitor:
 
     def collect(self, agent_id: str = "") -> HealthMetrics:
         """Collect current health metrics."""
+        if not agent_id:
+            agent_id = self.config.agent.id or "unknown"
         # System metrics
         cpu_percent = psutil.cpu_percent(interval=0.1)
         memory = psutil.virtual_memory()
@@ -476,9 +485,9 @@ class HealthMonitor:
 
         # Agent process resource usage. Failures elsewhere in this method must
         # not turn the agent's own measurements into host-wide values.
-        agent_cpu = 0.0
-        agent_memory_mb = 0.0
-        agent_memory_percent = 0.0
+        agent_cpu = None
+        agent_memory_mb = None
+        agent_memory_percent = None
         try:
             agent_cpu = float(self._process.cpu_percent(interval=None))
         except (psutil.Error, OSError, RuntimeError, ValueError):
@@ -509,7 +518,7 @@ class HealthMonitor:
             open_files = None
 
         try:
-            open_connections = len(self._process.connections())
+            open_connections = len((getattr(self._process, "net_connections", None) or self._process.connections)())
         except (psutil.Error, OSError, RuntimeError):
             open_connections = None
 
@@ -519,6 +528,11 @@ class HealthMonitor:
             version="0.1.0",
             uptime_seconds=time.monotonic() - self._start_time,
             cpu_percent=cpu_percent,
+            total_memory_mb=memory.total / (1024**2) if isinstance(getattr(memory, "total", None), (int, float)) else None,
+            available_memory_mb=(
+                memory.available / (1024**2)
+                if isinstance(getattr(memory, "available", None), (int, float)) else None
+            ),
             memory_mb=memory.used / (1024 * 1024),
             memory_percent=memory.percent,
             disk_free_gb=disk.free / (1024 * 1024 * 1024),
@@ -557,8 +571,13 @@ class HealthMonitor:
         # Log alerts if any thresholds exceeded
         if self.config.health.enabled:
             alerts = metrics.check_thresholds(self.config)
+            active = {}
             for alert in alerts:
-                logger.warning("health_threshold_exceeded", alert=alert, **metrics.to_dict())
+                key = " ".join(alert.split()[:2])
+                active[key] = alert
+                if key not in self._warning_keys:
+                    logger.warning("health_threshold_exceeded", alert=alert)
+            self._warning_keys = set(active)
 
         return metrics
 

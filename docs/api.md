@@ -245,6 +245,16 @@ Demote rule to staging (admin).
 #### DELETE /api/v1/rules/{rule_id}
 Delete custom rule (admin).
 
+### Investigations
+
+#### GET /api/v1/investigations
+List alert-backed investigation workspaces for the authenticated organization with server-side pagination and filters.
+
+**Query Parameters:** `page`, `page_size`, `status` (`open`, `investigating`, `resolved`, `all`), `severity`, `search`.
+
+#### GET /api/v1/investigations/stats
+Return organization-scoped investigation totals, including total count and counts by status.
+
 ### Reports
 
 #### GET /api/v1/reports/alerts

@@ -1,28 +1,35 @@
+import { lazy, Suspense } from 'react'
 import type { ReactNode } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
-import { LoginPage } from '@pages/LoginPage'
-import { DashboardPage } from '@pages/DashboardPage'
-import { EndpointManagementPage } from '@pages/EndpointManagementPage'
-import { EndpointDetailPage } from '@pages/EndpointDetailPage'
-import { ProcessesPage } from '@pages/ProcessesPage'
-import { ProcessExplorerPage } from '@pages/ProcessExplorerPage'
-import { ServicesPage } from '@pages/ServicesPage'
-import { ServiceInvestigationPage } from '@pages/ServiceInvestigationPage'
-import { AlertsPage } from '@pages/AlertsPage'
-import { AlertInvestigationPage } from '@pages/AlertInvestigationPage'
-import { InvestigationsPage } from '@pages/InvestigationsPage'
-import { WindowsEventsPage } from '@pages/WindowsEventsPage'
-import { DetectionRulesPage } from '@pages/DetectionRulesPage'
-import { ReportsPage } from '@pages/ReportsPage'
-import { AuditPage } from '@pages/AuditPage'
-import { SettingsPage } from '@pages/SettingsPage'
-import { AIInvestigationPage } from '@pages/AIInvestigationPage'
-import { EnrollmentTokensPage } from '@pages/EnrollmentTokensPage'
-import { NotFoundPage } from '@pages/NotFoundPage'
-import { NotificationsPage } from '@pages/NotificationsPage'
-import { ForgotPasswordPage, InvitationAcceptPage, ResetPasswordPage, VerifyEmailPage } from '@pages/PasswordRecoveryPages'
 import { useAuthStore } from '@hooks/useAuthStore'
 import { Layout } from '@components/layout/Layout'
+
+// Route-level code splitting keeps the initial bundle small. Each page chunk
+// loads when its route is first opened.
+const LoginPage = lazy(() => import('@pages/LoginPage').then((m) => ({ default: m.LoginPage })))
+const DashboardPage = lazy(() => import('@pages/DashboardPage').then((m) => ({ default: m.DashboardPage })))
+const EndpointManagementPage = lazy(() => import('@pages/EndpointManagementPage').then((m) => ({ default: m.EndpointManagementPage })))
+const EndpointDetailPage = lazy(() => import('@pages/EndpointDetailPage').then((m) => ({ default: m.EndpointDetailPage })))
+const ProcessesPage = lazy(() => import('@pages/ProcessesPage').then((m) => ({ default: m.ProcessesPage })))
+const ProcessExplorerPage = lazy(() => import('@pages/ProcessExplorerPage').then((m) => ({ default: m.ProcessExplorerPage })))
+const ServicesPage = lazy(() => import('@pages/ServicesPage').then((m) => ({ default: m.ServicesPage })))
+const ServiceInvestigationPage = lazy(() => import('@pages/ServiceInvestigationPage').then((m) => ({ default: m.ServiceInvestigationPage })))
+const AlertsPage = lazy(() => import('@pages/AlertsPage').then((m) => ({ default: m.AlertsPage })))
+const AlertInvestigationPage = lazy(() => import('@pages/AlertInvestigationPage').then((m) => ({ default: m.AlertInvestigationPage })))
+const InvestigationsPage = lazy(() => import('@pages/InvestigationsPage').then((m) => ({ default: m.InvestigationsPage })))
+const WindowsEventsPage = lazy(() => import('@pages/WindowsEventsPage').then((m) => ({ default: m.WindowsEventsPage })))
+const DetectionRulesPage = lazy(() => import('@pages/DetectionRulesPage').then((m) => ({ default: m.DetectionRulesPage })))
+const ReportsPage = lazy(() => import('@pages/ReportsPage').then((m) => ({ default: m.ReportsPage })))
+const AuditPage = lazy(() => import('@pages/AuditPage').then((m) => ({ default: m.AuditPage })))
+const SettingsPage = lazy(() => import('@pages/SettingsPage').then((m) => ({ default: m.SettingsPage })))
+const AIInvestigationPage = lazy(() => import('@pages/AIInvestigationPage').then((m) => ({ default: m.AIInvestigationPage })))
+const EnrollmentTokensPage = lazy(() => import('@pages/EnrollmentTokensPage').then((m) => ({ default: m.EnrollmentTokensPage })))
+const NotFoundPage = lazy(() => import('@pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })))
+const NotificationsPage = lazy(() => import('@pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage })))
+const ForgotPasswordPage = lazy(() => import('@pages/PasswordRecoveryPages').then((m) => ({ default: m.ForgotPasswordPage })))
+const InvitationAcceptPage = lazy(() => import('@pages/PasswordRecoveryPages').then((m) => ({ default: m.InvitationAcceptPage })))
+const ResetPasswordPage = lazy(() => import('@pages/PasswordRecoveryPages').then((m) => ({ default: m.ResetPasswordPage })))
+const VerifyEmailPage = lazy(() => import('@pages/PasswordRecoveryPages').then((m) => ({ default: m.VerifyEmailPage })))
 
 function FullScreenStatus({ label }: { label: string }) {
   return (
@@ -49,6 +56,7 @@ function PublicRoute({ children }: { children: ReactNode }) {
 
 export default function App() {
   return (
+    <Suspense fallback={<FullScreenStatus label="Loading SentinelWatch…" />}>
     <Routes>
       <Route
         path="/login"
@@ -94,5 +102,6 @@ export default function App() {
       </Route>
       <Route path="*" element={<Navigate to="/login" replace />} />
     </Routes>
+    </Suspense>
   )
 }

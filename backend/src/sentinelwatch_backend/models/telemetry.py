@@ -17,6 +17,11 @@ from .custom_types import UTCDateTime
 class ProcessTelemetry(Base):
     """Process telemetry from agents."""
     __tablename__ = "process_telemetry"
+    snapshot_size: Mapped[Optional[int]] = mapped_column(Integer)
+    snapshot_slot: Mapped[Optional[int]] = mapped_column(Integer)
+    snapshot_complete: Mapped[Optional[bool]]
+    snapshot_digest: Mapped[Optional[str]] = mapped_column(String(64))
+
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
@@ -30,6 +35,7 @@ class ProcessTelemetry(Base):
     collected_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False, index=True
     )
+    received_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), default=lambda: datetime.now(timezone.utc))
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     # Stable fingerprint of the logical event, scoped per agent. The unique
     # constraint is what makes ingestion idempotent under concurrent retries.
@@ -73,6 +79,7 @@ class ProcessTelemetry(Base):
 
     # Indexes
     __table_args__ = (
+        Index("uq_process_telemetry_slot", "agent_id", "collected_at", "snapshot_slot", unique=True),
         Index("ix_process_telemetry_agent_collected", "agent_id", "collected_at"),
         Index("ix_process_telemetry_name_collected", "name", "collected_at"),
         Index("uq_process_telemetry_agent_dedup", "agent_id", "dedup_key", unique=True),
@@ -85,6 +92,11 @@ class ProcessTelemetry(Base):
 class ServiceTelemetry(Base):
     """Windows service telemetry from agents."""
     __tablename__ = "service_telemetry"
+    snapshot_size: Mapped[Optional[int]] = mapped_column(Integer)
+    snapshot_slot: Mapped[Optional[int]] = mapped_column(Integer)
+    snapshot_complete: Mapped[Optional[bool]]
+    snapshot_digest: Mapped[Optional[str]] = mapped_column(String(64))
+
 
     id: Mapped[str] = mapped_column(
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
@@ -96,6 +108,7 @@ class ServiceTelemetry(Base):
 
     collected_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+    received_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), default=lambda: datetime.now(timezone.utc))
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     dedup_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
 
@@ -114,6 +127,7 @@ class ServiceTelemetry(Base):
     agent = relationship("Agent", back_populates="service_telemetry")
 
     __table_args__ = (
+        Index("uq_service_telemetry_slot", "agent_id", "collected_at", "snapshot_slot", unique=True),
         Index("ix_service_telemetry_agent_collected", "agent_id", "collected_at"),
         Index("ix_service_telemetry_name_status", "name", "status"),
         Index("uq_service_telemetry_agent_dedup", "agent_id", "dedup_key", unique=True),
@@ -135,6 +149,7 @@ class StartupInventory(Base):
         String(36), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
     collected_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+    received_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), default=lambda: datetime.now(timezone.utc))
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     dedup_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
 
@@ -168,6 +183,7 @@ class EventLogEntry(Base):
         String(36), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
     collected_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
+    received_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), default=lambda: datetime.now(timezone.utc))
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     dedup_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
 

@@ -71,7 +71,7 @@ class AgentHealth(BaseModel):
     )
 
     # Queue metrics
-    queue_depth: int = Field(default=0, ge=0, description="Unsent batch queue depth")
+    queue_depth: int = Field(default=0, ge=0, description="Unsent telemetry records in the agent queue")
     batches_sent: int = Field(default=0, ge=0, description="Total batches sent")
     batches_failed: int = Field(default=0, ge=0, description="Total batches failed")
     events_sent: int = Field(default=0, ge=0, description="Total events sent")

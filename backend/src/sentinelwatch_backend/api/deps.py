@@ -5,7 +5,6 @@ Provides common dependencies for FastAPI endpoints.
 """
 
 from typing import Optional
-from datetime import datetime, timezone
 
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
@@ -14,7 +13,10 @@ from sqlalchemy import select
 from sentinelwatch_backend.database import get_db
 from sentinelwatch_backend.models import Organization, OrganizationMembership, OrganizationRole, OrganizationStatus, User
 from sentinelwatch_backend.auth import decode_token
-from sentinelwatch_backend.auth.jwt import ACCESS_TOKEN_TYPE
+from sentinelwatch_backend.auth.jwt import (
+    ACCESS_TOKEN_TYPE,
+    access_token_matches_password_state,
+)
 from sentinelwatch_backend.logging import audit_log
 
 # OAuth2 scheme
@@ -77,16 +79,8 @@ async def get_current_user(
 
     # Reject access tokens issued before a password change so that clearing
     # refresh tokens also invalidates already-issued access tokens.
-    if user.password_changed_at and payload.get("iat") is not None:
-        changed_at = user.password_changed_at
-        if changed_at.tzinfo is None:
-            changed_at = changed_at.replace(tzinfo=timezone.utc)
-        try:
-            issued_at = datetime.fromtimestamp(float(payload["iat"]), tz=timezone.utc)
-        except (TypeError, ValueError, OverflowError):
-            raise credentials_exception from None
-        if issued_at < changed_at:
-            raise credentials_exception
+    if not access_token_matches_password_state(payload, user.password_changed_at):
+        raise credentials_exception
 
     if not user.is_active:
         _audit_access_denied(user, "user_account_disabled")

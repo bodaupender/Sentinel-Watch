@@ -112,7 +112,7 @@ def _validate_rule_type(value: str) -> str:
     rule_type = (value or "").strip().lower()
     if rule_type not in VALID_RULE_TYPES:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Invalid rule_type {value!r}. Must be one of: {list(VALID_RULE_TYPES)}",
         )
     return rule_type
@@ -130,7 +130,7 @@ def _validate_condition(condition: str, rule_type: str) -> str:
     value = (condition or "").strip()
     if not value:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Rule condition must not be empty",
         )
     if rule_type in EVALUABLE_RULE_TYPES:
@@ -138,7 +138,7 @@ def _validate_condition(condition: str, rule_type: str) -> str:
             validate_condition(value)
         except ConditionEvaluationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Rule condition is invalid: {exc}",
             ) from exc
     return value
@@ -150,7 +150,7 @@ def _validate_severity(value: str) -> RuleSeverityEnum:
     except ValueError as exc:
         allowed = [member.value for member in RuleSeverityEnum]
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Invalid severity {value!r}. Must be one of: {allowed}",
         ) from exc
 
@@ -161,7 +161,7 @@ def _validate_status(value: str) -> RuleStatusEnum:
     except ValueError as exc:
         allowed = [member.value for member in RuleStatusEnum]
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Invalid status {value!r}. Must be one of: {allowed}",
         ) from exc
 
@@ -536,7 +536,7 @@ def _dry_run(
         results = engine.evaluate(test_data.telemetry)
     except ConditionEvaluationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Rule condition is invalid: {exc}",
         ) from exc
 
@@ -545,7 +545,7 @@ def _dry_run(
 
     if test_data.expected is not None and test_data.expected != matched:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 f"Rule {rule_id} expected matched={test_data.expected} "
                 f"but evaluated to matched={matched}"

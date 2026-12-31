@@ -20,6 +20,14 @@ from alembic.config import Config as AlembicConfig
 from .config import get_config
 from .database import Base
 from .logging import get_logger
+from .security.database_isolation import (
+    UnsafeTestDatabaseError,
+    sanitized_subprocess_env,
+    project_dotenv_allowed,
+    redact_database_url,
+    validate_database_target,
+    verify_test_database_identity,
+)
 from .security.redaction import redact_text
 
 logger = get_logger(__name__)
@@ -151,6 +159,7 @@ def _ensure_data_dir(path: Path) -> None:
 def _build_alembic_cfg(database_url: str) -> AlembicConfig:
     """Build an Alembic config with the given database URL, anchored at
     ``_PROJECT_ROOT`` so that scripts_location resolves correctly."""
+    validate_database_target(database_url, operation="alembic")
     cfg = AlembicConfig(_PROJECT_ROOT / "alembic.ini")
     # ``script_location = alembic`` in alembic.ini is relative. Resolve it
     # explicitly so migration checks also work when called from the repo root
@@ -170,9 +179,8 @@ def expected_migration_head() -> Optional[str]:
     try:
         from alembic.script import ScriptDirectory
 
-        return ScriptDirectory.from_config(
-            _build_alembic_cfg(get_config().database.url)
-        ).get_current_head()
+        # Reading revision files requires neither a database URL nor a connection.
+        return ScriptDirectory(str(_PROJECT_ROOT / "alembic")).get_current_head()
     except Exception as exc:  # lookup failure must not crash readiness
         logger.warning("migration_head_lookup_failed", error=redact_text(str(exc)))
         return None
@@ -232,11 +240,15 @@ async def _postgres_migrations_pending(database_url: str) -> bool:
         return True
     engine = None
     try:
+        validate_database_target(database_url, operation="migration")
         engine = create_async_engine(database_url, poolclass=NullPool)
         async with asyncio.timeout(_REVISION_CHECK_TIMEOUT_SECONDS):
             async with engine.connect() as conn:
+                await verify_test_database_identity(conn, database_url)
                 revisions = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalars().all()
         return list(revisions) != [head]
+    except UnsafeTestDatabaseError:
+        raise
     except Exception as exc:
         logger.info("database_revision_unverified", error=redact_text(str(exc)))
         return True
@@ -248,9 +260,9 @@ async def _postgres_migrations_pending(database_url: str) -> bool:
 async def _run_migrations_via_subprocess(database_url: str) -> bool:
     """Run Alembic in a cancellable child without blocking the event loop."""
     global _last_migration_error
+    validate_database_target(database_url, operation="migration")
     _build_alembic_cfg(database_url)  # validates the config/script location
-    env = dict(os.environ)
-    env["SW_ALEMBIC_DB_URL"] = database_url
+    env = sanitized_subprocess_env(database_url)
     started = time.monotonic()
     # Fixed argv, no shell: the URL is passed only through the environment.
     try:
@@ -323,6 +335,15 @@ async def initialize_database_and_verify() -> dict[str, Any]:
 
     try:
         migration_ok = bool(await initialize_database_safe())
+        if (
+            migration_ok and not project_dotenv_allowed()
+            and get_config().database.url.startswith("postgresql")
+        ):
+            from .database import init_database
+            await init_database()
+    except UnsafeTestDatabaseError:
+        logger.error("unsafe_test_database_rejected", operation="startup")
+        raise
     except Exception as exc:
         migration_ok = False
         state["detail"] = _actionable_detail(exc)
@@ -476,6 +497,7 @@ async def initialize_database_safe(
     """
     global _last_migration_error
     config = get_config()
+    validate_database_target(config.database.url, operation="migration")
 
     db_exists = await check_database_exists()
 
@@ -603,10 +625,13 @@ async def reset_database(
     if not confirm and not force:
         logger.error("database_reset_requires_confirmation")
         return False
+    validate_database_target(config.database.url, operation="cleanup")
+    if not config.database.url.startswith("sqlite"):
+        return await _run_migrations_via_subprocess(config.database.url)
 
     db_file = _resolve_sqlite_path(config.database.url)
     if db_file.exists():
-        if "sqlite" in config.database.url and environment and environment != "production":
+        if project_dotenv_allowed() and environment and environment != "production":
             # Use environment-specific path when resetting for dev/test.
             db_file = get_environment_database_path(config)
         db_file.unlink()
@@ -626,6 +651,9 @@ async def restore_database(backup_path: Path, confirm: bool = False) -> bool:
         return False
 
     config = get_config()
+    validate_database_target(config.database.url, operation="cleanup")
+    if not config.database.url.startswith("sqlite"):
+        return False
     db_file = _resolve_sqlite_path(config.database.url)
     _ensure_data_dir(db_file)
 
@@ -695,7 +723,7 @@ def get_database_info() -> dict:
     """Return metadata about the configured database."""
     config = get_config()
     info = {
-        "url": config.database.url,
+        "url": redact_database_url(config.database.url),
         "driver": "aiosqlite" if "sqlite" in config.database.url else "unknown",
         "debug_mode": config.server.debug,
     }
@@ -719,6 +747,7 @@ def create_fresh_database(environment: str = "development") -> bool:
     if "sqlite" not in config.database.url:
         logger.error("fresh_database_only_for_sqlite")
         return False
+    validate_database_target(config.database.url, operation="cleanup")
 
     db_file = _resolve_sqlite_path(config.database.url)
 

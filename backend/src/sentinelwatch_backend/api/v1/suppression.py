@@ -7,6 +7,8 @@ Manages alert suppression rules and allowlists.
 from typing import Optional, List
 from datetime import datetime, timezone
 
+from ...models.audit import AuditLog, AuditActorType
+from ...models import Agent
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,7 +32,7 @@ def _validate_rule_type(value: str) -> SuppressionType:
     except ValueError as exc:
         allowed = [member.value for member in SuppressionType]
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Invalid rule_type {value!r}. Must be one of: {allowed}",
         ) from exc
 
@@ -44,7 +46,7 @@ def _validate_condition(condition: str) -> str:
             validate_condition(value)
         except ConditionEvaluationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Suppression condition is invalid: {exc}",
             ) from exc
     return value
@@ -56,7 +58,7 @@ def _validate_severity(value: Optional[str]) -> Optional[str]:
     severity = str(value).strip().lower()
     if severity not in VALID_SUPPRESSION_SEVERITIES:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Invalid severity {value!r}. Must be one of: {list(VALID_SUPPRESSION_SEVERITIES)}",
         )
     return severity
@@ -142,13 +144,24 @@ async def create_suppression(
 
     if suppression_type in (SuppressionType.RULE, SuppressionType.AGENT) and not rule_data.target_id:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 f"A {suppression_type.value}-scoped suppression requires target_id, "
                 "otherwise it can never match an alert"
             ),
         )
 
+    if suppression_type == SuppressionType.GLOBAL and not condition and not severity and not rule_data.expires_at:
+        raise HTTPException(status_code=422, detail="Unfiltered tenant suppression requires expiry")
+    if not rule_data.name.strip():
+        raise HTTPException(status_code=422, detail="Supply a suppression reason or descriptive name")
+    if suppression_type == SuppressionType.AGENT:
+        owned = await db.scalar(select(Agent.id).where(
+            Agent.organization_id == organization.id, Agent.deleted_at.is_(None),
+            Agent.id == rule_data.target_id,
+        ))
+        if not owned:
+            raise HTTPException(status_code=404, detail="Endpoint not found")
     rule = SuppressionRule(
         organization_id=organization.id,
         name=rule_data.name,
@@ -164,6 +177,8 @@ async def create_suppression(
     )
 
     db.add(rule)
+    await db.flush()
+    _audit(db, rule, current_user, "created")
     await db.commit()
     await db.refresh(rule)
 
@@ -241,6 +256,9 @@ async def update_suppression(
     if update_data.expires_at is not None:
         rule.expires_at = update_data.expires_at
 
+    if rule.is_active and rule.rule_type == SuppressionType.GLOBAL and not rule.condition and not rule.severity and not rule.expires_at:
+        raise HTTPException(status_code=422, detail="Unfiltered tenant suppression requires expiry")
+    _audit(db, rule, current_user, "updated")
     rule.updated_at = datetime.now(timezone.utc)
 
     await db.commit()
@@ -268,7 +286,18 @@ async def delete_suppression(
             detail="Suppression rule not found"
         )
 
+    _audit(db, rule, current_user, "revoked")
     await db.delete(rule)
     await db.commit()
 
     logger.info("suppression_deleted", rule_id=suppression_id, deleted_by=current_user.username)
+
+
+def _audit(db, rule, user, action):
+    db.add(AuditLog.create(
+        action=f"suppression.{action}", organization_id=rule.organization_id,
+        actor_type=AuditActorType.USER, actor_id=user.id, actor_name=user.username,
+        resource_type="suppression", resource_id=rule.id,
+        details={"reason": (rule.description or rule.name)[:256], "active": rule.is_active,
+                 "expires": rule.expires_at.isoformat() if rule.expires_at else None},
+    ))

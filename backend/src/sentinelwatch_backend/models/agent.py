@@ -60,6 +60,7 @@ class Agent(Base):
     # Configuration
     config_version: Mapped[int] = mapped_column(default=0, nullable=False)
     config_applied_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
+    detection_state: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     assigned_config: Mapped[Optional[dict]] = mapped_column(JSONB().with_variant(JSON, "sqlite"), nullable=True)
 
     # Metadata

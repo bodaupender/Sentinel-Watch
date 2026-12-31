@@ -173,6 +173,15 @@ export function ReportsPage() {
     return params.toString()
   }
 
+  const exportRangeParams = () => {
+    const params = new URLSearchParams()
+    if (range) {
+      params.set('start_time', range.start)
+      params.set('end_time', range.end)
+    }
+    return params.toString()
+  }
+
   const exportInvestigation = async () => {
     const alertId = investigationAlertId.trim()
     if (!alertId) {
@@ -481,6 +490,51 @@ export function ReportsPage() {
                 <Button onClick={() => void runExport('alerts', `/api/v1/reports/alerts/export?${exportAlertParams()}`, 'alerts.csv')} disabled={exporting !== null || invalidRange}>
                   <Download className="mr-2 h-4 w-4" />
                   {exporting === 'alerts' ? 'Exporting…' : 'Download alerts CSV'}
+                </Button>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Endpoint inventory CSV export</CardTitle>
+                <CardDescription>Organization endpoint inventory with derived connection status and credential enrollment state.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <p className="text-sm text-muted-foreground">
+                  Respects the selected date range on endpoint enrollment time. Formula-like cell values are neutralised by the backend.
+                </p>
+                <Button onClick={() => void runExport('endpoints', `/api/v1/reports/endpoints/export?${exportRangeParams()}`, 'endpoints.csv')} disabled={exporting !== null || invalidRange}>
+                  <Download className="mr-2 h-4 w-4" />
+                  {exporting === 'endpoints' ? 'Exporting…' : 'Download endpoint inventory CSV'}
+                </Button>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Windows events CSV export</CardTitle>
+                <CardDescription>Event log telemetry for the selected period, capped at 10,000 rows. Message text is exported as plain text.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <p className="text-sm text-muted-foreground">
+                  Respects the selected date range on event time. Formula-like cell values are neutralised by the backend.
+                </p>
+                <Button onClick={() => void runExport('events', `/api/v1/reports/events/export?${exportRangeParams()}`, 'events.csv')} disabled={exporting !== null || invalidRange}>
+                  <Download className="mr-2 h-4 w-4" />
+                  {exporting === 'events' ? 'Exporting…' : 'Download security events CSV'}
+                </Button>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Security summary JSON</CardTitle>
+                <CardDescription>Server-generated alert summary for the selected period: totals, severity, status, rule and endpoint breakdown.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <Button onClick={() => void runExport('summary', `/api/v1/reports/alerts?${exportRangeParams()}`, 'alert-summary.json')} disabled={exporting !== null || invalidRange}>
+                  <FileJson className="mr-2 h-4 w-4" />
+                  {exporting === 'summary' ? 'Exporting…' : 'Download security summary JSON'}
                 </Button>
               </CardContent>
             </Card>

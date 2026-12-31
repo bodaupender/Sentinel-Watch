@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 /**
  * WP-07 (SW-007): a background tab must never look like a successful empty result.
  *
@@ -39,4 +40,27 @@ export function queryViewState(query: QueryStateSnapshot): QueryViewState {
   if (query.data !== undefined) return 'ready'
   if (query.fetchStatus === 'paused') return 'paused'
   return 'loading'
+}
+
+// Allow one missed poll before retiring a cached connectivity observation.
+export function endpointExpired(updatedAt: number, now: number): boolean {
+  return updatedAt > 0 && now - updatedAt >= 60_000
+}
+
+export function useEndpointStale(query: {
+  dataUpdatedAt: number
+  isError: boolean
+  fetchStatus: string
+}) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const update = () => setNow(Date.now())
+    const timer = window.setInterval(update, 5000)
+    document.addEventListener('visibilitychange', update)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', update)
+    }
+  }, [])
+  return query.isError || query.fetchStatus === 'paused' || endpointExpired(query.dataUpdatedAt, now)
 }

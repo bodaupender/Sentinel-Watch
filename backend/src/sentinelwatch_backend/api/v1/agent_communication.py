@@ -11,7 +11,6 @@ Implements secure agent-to-backend communication:
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone, timedelta
 import asyncio
-import hashlib
 import json
 import os
 import re
@@ -149,10 +148,11 @@ def _record_to_telemetry_dict(
             "parent_process_name": base.get("parent_name"),
             "parent_process_exe": base.get("parent_exe"),
             "process_pid": base.get("pid"),
+            "process_started": base["create_time"].isoformat() if base.get("create_time") else None,
             "parent_pid": base.get("ppid"),
             "process_username": base.get("username"),
             "process_integrity_level": base.get("integrity_level"),
-            "is_signed": base.get("is_signed") or False,
+
             "sequence": base.get("sequence"),
         }
         signature = extras.get("signature")
@@ -186,6 +186,7 @@ def _record_to_telemetry_dict(
             canon["file_hash_sha256"] = base["exe_sha256"]
         bp = base.get("binary_path") or ""
         canon.setdefault("service_binary_directory", os.path.dirname(str(bp)))
+        canon["service_signature"] = extras.get("signature")
         config_audit = extras.get("config_audit")
         if isinstance(config_audit, dict):
             canon["config_audit"] = config_audit
@@ -201,10 +202,27 @@ def _record_to_telemetry_dict(
             "startup_user_context": base.get("user_context"),
             "sequence": base.get("sequence"),
         }
-        for optional in ("task_actions", "task_triggers", "task_conditions", "task_settings"):
+        for optional in (
+            "task_actions", "task_triggers", "task_conditions", "task_settings",
+            "registry_key_path", "working_directory", "wmi_filter", "wmi_consumer",
+        ):
             value = extras.get(optional)
             if value:
-                canon[optional] = value
+                if optional == "registry_key_path":
+                    canon["startup_registry_key_path"] = value
+                elif optional == "working_directory":
+                    canon["startup_working_directory"] = value
+                else:
+                    canon[optional] = value
+        if extras.get("run_as_admin") is not None:
+            canon["startup_run_as_admin"] = bool(extras.get("run_as_admin"))
+        startup_signature = {}
+        for key in ("is_signed", "signer_name", "issuer_name", "is_trusted", "verification_error", "signature_verified"):
+            if key in extras and extras.get(key) is not None:
+                startup_signature[key] = extras.get(key)
+        if startup_signature:
+            startup_signature.setdefault("signature_verified", False)
+            canon["startup_signature"] = startup_signature
         if base.get("exe_sha256"):
             canon["file_hash_sha256"] = base["exe_sha256"]
 
@@ -217,7 +235,7 @@ def _record_to_telemetry_dict(
             "event_log_source": base.get("source"),
             "event_log_level": base.get("level"),
             "event_log_message": base.get("message"),
-            "event_timestamp": base.get("event_timestamp"),
+            "event_timestamp": base["event_timestamp"].isoformat() if base.get("event_timestamp") else None,
             "sequence": base.get("sequence"),
             "extracted": extracted,
         }
@@ -226,6 +244,15 @@ def _record_to_telemetry_dict(
 
     else:
         canon = {"source": telemetry_type, **base}
+
+    # Carry the multipart snapshot envelope into baseline annotation so a
+    # snapshot split across several 100-record HTTP batches seeds one baseline
+    # instead of treating the first chunk as the whole inventory.
+    if telemetry_type in ("process", "service", "startup"):
+        boundary = extras.get("boundary")
+        if isinstance(boundary, (tuple, list)) and len(boundary) == 2:
+            canon["snapshot_size"] = boundary[0]
+            canon["snapshot_slot"] = boundary[1]
 
     # This dict is stored verbatim as alert evidence in a JSON column, so every
     # value must be JSON-serialisable. Datetimes are emitted as ISO-8601 strings
@@ -356,6 +383,24 @@ class AgentHealthResponse(BaseModel):
     events_sent: int
     events_rejected: int
     records_acknowledged: int = 0
+    # Additive diagnostics reported by newer agents; defaults keep older
+    # stored heartbeats compatible.
+    agent_id: Optional[str] = None
+    degraded: bool = False
+    disk_usage_percent: float = 0
+    queue_bytes: int = 0
+    records_dropped: int = 0
+    network_packets_sent: int = 0
+    network_packets_recv: int = 0
+    endpoint_uptime_seconds: Optional[float] = None
+    boot_time: Optional[str] = None
+    collectors: Dict[str, Any] = Field(default_factory=dict)
+    collector_capabilities: Dict[str, Any] = Field(default_factory=dict)
+    eventlog_channels: Dict[str, Any] = Field(default_factory=dict)
+    persistent_queue: Dict[str, Any] = Field(default_factory=dict)
+    health_metrics: Dict[str, Any] = Field(default_factory=dict)
+    system: Dict[str, Any] = Field(default_factory=dict)
+    host: Dict[str, Any] = Field(default_factory=dict)
 
 
 class ReEnrollmentRequest(BaseModel):
@@ -807,10 +852,33 @@ async def agent_heartbeat(
     agent.last_seen = now
     agent.last_heartbeat = now
     health_payload = request.health if isinstance(request.health, dict) else {}
-    degraded = bool(health_payload.get("degraded")) or bool(
-        health_payload.get("persistent_queue", {}).get("dropped_records")
-        if isinstance(health_payload.get("persistent_queue"), dict)
-        else False
+    reported_agent_id = health_payload.get("agent_id")
+    identity_mismatch = bool(reported_agent_id and str(reported_agent_id) != str(agent.id))
+    if identity_mismatch:
+        logger.warning(
+            "heartbeat_health_identity_mismatch",
+            agent_id=agent.id,
+            reported_agent_id=str(reported_agent_id),
+        )
+    collector_capabilities = health_payload.get("collector_capabilities")
+    unavailable_collectors = [
+        str(name)
+        for name, capability in (
+            collector_capabilities.items() if isinstance(collector_capabilities, dict) else []
+        )
+        if isinstance(capability, dict)
+        and bool(capability.get("supported"))
+        and not bool(capability.get("available"))
+    ]
+    degraded = (
+        bool(health_payload.get("degraded"))
+        or identity_mismatch
+        or bool(unavailable_collectors)
+        or bool(
+            health_payload.get("persistent_queue", {}).get("dropped_records")
+            if isinstance(health_payload.get("persistent_queue"), dict)
+            else False
+        )
     )
     agent.status = AgentStatus.DEGRADED.value if degraded else AgentStatus.ONLINE.value
     stale_recovery = bool(
@@ -843,16 +911,17 @@ async def agent_heartbeat(
             event_key=now.strftime("%Y-%m-%dT%H:%M"),
         )
     collectors = health_payload.get("collectors")
-    failed_collectors: list[str] = []
+    failed_collectors: list[str] = list(unavailable_collectors)
+    failure_states = {"failed", "error", "degraded", "unhealthy"}
     if isinstance(collectors, dict):
         for name, state in collectors.items():
-            if isinstance(state, dict) and str(state.get("status", "")).lower() in {"failed", "error", "degraded"}:
+            if isinstance(state, dict) and str(state.get("status", "")).lower() in failure_states:
                 failed_collectors.append(str(name))
-            elif isinstance(state, str) and state.lower() in {"failed", "error", "degraded"}:
+            elif isinstance(state, str) and state.lower() in failure_states:
                 failed_collectors.append(str(name))
     elif isinstance(collectors, list):
         for item in collectors:
-            if isinstance(item, dict) and str(item.get("status", "")).lower() in {"failed", "error", "degraded"}:
+            if isinstance(item, dict) and str(item.get("status", "")).lower() in failure_states:
                 failed_collectors.append(str(item.get("name") or item.get("collector") or "unknown"))
     if failed_collectors:
         await notify_endpoint_event(
@@ -974,10 +1043,22 @@ async def submit_telemetry(
 
     if len(batch) > MAX_BATCH_RECORDS:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"Batch exceeds the maximum of {MAX_BATCH_RECORDS} records",
         )
 
+    from ...storage import controller
+    from ...snapshots import prepare, promote
+    controller.admit(get_config().retention, agent, request.telemetry_type, len(batch))
+    # Serialize before inserting FK children. PostgreSQL NO KEY UPDATE is
+    # compatible with FK readers. SQLite serializes writes at the first insert.
+    if db.get_bind().dialect.name == "postgresql":
+        original_scope = (agent.organization_id, agent.credential_version)
+        await db.refresh(agent, with_for_update={"key_share": True})
+        if original_scope != (agent.organization_id, agent.credential_version):
+            raise HTTPException(status_code=403, detail="Endpoint authorization changed")
+        if agent.deleted_at or not agent.organization_id:
+            raise HTTPException(status_code=403, detail="Endpoint no longer active")
     ingest_started = asyncio.get_event_loop().time()
     # Insert telemetry records
     received = len(batch)
@@ -1001,7 +1082,7 @@ async def submit_telemetry(
             continue
 
         record = dict(raw_record)
-        extras: Dict[str, Any] = {}
+        extras: Dict[str, Any] = {"boundary": (record.get("snapshot_size"), record.get("snapshot_slot"))}
         for collector_field in (
             "signature",
             "config_audit",
@@ -1010,6 +1091,17 @@ async def submit_telemetry(
             "task_triggers",
             "task_conditions",
             "task_settings",
+            "registry_key_path",
+            "working_directory",
+            "wmi_filter",
+            "wmi_consumer",
+            "run_as_admin",
+            "is_signed",
+            "signer_name",
+            "issuer_name",
+            "is_trusted",
+            "verification_error",
+            "signature_verified",
         ):
             if record.get(collector_field) is not None:
                 extras[collector_field] = record[collector_field]
@@ -1033,6 +1125,7 @@ async def submit_telemetry(
             continue
 
         try:
+            prepare(record, request.telemetry_type)
             dedup_key = compute_dedup_key(request.telemetry_type, request.agent_id, record)
             record["dedup_key"] = dedup_key
 
@@ -1071,7 +1164,8 @@ async def submit_telemetry(
                 for collector_only_field in (
                     "source_key", "arguments", "user_sid", "run_as_admin",
                     "executable_path", "working_directory", "exe_md5",
-                    "is_signed", "signer_name", "last_observed",
+                    "is_signed", "signer_name", "issuer_name", "is_trusted",
+                    "verification_error", "signature_verified", "last_observed",
                     "registry_hive", "registry_key_path", "registry_value_type",
                     "task_triggers", "task_actions", "task_conditions",
                     "task_settings", "wmi_filter", "wmi_consumer",
@@ -1131,36 +1225,80 @@ async def submit_telemetry(
     from sqlalchemy.exc import IntegrityError, InvalidRequestError
 
     insert_started = asyncio.get_event_loop().time()
+    candidates: List[tuple[Any, Dict[str, Any], str]] = []
     for orm_record, extras, dedup_key in pending:
         if dedup_key in existing_keys:
             duplicates += 1
             continue
+        candidates.append((orm_record, extras, dedup_key))
+
+    def _accept(orm_record, extras) -> None:
+        nonlocal accepted
+        accepted += 1
+        accepted_sequences.append(orm_record.sequence)
+        accepted_records.append(orm_record)
+        if extras:
+            detection_extras[id(orm_record)] = extras
+
+    if candidates:
+        # Common path: insert the batch in one savepoint and one flush. A
+        # savepoint per record made SQLite write a journal frame per row
+        # (~5.8 s for 500 records, measured by measure_phase7_ingestion.py).
         try:
-            # Savepoint per record: a concurrent insert that wins the unique
-            # constraint rolls back only this record, not the accepted batch.
             async with db.begin_nested():
-                db.add(orm_record)
+                for orm_record, _extras, _key in candidates:
+                    db.add(orm_record)
                 await db.flush()
-            accepted += 1
-            accepted_sequences.append(orm_record.sequence)
-            accepted_records.append(orm_record)
-            if extras:
-                detection_extras[orm_record.sequence] = extras
+            for orm_record, extras, _key in candidates:
+                _accept(orm_record, extras)
         except IntegrityError:
-            duplicates += 1
-            try:
-                db.expunge(orm_record)
-            except InvalidRequestError:
-                # A nested rollback may already have detached this duplicate.
-                logger.debug("duplicate_telemetry_record_already_detached")
+            # A concurrent writer won the unique constraint for at least one
+            # record. Roll back only the batch savepoint, then fall back to
+            # one savepoint per record so unaffected records still persist.
+            for orm_record, _extras, _key in candidates:
+                try:
+                    db.expunge(orm_record)
+                except InvalidRequestError:
+                    pass
+            for orm_record, extras, _key in candidates:
+                try:
+                    async with db.begin_nested():
+                        db.add(orm_record)
+                        await db.flush()
+                    _accept(orm_record, extras)
+                except IntegrityError:
+                    # A slot collision or other invalid insert is not proof of delivery.
+                    if not await db.scalar(select(model.id).where(model.agent_id == request.agent_id,
+                                                                  model.dedup_key == _key)):
+                        raise HTTPException(409, "Telemetry identity conflict") from None
+                    duplicates += 1
+                    try:
+                        db.expunge(orm_record)
+                    except InvalidRequestError:
+                        # A nested rollback may already have detached this duplicate.
+                        logger.debug("duplicate_telemetry_record_already_detached")
 
     detect_started = asyncio.get_event_loop().time()
     findings_total = 0
     eval_seconds = 0.0
     annotate_ms = 0.0
     commit_ms = 0.0
+    pending_detection_state = None
+    detection_state_dirty = False
+    notifications_pending = []
     # Run detection engine on accepted records
     if accepted > 0:
+        from ...detection_rules.correlation import LEVELS, compute_state_update, fingerprint
+        if db.get_bind().dialect.name == "sqlite":
+            scope = (agent.organization_id, agent.credential_version)
+            await db.refresh(agent, ["detection_state", "organization_id", "credential_version", "deleted_at"])
+            if agent.deleted_at or scope != (agent.organization_id, agent.credential_version):
+                raise HTTPException(status_code=403, detail="Endpoint authorization changed")
+        # Keep the bounded detection state out of the long ingestion
+        # transaction. The pure update is computed beside detection and
+        # persisted in a short transaction after the main commit, so the
+        # agents row is not locked while CPU-heavy rule evaluation runs.
+        detection_state_before = dict(agent.detection_state or {})
         # Flush the session to ensure records are persisted before querying
         await db.flush()
 
@@ -1196,163 +1334,131 @@ async def submit_telemetry(
         # the first.
         alerts_created = 0
         telemetry_dicts = []
+        boundaries = []
         for record in telemetry_records:
             telemetry_dict = _record_to_telemetry_dict(
                 record,
                 request.telemetry_type,
-                detection_extras.get(getattr(record, "sequence", None), {}),
+                detection_extras.get(id(record), {}),
             )
             if not telemetry_dict:
                 continue
+            boundaries.append(detection_extras.get(id(record), {}).get("boundary", (None, None)))
             telemetry_dicts.append(telemetry_dict)
 
-        _annotate_started = asyncio.get_event_loop().time()
-        telemetry_dicts = engine.annotate_baseline(telemetry_dicts, request.agent_id)
-        annotate_ms = (asyncio.get_event_loop().time() - _annotate_started) * 1000
+        # Baseline annotation, correlation-state computation and rule
+        # evaluation are pure-Python CPU work. Running them on the event loop
+        # blocked /ready, heartbeats and other ingestion requests for seconds
+        # per batch; run them in a worker thread while the loop stays
+        # responsive. The database session is not touched inside the thread.
+        agent_org_id = agent.organization_id
+        agent_db_id = agent.id
+        telemetry_type = request.telemetry_type
 
-        eval_seconds = 0.0
+        def _run_detection():
+            import time as _time
+
+            annotate_started = _time.perf_counter()
+            annotated = engine.annotate_baseline(
+                telemetry_dicts, f"{agent_org_id}:{agent_db_id}"
+            )
+            for item in annotated:
+                item["source"] = telemetry_type
+            new_state, state_changes, state_dirty = compute_state_update(
+                agent_db_id, agent_org_id, detection_state_before, annotated, boundaries
+            )
+            annotated.extend(state_changes)
+            annotate_elapsed = _time.perf_counter() - annotate_started
+
+            eval_elapsed = 0.0
+            raw_findings = []
+            for telemetry_dict in annotated:
+                eval_started = _time.perf_counter()
+                results = engine.evaluate(telemetry_dict)
+                eval_elapsed += _time.perf_counter() - eval_started
+                for result in results:
+                    rule = engine.rules.get(result.rule_id)
+                    if rule is None:
+                        logger.warning(
+                            "detection_rule_lookup_failed",
+                            rule_id=result.rule_id,
+                        )
+                        continue
+                    raw_findings.append((telemetry_dict, result, rule))
+            return (
+                raw_findings,
+                new_state,
+                state_dirty,
+                annotate_elapsed,
+                eval_elapsed,
+            )
+
+        (
+            raw_findings,
+            pending_detection_state,
+            detection_state_dirty,
+            annotate_seconds,
+            eval_seconds,
+        ) = await asyncio.to_thread(_run_detection)
+        annotate_ms = annotate_seconds * 1000
+
         findings = []
-        for telemetry_dict in telemetry_dicts:
-            _eval_started = asyncio.get_event_loop().time()
-            results = engine.evaluate(telemetry_dict)
-            eval_seconds += asyncio.get_event_loop().time() - _eval_started
-            for result in results:
-                rule = engine.rules.get(result.rule_id)
-                if rule is None:
-                    logger.warning(
-                        "detection_rule_lookup_failed",
-                        rule_id=result.rule_id,
-                    )
-                    continue
-
-                # Stable entity identity: process restarts (new PID) and replayed
-                # Event Log records must aggregate onto the same alert. Two distinct
-                # service names or executable paths still get different keys.
-                if request.telemetry_type == "process":
-                    # Distinct PIDs stay distinct executions; repeats of the same
-                    # running process aggregate onto its existing alert.
-                    entity_id = "|".join(
-                        str(part or "").lower()
-                        for part in (
-                            telemetry_dict.get("process_pid"),
-                            telemetry_dict.get("process_name"),
-                            telemetry_dict.get("process_exe"),
-                            telemetry_dict.get("process_username"),
-                        )
-                    ).strip("|") or f"seq:{telemetry_dict.get('sequence')}"
-                elif request.telemetry_type == "eventlog":
-                    entity_id = f"{telemetry_dict.get('event_log_source') or 'event'}:{telemetry_dict.get('event_log_record_id') or telemetry_dict.get('event_log_event_id') or telemetry_dict.get('sequence')}"
-                elif request.telemetry_type == "startup":
-                    entity_id = "|".join(
-                        str(part or "").lower()
-                        for part in (
-                            telemetry_dict.get("startup_source"),
-                            telemetry_dict.get("startup_name"),
-                            telemetry_dict.get("startup_command") or telemetry_dict.get("startup_executable_path"),
-                        )
-                    ).strip("|") or f"seq:{telemetry_dict.get('sequence')}"
-                else:
-                    entity_id = (
-                        telemetry_dict.get("service_name")
-                        or telemetry_dict.get("sequence")
-                        or telemetry_dict.get("process_pid")
-                    )
-                dedup_key_raw = f"{result.rule_id}|{request.agent_id}|{entity_id}"
-                dedup_key_hash = hashlib.sha256(dedup_key_raw.encode()).hexdigest()[:16]
-                findings.append(
-                    (telemetry_dict, result, rule, entity_id, dedup_key_raw, dedup_key_hash)
-                )
+        for telemetry_dict, result, rule in raw_findings:
+            suppression = evaluate_suppressions(
+                suppressions, rule_id=result.rule_id, rule_name=result.rule_name,
+                severity=result.severity, agent_id=agent.id, telemetry=telemetry_dict,
+            )
+            key = fingerprint(agent, result.rule_id, telemetry_dict, suppression)
+            findings.append((telemetry_dict, result, rule, suppression, key))
 
         findings_total = len(findings)
         loop_started = asyncio.get_event_loop().time()
         now_utc = datetime.now(timezone.utc)
-
-        # One query prefetches the dedup state for every finding in the batch.
-        # A SELECT per finding made a 100-record service batch run about 1,800
-        # queries and hold the SQLite write lock for ~17 seconds. That starved
-        # the agent's other uploads and let its queue grow without bound.
-        existing_alert_times: Dict[str, datetime] = {}
-        existing_alert_ids: Dict[str, str] = {}
         new_alerts: List[Alert] = []
-        if findings:
-            windows: Dict[str, float] = {}
-            for _telemetry, _result, rule, _entity, _raw, dedup_key_hash in findings:
-                windows[dedup_key_hash] = max(
-                    windows.get(dedup_key_hash, 0.0),
-                    float(rule.duplicate_window_seconds or 0),
-                )
-            max_window = max(windows.values(), default=0.0)
-            if max_window > 0:
-                rows = (
-                    await db.execute(
-                        select(Alert.id, Alert.dedup_key, Alert.created_at)
-                        .where(
-                            Alert.agent_id == request.agent_id,
-                            Alert.dedup_key.in_(list(windows)),
-                            Alert.created_at >= now_utc - timedelta(seconds=max_window),
-                        )
-                        .order_by(Alert.created_at)
-                    )
-                ).all()
-                for alert_id, key, row_created_at in rows:
-                    if row_created_at is None:
-                        continue
-                    existing_alert_ids[key] = alert_id
-                    existing_alert_times[key] = (
-                        row_created_at.replace(tzinfo=timezone.utc)
-                        if row_created_at.tzinfo is None
-                        else row_created_at
-                    )
-
-        for telemetry_dict, result, rule, entity_id, dedup_key_raw, dedup_key_hash in findings:
-            # Detect already-seen entity-or-rule within the dedup window. Alerts
-            # created earlier in this batch are added to the same map. Repeated
-            # conditions aggregate into the existing alert instead of being lost.
-            last_alert_at = existing_alert_times.get(dedup_key_hash)
-            if last_alert_at is not None and last_alert_at >= now_utc - timedelta(
-                seconds=rule.duplicate_window_seconds or 0
-            ):
-                existing_id = existing_alert_ids.get(dedup_key_hash)
-                existing_alert = await db.get(Alert, existing_id) if existing_id else None
-                if existing_alert is not None:
-                    existing_alert.occurrence_count = (existing_alert.occurrence_count or 1) + 1
-                    existing_alert.finding_count = (existing_alert.finding_count or 1) + 1
-                    existing_alert.last_seen = now_utc
-                    existing_alert.updated_at = now_utc
-                    if existing_alert.first_seen is None:
-                        existing_alert.first_seen = existing_alert.created_at
-                existing_alert_times[dedup_key_hash] = now_utc
-                logger.debug(
-                    "aggregated_duplicate_alert",
-                    rule_id=result.rule_id,
-                    entity_id=entity_id,
-                )
-                continue
-
-            # Correlation ID groups all alerts from the same batch/source event.
-            correlation_id = hashlib.sha256(
-                f"{result.rule_id}|{request.agent_id}|{request.telemetry_type}|{request.sequence}".encode()
-            ).hexdigest()[:16]
-
-            # A suppression applies to this specific finding, so it is decided
-            # from the matched rule, the reporting agent, the severity and the
-            # telemetry the rule matched — never from the agent's claim alone.
-            suppression = evaluate_suppressions(
-                suppressions,
-                rule_id=result.rule_id,
-                rule_name=result.rule_name,
-                severity=result.severity,
-                agent_id=request.agent_id,
-                telemetry=telemetry_dict,
+        escalations = {}
+        keys = sorted({item[-1] for item in findings})
+        active = {}
+        for start in range(0, len(keys), 400):
+            rows = await db.scalars(
+                select(Alert).where(
+                    Alert.agent_id == agent.id,
+                    Alert.active_fingerprint.in_(keys[start:start + 400]),
+                ).with_for_update()
             )
+            active.update({row.active_fingerprint: row for row in rows})
 
-            # Unique alert ID. A wall-clock-only value collided when two
-            # records for the same entity and rule arrived in the same
-            # second, and the UNIQUE insert aborted the whole batch with
-            # HTTP 500. Duplicate suppression stays with the dedup query.
-            alert_id = hashlib.sha256(
-                f"{dedup_key_raw}|{now_utc.isoformat(timespec='seconds')}|{uuid.uuid4()}".encode()
-            ).hexdigest()[:16]
+        for telemetry_dict, result, rule, suppression, dedup_key_hash in findings:
+            existing = active.get(dedup_key_hash)
+            seconds = rule.duplicate_window_seconds
+            if existing is not None:
+                opened = existing.created_at
+                if opened.tzinfo is None:
+                    opened = opened.replace(tzinfo=timezone.utc)
+                statuses = {"suppressed"} if suppression else {"new", "investigating"}
+                if (existing.status in statuses and not existing.deleted_at and seconds
+                        and opened + timedelta(seconds=seconds) > now_utc):
+                    existing.occurrence_count += 1
+                    existing.finding_count += 1
+                    existing.last_seen = existing.updated_at = now_utc
+                    existing.confidence = max(existing.confidence or 0, result.confidence)
+                    if LEVELS.index(result.severity) > LEVELS.index(existing.severity):
+                        existing.severity = result.severity
+                        if not suppression and existing not in new_alerts:
+                            escalations[existing.id] = existing
+                        # Evidence is one-to-one and immutable. Store only a bounded
+                        # escalation summary and a reference to the new observation.
+                        existing.escalation = {
+                            "severity": result.severity, "confidence": result.confidence,
+                            "seen": now_utc.isoformat(), "sequence": telemetry_dict.get("sequence"),
+                            "digest": compute_evidence_hash([telemetry_dict]),
+                        }
+                    continue
+                existing.active_fingerprint = None
+                await db.flush()
+
+            correlation_id = dedup_key_hash
+            alert_id = str(uuid.uuid4())
+
 
             evidence_records = [telemetry_dict]
             size_bytes = sum(len(json.dumps(r, default=str).encode()) for r in evidence_records)
@@ -1383,14 +1489,18 @@ async def submit_telemetry(
                 finding_count=1,
                 summary=result.description,
                 description=result.description_details or result.description,
-                dedup_key=dedup_key_hash,
+                active_fingerprint=dedup_key_hash if seconds else None,
+                confidence=result.confidence,
+                dedup_key=dedup_key_hash[:16],
                 dedup_window_seconds=rule.duplicate_window_seconds,
+                created_at=now_utc,
                 first_seen=now_utc,
                 last_seen=now_utc,
                 occurrence_count=1,
             )
+            # Both IDs are generated above or below in Python. Let the ORM order
+            # the parent and child inserts together, without a per-alert UPDATE.
             db.add(alert)
-            await db.flush()  # Obtain generated UUID (id) if not set deterministically
 
             evidence = Evidence(
                 id=str(uuid.uuid4()),
@@ -1400,9 +1510,8 @@ async def submit_telemetry(
                 sha256=compute_evidence_hash(evidence_records),
                 size_bytes=size_bytes,
             )
-            db.add(evidence)
+            alert.evidence = evidence
             alert.evidence_id = evidence.id
-            await db.flush()
 
             if suppression is not None:
                 # Suppression removes the alert from the "new alert" count; it
@@ -1433,14 +1542,25 @@ async def submit_telemetry(
                 alerts_created += 1
                 new_alerts.append(alert)
 
-            existing_alert_times[dedup_key_hash] = now_utc
-            existing_alert_ids[dedup_key_hash] = alert.id
+            if seconds:
+                active[dedup_key_hash] = alert
+        if findings:
+            await db.flush()
+        new_alerts.extend(escalations.values())
+        # Notification fan-out performs several queries and nested savepoints.
+        # Run it after the telemetry/alerts transaction commits so it never
+        # holds the ingestion transaction or row locks open.
+        notifications_pending = list(new_alerts)
 
-        if new_alerts:
-            await notify_new_alerts(
-                db, agent=agent, alerts=new_alerts, hostname=agent.hostname
-            )
-
+    if accepted and request.telemetry_type in ("process", "service"):
+        policy = get_config().retention
+        # Compact consecutive identical snapshots whenever storage cleanup is
+        # enabled. Gating this on ``not findings_total`` skipped compaction on
+        # almost every real endpoint batch (routine low-severity findings),
+        # letting duplicate full snapshots grow process/service tables without
+        # bound even though new alerts were deduplicated.
+        await promote(db, TELEMETRY_MODELS[request.telemetry_type], agent.id, accepted_records,
+                      compact=policy.enabled and not policy.dry_run)
     try:
         _commit_started = asyncio.get_event_loop().time()
         await db.commit()
@@ -1448,6 +1568,39 @@ async def submit_telemetry(
     except Exception:
         await db.rollback()
         raise
+
+    # Persist derived correlation state only after telemetry/alerts commit, in
+    # a short transaction. This avoids holding an agents row update across rule
+    # evaluation and alert fan-out, which blocked concurrent heartbeats.
+    if accepted > 0 and detection_state_dirty:
+        try:
+            from sqlalchemy.orm.attributes import flag_modified
+
+            agent.detection_state = pending_detection_state
+            flag_modified(agent, "detection_state")
+            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            logger.warning(
+                "detection_state_persist_failed",
+                error_type=type(exc).__name__,
+            )
+
+    if notifications_pending:
+        try:
+            await notify_new_alerts(
+                db, agent=agent, alerts=notifications_pending, hostname=agent.hostname
+            )
+            await db.commit()
+        except Exception as exc:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            logger.warning(
+                "alert_notification_commit_failed",
+                error_type=type(exc).__name__,
+            )
 
     finished = asyncio.get_event_loop().time()
     if received >= 50 or (finished - ingest_started) > 1.0:
@@ -1554,6 +1707,13 @@ async def get_agent_health(
         enforce_agent_certificate(http_request, agent)
 
     health = agent.health_data or {}
+    if not isinstance(health, dict):
+        health = {}
+
+    def _dict_field(name: str) -> Dict[str, Any]:
+        value = health.get(name)
+        return value if isinstance(value, dict) else {}
+
     return AgentHealthResponse(
         cpu_percent=health.get("cpu_percent", 0),
         memory_mb=health.get("memory_mb", 0),
@@ -1571,6 +1731,22 @@ async def get_agent_health(
         events_sent=health.get("events_sent", 0),
         events_rejected=health.get("events_rejected", 0),
         records_acknowledged=health.get("records_acknowledged", 0),
+        agent_id=health.get("agent_id") or agent.id,
+        degraded=bool(health.get("degraded")),
+        disk_usage_percent=health.get("disk_usage_percent", 0) or 0,
+        queue_bytes=health.get("queue_bytes", 0) or 0,
+        records_dropped=health.get("records_dropped", 0) or 0,
+        network_packets_sent=health.get("network_packets_sent", 0) or 0,
+        network_packets_recv=health.get("network_packets_recv", 0) or 0,
+        endpoint_uptime_seconds=health.get("endpoint_uptime_seconds"),
+        boot_time=health.get("boot_time"),
+        collectors=_dict_field("collectors"),
+        collector_capabilities=_dict_field("collector_capabilities"),
+        eventlog_channels=_dict_field("eventlog_channels"),
+        persistent_queue=_dict_field("persistent_queue"),
+        health_metrics=_dict_field("health_metrics"),
+        system=_dict_field("system"),
+        host=_dict_field("host"),
     )
 
 

@@ -2,10 +2,12 @@
 Service Telemetry Models for SentinelWatch Agent.
 """
 
-from datetime import datetime, timezone
-from typing import Optional, List
+from datetime import datetime
+from typing import List, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+from .base import TelemetryBase
 
 
 class ServiceConfigInfo(BaseModel):
@@ -55,14 +57,10 @@ class ServiceHashInfo(BaseModel):
     sha1: Optional[str] = Field(None, pattern=r"^[a-fA-F0-9]{40}$")
 
 
-class ServiceTelemetry(BaseModel):
+class ServiceTelemetry(TelemetryBase):
     """Windows service telemetry record."""
 
     model_config = ConfigDict(extra="forbid")
-
-    agent_id: str = Field(..., description="Unique agent identifier")
-    collected_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    sequence: int = Field(..., description="Monotonically increasing sequence number")
 
     # Service identification
     name: str = Field(..., min_length=1, max_length=255, description="Service name")

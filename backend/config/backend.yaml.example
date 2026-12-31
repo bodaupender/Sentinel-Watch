@@ -297,10 +297,19 @@ websocket:
 
 # Data Retention Configuration
 retention:
-  # Enable the scheduled cleanup job (also runnable: `... migrate` CLI
-  # subcommand `db-retention [--dry-run]`). A value of 0 for a *_days setting
-  # disables purging for that data type; it never means "delete everything".
-  enabled: true
+  # Review db-retention --dry-run before enabling expiration.
+  # Self-hosted deployments can use zero days to disable a category.
+  enabled: false
+  hosted: false
+  audit_deletion_approved: false
+  workflow_cleanup: false
+  # Hosted profile caps history at 3 days. Explicit storage values override its defaults.
+  # interval_seconds: 900
+  # budget_gb: 45
+  # reserve_gb: 25
+  # local_data_directory: ""  # Only for a verified loopback cluster
+  # provider_metrics_file: ""
+  # operator_ids: []
 
   # How often the background job runs, in hours (1-168)
   interval_hours: 24
@@ -311,7 +320,7 @@ retention:
   max_batches_per_run: 200
 
   # Report what would be deleted without writing
-  dry_run: false
+  dry_run: true
 
   # Process telemetry retention (days)
   process_telemetry_days: 30
@@ -332,7 +341,7 @@ retention:
   evidence_days: 365
 
   # Audit logs retention (days)
-  audit_logs_days: 2555  # 7 years
+  # audit_logs_days: 2555  # 30 proposed for hosted. No audit expiry without approval.
 
 # Feature Flags
 features:

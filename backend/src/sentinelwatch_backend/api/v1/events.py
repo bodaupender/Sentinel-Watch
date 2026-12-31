@@ -32,13 +32,16 @@ async def stream_updates(
         )
 
     token = authorization[7:]
-    async with get_session_factory()() as db:
-        user: User = await get_current_user(token, db)
-        organization: Organization = await get_current_organization(
-            selected_organization_id, user, db
-        )
-        await get_current_analyst(user, organization, db)
-        organization_id = organization.id
+    async def authorize() -> str:
+        async with get_session_factory()() as db:
+            user: User = await get_current_user(token, db)
+            organization: Organization = await get_current_organization(
+                selected_organization_id, user, db
+            )
+            await get_current_analyst(user, organization, db)
+            return organization.id
+
+    organization_id = await authorize()
 
     async def event_stream():
         queue = tenant_update_hub.subscribe(organization_id)
@@ -47,12 +50,19 @@ async def stream_updates(
             # transient update is required to bring the dashboard up to date.
             yield "event: ready\ndata: {}\n\n"
             while not await request.is_disconnected():
+                changed = True
                 try:
                     await asyncio.wait_for(queue.get(), timeout=20)
                 except asyncio.TimeoutError:
-                    yield ": keep-alive\n\n"
-                    continue
-                yield "event: invalidate\ndata: {}\n\n"
+                    changed = False
+                # Recheck token expiry and membership before emitting any further
+                # tenant signal. Never hold a connection while waiting for events.
+                try:
+                    if await authorize() != organization_id:
+                        return
+                except HTTPException:
+                    return
+                yield "event: invalidate\ndata: {}\n\n" if changed else ": keep-alive\n\n"
         finally:
             tenant_update_hub.unsubscribe(organization_id, queue)
 

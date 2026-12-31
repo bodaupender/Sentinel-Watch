@@ -1,5 +1,7 @@
 """Measure Phase 7 ingestion throughput on an isolated SQLite database.
 
+Use a new file under the temporary directory. Set SW_TEST_DATABASE_ISOLATION=1
+and pin its absolute async SQLite URL in SW_TEST_DATABASE_URL first.
 Usage (from the backend directory):
 
     python ../scripts/measure_phase7_ingestion.py <sqlite-file>
@@ -42,8 +44,13 @@ def _records(count: int, offset: int, *, invalid: bool = False) -> list[dict]:
 
 
 async def main(db_path: Path) -> int:
-    if db_path.exists():
-        db_path.unlink()
+    from sentinelwatch_backend.security.database_isolation import validate_database_target
+
+    url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+    validate_database_target(url, require_isolation=True)
+    # Reserve the new file exclusively. Never truncate an existing database.
+    with db_path.open("xb"):
+        pass
     config = BackendConfig(
         database={"url": f"sqlite+aiosqlite:///{db_path.as_posix()}"},
         server={"debug": True},
@@ -52,6 +59,7 @@ async def main(db_path: Path) -> int:
     set_config(config)
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+    validate_database_target(config.database.url, require_isolation=True)
     engine = create_async_engine(config.database.url)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

@@ -29,10 +29,13 @@ from .api.v1.enrollment_tokens import router as enrollment_tokens_router
 from .api.v1.organizations import router as organizations_router
 from .api.v1.notifications import router as notifications_router
 from .api.v1.events import router as events_router
+from .api.v1.investigations import router as investigations_router
 from .logging import get_logger, setup_logging, setup_audit_logging
 from .observability import RequestObservabilityMiddleware
 from .retention import RetentionScheduler
+from .storage import router as storage_router
 from .security.body_limit import BodySizeLimitMiddleware
+from .security.database_isolation import redact_database_url, validate_database_target
 from .security.headers import apply_security_headers, cache_control_for_path
 from .security.rate_limit import RateLimitMiddleware
 
@@ -63,10 +66,46 @@ async def _agent_liveness_loop(interval_seconds: int, threshold_seconds: int) ->
             logger.warning("agent_liveness_check_failed", error=str(exc))
 
 
+def _baseline_state_path(config):
+    """Where to persist the process-local detection baseline.
+
+    Tests/benchmarks must not pick up a developer or live baseline file, so
+    persistence is disabled in explicit test environments. Operators can set
+    SW_BACKEND_BASELINE_FILE to place the state outside the log directory.
+    """
+    import os
+    from pathlib import Path
+
+    environment = os.getenv("SW_BACKEND_ENVIRONMENT", "").strip().lower()
+    if environment in {"test", "ci", "benchmark", "acceptance", "integration"}:
+        return None
+    configured = os.getenv("SW_BACKEND_BASELINE_FILE", "").strip()
+    if configured:
+        return Path(configured)
+    log_file = getattr(getattr(config, "logging", None), "file", "") or ""
+    base = Path(log_file).expanduser().resolve().parent if log_file else Path.cwd() / "logs"
+    return base / "baseline.json"
+
+
+async def _baseline_persistence_loop(path, interval_seconds: float = 60.0):
+    """Periodically checkpoint the baseline so restarts do not re-seed hosts."""
+    from .detection_rules.baseline import get_baseline_store
+
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            await asyncio.to_thread(get_baseline_store().save, str(path))
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("baseline_state_save_failed", error_type=type(exc).__name__)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     config = get_config()
+    validate_database_target(config.database.url, operation="migration")
 
     # Setup logging
     setup_logging(config)
@@ -75,6 +114,31 @@ async def lifespan(app: FastAPI):
     started = time.monotonic()
     logger.info("application_starting", version="0.1.0")
     reset_startup_state()
+
+    # Load the behavioural baseline before accepting telemetry. Without this
+    # every backend restart re-seeded process/service/startup baselines and
+    # produced a burst of "new" findings for entities the endpoint had run for
+    # days. The store is isolated per environment (disabled under test envs).
+    baseline_path = _baseline_state_path(config)
+    baseline_task = None
+    if baseline_path is not None:
+        try:
+            from .detection_rules.baseline import get_baseline_store
+
+            loaded = await asyncio.to_thread(
+                get_baseline_store().load, str(baseline_path)
+            )
+            logger.info(
+                "baseline_state_loaded",
+                loaded=bool(loaded),
+                path=str(baseline_path),
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("baseline_state_load_failed", error_type=type(exc).__name__)
+        baseline_task = asyncio.create_task(
+            _baseline_persistence_loop(baseline_path),
+            name="sentinelwatch-baseline-persistence",
+        )
 
     # Run migrations and verify the schema. A failure is recorded in the
     # readiness state rather than raised: /health still answers (liveness) and
@@ -95,10 +159,9 @@ async def lifespan(app: FastAPI):
             recover_database_in_background(), name="sentinelwatch-database-recovery"
         )
 
-    # Retention enforcement (SW-015). The scheduler sleeps for one interval
-    # before its first run so startup work is not delayed by a purge.
+    # Start monitoring in the background. Expiration requires explicit enablement.
     retention_scheduler = None
-    if config.retention.enabled:
+    if config.retention.enabled or config.retention.budget_gb or config.retention.reserve_gb:
         retention_scheduler = RetentionScheduler(config.retention)
         await retention_scheduler.start()
 
@@ -129,14 +192,57 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         logger.info("application_stopping")
-        for task in (recovery_task, liveness_task, notification_task):
+        for task in (recovery_task, liveness_task, notification_task, baseline_task):
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+        if baseline_path is not None:
+            try:
+                from .detection_rules.baseline import get_baseline_store
+
+                await asyncio.to_thread(
+                    get_baseline_store().save, str(baseline_path)
+                )
+                logger.info("baseline_state_saved", path=str(baseline_path))
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("baseline_state_save_failed", error_type=type(exc).__name__)
         if retention_scheduler is not None:
             await retention_scheduler.stop()
         await close_database()
         logger.info("application_stopped")
+
+
+class AllowedHostMiddleware:
+    """Reject ambiguous authorities before routing, including preflight requests."""
+
+    def __init__(self, app, hosts):
+        self.app = app
+        self.hosts = frozenset(hosts)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in {"http", "websocket"}:
+            return await self.app(scope, receive, send)
+        headers = [v for k, v in scope["headers"] if k.lower() == b"host"]
+        if len(headers) == 1 and self._allowed(headers[0]):
+            return await self.app(scope, receive, send)
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        from starlette.responses import PlainTextResponse
+        await PlainTextResponse("Invalid host", status_code=400)(scope, receive, send)
+
+    def _allowed(self, raw):
+        import ipaddress
+        import re
+
+        match = re.fullmatch(rb"(?:\[([0-9A-Fa-f:]+)\]|([a-zA-Z0-9.-]+))(?::([0-9]{1,5}))?", raw)
+        if not match or (match[3] and not 1 <= int(match[3]) <= 65535):
+            return False
+        try:
+            host = str(ipaddress.IPv6Address(match[1].decode())) if match[1] else match[2].decode().lower()
+        except ValueError:
+            return False
+        return host in self.hosts
 
 
 def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
@@ -174,6 +280,17 @@ def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
         allow_methods=config.cors.allowed_methods_list,
         allow_headers=config.cors.allowed_headers_list,
     )
+
+    import os
+    from .config import ServerConfig
+
+    hosts = set(config.server.allowed_hosts.split(","))
+    external = os.getenv("RENDER_EXTERNAL_HOSTNAME")
+    if external:
+        hosts.add(ServerConfig(allowed_hosts=external).allowed_hosts)
+    if os.getenv("SW_BACKEND_ENVIRONMENT") == "test":
+        hosts.update(("test", "testserver"))
+    app.add_middleware(AllowedHostMiddleware, hosts=hosts)
 
     # Security headers middleware (WP-09 / SW-401). The header contract lives in
     # ``security.headers`` so it can be asserted without building an application.
@@ -226,6 +343,7 @@ def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
 
     # Include routers
     app.include_router(health_router)
+    app.include_router(storage_router, prefix="/api/v1")
 
     # API v1 routers
     app.include_router(auth.router, prefix="/api/v1")
@@ -240,6 +358,7 @@ def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
     app.include_router(organizations_router, prefix="/api/v1")
     app.include_router(notifications_router, prefix="/api/v1")
     app.include_router(events_router, prefix="/api/v1")
+    app.include_router(investigations_router, prefix="/api/v1")
 
     # Agent communication router (prefix is already /agent/v1 in router definition)
     app.include_router(agent_comm_router)
@@ -513,6 +632,8 @@ def retention_cli(config: BackendConfig, dry_run: bool, batch_size: Optional[int
     from .database import close_database, get_engine
     from .retention import run_retention_cleanup
 
+    dry_run = dry_run or config.retention.dry_run or not config.retention.enabled
+
     async def _run():
         get_engine()
         try:
@@ -525,7 +646,7 @@ def retention_cli(config: BackendConfig, dry_run: bool, batch_size: Optional[int
     try:
         report = asyncio.run(_run())
     except Exception as e:
-        print(f"Retention run failed: {e}", file=sys.stderr)
+        print(f"Retention run failed: {type(e).__name__}", file=sys.stderr)
         return 1
 
     for item in report.results:
@@ -567,7 +688,11 @@ def main() -> int:
     try:
         config = BackendConfig.load(args.config)
     except Exception as e:
-        print(f"Failed to load configuration: {e}", file=sys.stderr)
+        print(
+            f"Failed to load configuration ({type(e).__name__}). "
+            "Check configuration and isolated database settings.",
+            file=sys.stderr,
+        )
         return 1
 
     # Override config with CLI args
@@ -578,11 +703,17 @@ def main() -> int:
     if args.reload:
         config.server.debug = True
 
+    # Publish the selected configuration before any CLI command or uvicorn
+    # factory import. Without this, uvicorn imported create_app() with an
+    # unset global config and silently loaded the default backend.yaml,
+    # ignoring the -c/--config acceptance file.
+    set_config(config)
+
     # Validate config
     if args.validate_config:
         print("Configuration valid!")
         print(f"Server: {config.server.host}:{config.server.port}")
-        print(f"Database: {config.database.url}")
+        print(f"Database: {redact_database_url(config.database.url)}")
         print(f"Debug: {config.server.debug}")
         return 0
 

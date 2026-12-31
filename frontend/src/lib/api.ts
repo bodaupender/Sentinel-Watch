@@ -41,6 +41,7 @@ api.interceptors.response.use(
     const url = request.url ?? ''
     if (['/auth/login', '/auth/refresh', '/auth/register', '/auth/logout'].some((path) => url.includes(path))) throw error
 
+    request._retry = true
     if (refreshInProgress) {
       const token = await new Promise<string | null>((resolve, reject) => {
         waitingRequests.push({ resolve, reject })
@@ -49,7 +50,6 @@ api.interceptors.response.use(
       return api(request)
     }
 
-    request._retry = true
     refreshInProgress = true
     try {
       const { useAuthStore } = await import('@hooks/useAuthStore')

@@ -82,7 +82,7 @@ class TestHealthMetrics:
     def test_check_thresholds_memory(self):
         """Test memory threshold checking."""
         config = AgentConfig(health={"memory_threshold_mb": 500, "disk_threshold_gb": 0.0})
-        metrics = HealthMetrics(memory_mb=600.0, disk_free_gb=10.0)
+        metrics = HealthMetrics(agent_memory_mb=600.0, disk_free_gb=10.0)
 
         alerts = metrics.check_thresholds(config)
 
@@ -122,7 +122,7 @@ class TestHealthMetrics:
         collector = CollectorStatus(name="service", healthy=False, last_error="timeout")
         metrics = HealthMetrics(
             cpu_percent=60.0,
-            memory_mb=150.0,
+            agent_memory_mb=150.0,
             collectors={"service": collector},
             disk_free_gb=10.0,
         )
@@ -212,6 +212,9 @@ class TestHealthMonitor:
 
         assert monitor._batches_sent == 1
         assert monitor._events_sent == 10
+        assert monitor._last_heartbeat is None
+        assert monitor.last_transmission is not None
+        monitor.record_heartbeat()
         assert monitor._last_heartbeat is not None
 
     def test_record_batch_failed(self, monitor: HealthMonitor):

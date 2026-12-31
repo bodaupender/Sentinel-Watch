@@ -39,14 +39,32 @@ import { PageHeader } from '@components/PageHeader'
 import { AlertStatusBadge, SeverityBadge } from '@components/StatusBadge'
 import { EmptyState, ErrorState, LoadingState } from '@components/ui/states'
 import { ApiPendingState } from '@components/ApiState'
-import { isQueryPaused } from '@lib/queryState'
+import { StoragePanel } from '@components/StoragePanel'
+import { isQueryPaused, useEndpointStale } from '@lib/queryState'
 
 type TimeRange = '24h' | '7d' | '30d'
 
 interface AlertStats {
   total: number
+  unique_alerts?: number
+  total_occurrences?: number
+  unassigned_active?: number
   by_severity: Record<string, number>
   by_status: Record<string, number>
+}
+
+interface InvestigationStats {
+  total: number
+  active: number
+  new: number
+  investigating: number
+  unassigned: number
+  critical_active: number
+  resolved: number
+  suppressed: number
+  total_occurrences?: number
+  mean_time_to_resolve_hours: number | null
+  resolved_sample_size: number
 }
 
 interface AlertReport {
@@ -132,8 +150,8 @@ const rangeLabels: Record<TimeRange, string> = {
   '30d': 'Last 30 days',
 }
 
-function rangeParams(range: TimeRange): { start_time: string; end_time: string; key: string } {
-  const end = new Date()
+function rangeParams(range: TimeRange, end = new Date()): { start_time: string; end_time: string; key: string } {
+
   const hours = range === '24h' ? 24 : range === '7d' ? 24 * 7 : 24 * 30
   const start = new Date(end.getTime() - hours * 60 * 60 * 1000)
   return { start_time: start.toISOString(), end_time: end.toISOString(), key: `${start.toISOString()}|${end.toISOString()}` }
@@ -157,31 +175,36 @@ function ChartTooltip({ active, payload, label }: { active?: boolean; payload?: 
 
 export function DashboardPage() {
   const [timeRange, setTimeRange] = useState<TimeRange>('24h')
-  const range = useMemo(() => rangeParams(timeRange), [timeRange])
+  // Compute both boundaries when each fetch starts, including background refreshes.
+  const windowQuery = () => {
+    const range = rangeParams(timeRange)
+    return new URLSearchParams({ start_time: range.start_time, end_time: range.end_time }).toString()
+  }
 
   const alertStatsQuery = useQuery<AlertStats>({
     queryKey: ['dashboard', 'alert-stats', timeRange],
-    queryFn: async () => (await api.get(`/api/v1/alerts/stats/summary?start_time=${encodeURIComponent(range.start_time)}&end_time=${encodeURIComponent(range.end_time)}`)).data,
+    queryFn: async () => (await api.get(`/api/v1/alerts/stats/summary?${windowQuery()}`)).data,
     refetchInterval: 60_000,
   })
 
+  const range = rangeParams(timeRange, new Date(alertStatsQuery.dataUpdatedAt || Date.now()))
   const alertReportQuery = useQuery<AlertReport>({
     queryKey: ['dashboard', 'alert-report', timeRange],
-    queryFn: async () => (await api.get(`/api/v1/reports/alerts?start_time=${encodeURIComponent(range.start_time)}&end_time=${encodeURIComponent(range.end_time)}`)).data,
+    queryFn: async () => (await api.get(`/api/v1/reports/alerts?${windowQuery()}`)).data,
     refetchInterval: 60_000,
   })
 
   const endpointReportQuery = useQuery<EndpointReport>({
     queryKey: ['dashboard', 'endpoints'],
     queryFn: async () => (await api.get('/api/v1/reports/endpoints')).data,
-    refetchInterval: 60_000,
+    refetchInterval: 30_000,
   })
 
   const recentAlertsQuery = useQuery({
     queryKey: ['dashboard', 'recent-alerts', timeRange],
     queryFn: async () =>
       asArray<AlertRow>(
-        (await api.get(`/api/v1/alerts?limit=8&sort=created_at&order=desc&start_time=${encodeURIComponent(range.start_time)}&end_time=${encodeURIComponent(range.end_time)}`)).data,
+        (await api.get(`/api/v1/alerts?limit=8&sort=created_at&order=desc&${windowQuery()}`)).data,
       ),
     refetchInterval: 30_000,
   })
@@ -190,7 +213,7 @@ export function DashboardPage() {
     queryKey: ['dashboard', 'critical-events', timeRange],
     queryFn: async () =>
       asArray<EventRow>(
-        (await api.get(`/api/v1/telemetry/events?limit=8&sort=event_timestamp&order=desc&start_time=${encodeURIComponent(range.start_time)}&end_time=${encodeURIComponent(range.end_time)}`)).data,
+        (await api.get(`/api/v1/telemetry/events?limit=8&sort=event_timestamp&order=desc&${windowQuery()}`)).data,
       ).filter((event) => ['critical', 'error', 'warning'].includes(event.level.toLowerCase())),
     refetchInterval: 60_000,
   })
@@ -199,7 +222,7 @@ export function DashboardPage() {
     queryKey: ['dashboard', 'analyst-activity', timeRange],
     queryFn: async () =>
       asArray<AuditRow>(
-        (await api.get(`/api/v1/audit?limit=8&start_time=${encodeURIComponent(range.start_time)}&end_time=${encodeURIComponent(range.end_time)}`)).data,
+        (await api.get(`/api/v1/audit?limit=8&${windowQuery()}`)).data,
       ).filter((row) => row.actor_type === 'user'),
     refetchInterval: 60_000,
   })
@@ -228,22 +251,36 @@ export function DashboardPage() {
     refetchInterval: 60_000,
   })
 
+  // Current investigation totals come from the organization-wide aggregate, not
+  // from the current page of alerts or from the selected time window.
+  const investigationsQuery = useQuery<InvestigationStats>({
+    queryKey: ['dashboard', 'investigations'],
+    queryFn: async () => (await api.get<InvestigationStats>('/api/v1/investigations/stats')).data,
+    refetchInterval: 60_000,
+  })
+
   const dashboardPaused = [
     alertStatsQuery, alertReportQuery, endpointReportQuery, recentAlertsQuery,
     criticalEventsQuery, analystActivityQuery, processInventoryQuery, serviceInventoryQuery, rulesQuery,
+    investigationsQuery,
   ].some((query) => isQueryPaused({ data: query.data, fetchStatus: query.fetchStatus }))
   const retryDashboard = () => {
     void Promise.all([
       alertStatsQuery.refetch(), alertReportQuery.refetch(), endpointReportQuery.refetch(),
       recentAlertsQuery.refetch(), criticalEventsQuery.refetch(), analystActivityQuery.refetch(),
       processInventoryQuery.refetch(), serviceInventoryQuery.refetch(), rulesQuery.refetch(),
+      investigationsQuery.refetch(),
     ])
   }
 
   const alertsLoading = alertStatsQuery.isLoading || alertReportQuery.isLoading
   const alertStats = alertStatsQuery.data
   const alertReport = alertReportQuery.data
-  const endpointReport = endpointReportQuery.data
+  const staleEndpoints = useEndpointStale(endpointReportQuery)
+  const endpointReport = staleEndpoints ? undefined : endpointReportQuery.data
+  const investigationStats = investigationsQuery.data
+  const alertStatsUnavailable = alertStatsQuery.isError
+  const investigationStatsUnavailable = investigationsQuery.isError
 
   const severityData = useMemo(
     (): Array<{ name: string; value: number | null; color: string }> =>
@@ -260,9 +297,8 @@ export function DashboardPage() {
       (['online', 'degraded', 'offline', 'pending', 'unknown'] as const)
         .map((status): { name: string; value: number | null; color: string } => ({
           name: status,
-          value: endpointReport ? (endpointReport.by_status?.[status] ??
-            (status === 'degraded' ? endpointReport.by_status?.stale :
-              status === 'pending' ? endpointReport.by_status?.unregistered : 0) ?? 0) : null,
+          // by_status is keyed by the same derived status the backend returns.
+          value: endpointReport ? (endpointReport.by_status?.[status] ?? 0) : null,
           color: ENDPOINT_COLORS[status],
         }))
         .filter((item) => (item.value ?? 0) > 0) as Array<{ name: string; value: number; color: string }>,
@@ -294,58 +330,86 @@ export function DashboardPage() {
 
   const metrics = [
     {
-      label: 'Registered endpoints',
-      value: endpointReport?.total_endpoints ?? null,
+      label: 'Endpoint inventory',
+      value: staleEndpoints ? null : endpointReport?.total_endpoints ?? null,
       icon: Server,
       tone: 'text-sky-500',
-      detail: endpointReport
-        ? `${formatNumber(endpointReport.enrolled_endpoints ?? 0)} enrolled · ${formatNumber(endpointReport.unregistered_endpoints ?? 0)} unregistered`
-        : undefined,
+      detail: staleEndpoints
+        ? `Unavailable: ${(endpointReportQuery.error ? getApiError(endpointReportQuery.error) : 'Endpoint data is stale')}`
+        : endpointReport
+          ? `Current · ${formatNumber(endpointReport.enrolled_endpoints ?? 0)} enrolled · ${formatNumber(endpointReport.unregistered_endpoints ?? 0)} unregistered`
+          : undefined,
     },
     {
       label: 'Online endpoints',
-      value: endpointReport?.by_status?.online ?? null,
+      value: staleEndpoints || !endpointReport?.by_status ? null : endpointReport.by_status.online ?? 0,
       icon: ServerCog,
       tone: 'text-emerald-500',
-      detail: endpointReport ? `${formatNumber(endpointReport.by_status?.degraded ?? endpointReport.by_status?.stale ?? 0)} degraded · ${formatNumber(endpointReport.by_status?.offline ?? 0)} offline` : undefined,
+      detail: staleEndpoints
+        ? 'Unavailable'
+        : endpointReport
+          ? `Current · ${formatNumber(endpointReport.by_status?.degraded ?? 0)} degraded · ${formatNumber(endpointReport.by_status?.offline ?? 0)} offline · ${formatNumber(endpointReport.by_status?.pending ?? 0)} pending`
+          : undefined,
+    },
+    {
+      label: 'Investigations in progress',
+      value: investigationStatsUnavailable ? null : investigationStats?.investigating ?? null,
+      icon: ShieldCheck,
+      tone: 'text-primary',
+      detail: investigationStatsUnavailable
+        ? `Unavailable: ${getApiError(investigationsQuery.error)}`
+        : investigationStats
+          ? `${formatNumber(investigationStats.new)} new · ${formatNumber(investigationStats.active - investigationStats.unassigned)} assigned · ${formatNumber(investigationStats.unassigned)} unassigned`
+          : undefined,
+    },
+    {
+      label: 'Resolved investigations',
+      value: investigationStatsUnavailable ? null : investigationStats?.resolved ?? null,
+      icon: CheckCircle2,
+      tone: 'text-emerald-500',
+      detail: investigationStatsUnavailable
+        ? 'Unavailable'
+        : investigationStats
+          ? investigationStats.mean_time_to_resolve_hours !== null
+            ? `Historical · mean time to resolve ${investigationStats.mean_time_to_resolve_hours}h`
+            : 'Historical · no resolution time recorded yet'
+          : undefined,
     },
     {
       label: 'Critical alerts',
-      value: alertStats?.by_severity?.critical ?? null,
+      value: alertStatsUnavailable || !alertStats?.by_severity ? null : alertStats.by_severity.critical ?? 0,
       icon: Siren,
       tone: 'text-red-500',
-      detail: `in selected ${rangeLabels[timeRange].toLowerCase()}`,
+      detail: alertStatsUnavailable
+        ? 'Unavailable'
+        : `Time-windowed · ${rangeLabels[timeRange].toLowerCase()}`,
     },
     {
       label: 'High alerts',
-      value: alertStats?.by_severity?.high ?? null,
+      value: alertStatsUnavailable || !alertStats?.by_severity ? null : alertStats.by_severity.high ?? 0,
       icon: AlertTriangle,
       tone: 'text-orange-500',
-      detail: `in selected ${rangeLabels[timeRange].toLowerCase()}`,
+      detail: alertStatsUnavailable
+        ? 'Unavailable'
+        : `Time-windowed · ${rangeLabels[timeRange].toLowerCase()}`,
     },
     {
-      label: 'Medium alerts',
-      value: alertStats?.by_severity?.medium ?? null,
+      label: 'Unique alerts',
+      value: alertStatsUnavailable ? null : alertStats?.total ?? null,
       icon: ShieldAlert,
       tone: 'text-amber-500',
-      detail: `in selected ${rangeLabels[timeRange].toLowerCase()}`,
+      detail: alertStatsUnavailable
+        ? 'Unavailable'
+        : alertStats
+          ? `Time-windowed · ${formatNumber(alertStats.total_occurrences ?? alertStats.total)} correlated occurrences`
+          : undefined,
     },
     {
       label: 'Active detection rules',
-      value: rulesQuery.data?.total ?? null,
+      value: rulesQuery.isError ? null : rulesQuery.data?.total ?? null,
       icon: Activity,
       tone: 'text-primary',
       detail: rulesQuery.isError ? getApiError(rulesQuery.error) : 'Enabled custom and built-in rules',
-    },
-    {
-      label: 'Active investigations',
-      value:
-        alertStats !== undefined
-          ? (alertStats.by_status?.new ?? 0) + (alertStats.by_status?.investigating ?? 0)
-          : null,
-      icon: ShieldCheck,
-      tone: 'text-primary',
-      detail: alertStats ? `${formatNumber(alertStats.by_status?.investigating ?? 0)} in progress` : undefined,
     },
   ]
 
@@ -393,7 +457,7 @@ export function DashboardPage() {
               {new Date(range.start_time).toLocaleString()} – {new Date(range.end_time).toLocaleString()}
             </span>
             <span aria-hidden="true">·</span>
-            <span>Dashboard loaded {formatRelative(new Date())}</span>
+            <span>{alertStatsQuery.isError ? 'Alert statistics unavailable' : alertStatsQuery.dataUpdatedAt ? 'Alerts refreshed ' + formatRelative(new Date(alertStatsQuery.dataUpdatedAt)) : 'Loading alert statistics…'}</span>
           </>
         }
         actions={
@@ -413,6 +477,7 @@ export function DashboardPage() {
               size="icon"
               aria-label="Refresh dashboard"
               onClick={() => {
+                void investigationsQuery.refetch()
                 void alertStatsQuery.refetch()
                 void alertReportQuery.refetch()
                 void endpointReportQuery.refetch()
@@ -446,7 +511,7 @@ export function DashboardPage() {
         </div>
       )}
 
-      <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
+      <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {metrics.map((metric) => (
           <Card key={metric.label}>
             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
@@ -474,6 +539,13 @@ export function DashboardPage() {
           <CardContent>
             {alertReportQuery.isLoading ? (
               <LoadingState label="Loading alert activity…" className="h-[280px] py-0" />
+            ) : alertReportQuery.isError ? (
+              <ErrorState
+                title="Alert activity unavailable"
+                message={getApiError(alertReportQuery.error)}
+                onRetry={() => void alertReportQuery.refetch()}
+                className="h-[280px] py-0"
+              />
             ) : timelineData.length === 0 ? (
               <EmptyState
                 title="No alerts in this period"
@@ -509,6 +581,13 @@ export function DashboardPage() {
           <CardContent>
             {alertStatsQuery.isLoading ? (
               <LoadingState label="Loading severity…" className="h-[280px] py-0" />
+            ) : alertStatsQuery.isError ? (
+              <ErrorState
+                title="Severity distribution unavailable"
+                message={getApiError(alertStatsQuery.error)}
+                onRetry={() => void alertStatsQuery.refetch()}
+                className="h-[280px] py-0"
+              />
             ) : (alertStats?.total ?? 0) === 0 ? (
               <EmptyState title="No alerts in this period" description="Severity distribution is empty." className="h-[280px] py-0" />
             ) : (
@@ -555,8 +634,8 @@ export function DashboardPage() {
           <CardContent>
             {endpointReportQuery.isLoading ? (
               <LoadingState label="Loading endpoint health…" />
-            ) : endpointReportQuery.isError ? (
-              <ErrorState message={getApiError(endpointReportQuery.error)} onRetry={() => void endpointReportQuery.refetch()} />
+            ) : staleEndpoints ? (
+              <ErrorState message={(endpointReportQuery.error ? getApiError(endpointReportQuery.error) : 'Endpoint data is stale')} onRetry={() => void endpointReportQuery.refetch()} />
             ) : (endpointReport?.total_endpoints ?? 0) === 0 ? (
               <EmptyState icon={<Server className="h-10 w-10" />} title="No endpoints enrolled" description="Enroll a Windows endpoint to begin collecting telemetry." />
             ) : (
@@ -609,6 +688,7 @@ export function DashboardPage() {
             <p className="text-xs text-muted-foreground">
               Snapshots are only treated as current when an agent reported within the backend freshness window.
             </p>
+            <StoragePanel isAdmin compact />
           </CardContent>
         </Card>
 
@@ -766,7 +846,7 @@ export function DashboardPage() {
 
       <p className="mt-6 flex items-center gap-1.5 text-xs text-muted-foreground">
         <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-        Alert, detection and activity widgets use the selected period. Endpoint health is the current inventory snapshot and is not filtered by the period.
+        Alert, detection and activity widgets use the selected period. Endpoint health, investigation totals and storage status are current values and are not filtered by the period. User activity is filtered by the selected period where the audit API supports it.
         {isRecord(alertStats) && ` Alert statistics cover ${formatNumber(alertStats.total)} alert${alertStats.total === 1 ? '' : 's'}.`}
       </p>
     </div>
