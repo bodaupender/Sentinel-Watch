@@ -16,7 +16,6 @@ from sentinelwatch_backend.detection_rules.baseline import (
 )
 from sentinelwatch_backend.detection_rules.correlation import compute_state_update
 from sentinelwatch_backend.detection_rules.windows_path import (
-    extract_windows_executable_path,
     is_unquoted_path_with_spaces,
 )
 from sentinelwatch_backend.models import Alert, ServiceTelemetry
