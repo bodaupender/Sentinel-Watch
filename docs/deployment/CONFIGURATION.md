@@ -8,8 +8,10 @@
 > `agent/config/agent.yaml.example`. For Render and Vercel, use
 > [RENDER_VERCEL_DEPLOYMENT.md](RENDER_VERCEL_DEPLOYMENT.md). Use
 > [FINAL_DEPLOYMENT_CHECKLIST.md](FINAL_DEPLOYMENT_CHECKLIST.md) for the current
-> security checks. Live Render, Vercel and production mTLS were not executed
-> from this workspace.
+> security checks. Public checks on 26 December 2026 reached Vercel and the Render
+> readiness probe, but an authenticated live dashboard/telemetry check and production
+> mTLS deployment were not executed from this workspace. No configuration setting was
+> added for the final submission release; existing examples and defaults apply.
 
 ---
 
@@ -150,6 +152,8 @@ audit:
 | Variable | Description | Example |
 |----------|-------------|---------|
 | `SW_BACKEND_AUTH__JWT_SECRET` | **CRITICAL** - 32+ char random string | `openssl rand -hex 32` |
+| `SW_BACKEND_AUTH__JWT_ISSUER` | Issuer bound into and required on every token | `sentinelwatch-api` |
+| `SW_BACKEND_AUTH__JWT_AUDIENCE` | Audience bound into and required on every token | `sentinelwatch-api` |
 | `SW_BACKEND_DATABASE__URL` | Database connection string | `postgresql+asyncpg://user:pass@host:5432/db` |
 | `SW_BACKEND_SERVER__DEBUG` | `false` for production | `false` |
 
@@ -462,3 +466,6 @@ if __name__ == "__main__":
 ```
 
 Run with: `python scripts/validate_config.py`
+
+
+See [history, storage pressure and evidence holds](../operations/STORAGE_RETENTION.md) before enabling retention.

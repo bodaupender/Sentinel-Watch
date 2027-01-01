@@ -234,7 +234,10 @@ class EndpointIdentity:
         identity["last_registration"] = datetime.now(timezone.utc).isoformat()
         return self.save(identity)
 
-    def update_agent_token(self, agent_id: str, agent_token: str, agent_refresh_token: str = "") -> bool:
+    def update_agent_token(
+        self, agent_id: str, agent_token: str, agent_refresh_token: str = "",
+        *, deployment: str | None = None,
+    ) -> bool:
         """Persist the per-agent bearer credential using the Windows user DPAPI scope."""
         identity = self.load()
         if identity is None:
@@ -243,6 +246,8 @@ class EndpointIdentity:
         # The enrollment token is single-use and must not remain a permanent
         # agent secret after unique endpoint credentials have been issued.
         identity.pop("enrollment_token", None)
+        if deployment:
+            identity["deployment"] = deployment
         identity["agent_token"] = agent_token
         if agent_refresh_token:
             identity["agent_refresh_token"] = agent_refresh_token

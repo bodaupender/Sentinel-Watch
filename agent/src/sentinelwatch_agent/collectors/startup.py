@@ -22,6 +22,12 @@ from ..config import AgentConfig
 from ..logging import LogContext
 from ..models import StartupTelemetry, StartupSource, REGISTRY_RUN_KEYS
 from ..models.health import RetryPolicy, CollectionError
+from ..signature import (
+    executable_path_from_command,
+    get_file_signature,
+    split_executable_and_arguments,
+    verify_paths,
+)
 
 
 class StartupCollector(BaseCollector[StartupTelemetry]):
@@ -40,6 +46,31 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
         if self.config:
             return self.config.collection.startup
         return 3600  # 1 hour default
+
+    def get_capability(self) -> dict:
+        supported = os.name == "nt"
+        try:
+            import importlib.util
+
+            wmi_available = importlib.util.find_spec("wmi") is not None
+        except (ImportError, ValueError):
+            wmi_available = False
+        return {
+            "collector_name": self.name,
+            "supported": supported,
+            "available": supported,
+            "reason": (
+                None
+                if supported
+                else "Windows startup sources are only available on Windows"
+            ),
+            "sources": {
+                "registry": supported,
+                "startup_folders": supported,
+                "scheduled_tasks": supported,
+                "wmi_subscriptions": bool(supported and wmi_available),
+            },
+        }
 
     async def collect(self) -> CollectionResult[StartupTelemetry]:
         """Collect startup inventory from all sources."""
@@ -82,6 +113,27 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
             await self._detect_changes(current_entries)
             self._previous_entries = current_entries
 
+            # Enrich the completed snapshot with one signature batch. Rules use
+            # path, publisher and trust together; filename allowlists are not used.
+            records_by_path: Dict[str, List[StartupTelemetry]] = {}
+            for record in records:
+                exe_path = self._record_executable_path(record)
+                if exe_path:
+                    records_by_path.setdefault(exe_path, []).append(record)
+            if records_by_path:
+                signatures = await asyncio.to_thread(verify_paths, list(records_by_path))
+                for path, path_records in records_by_path.items():
+                    info = signatures.get(path)
+                    if info is None:
+                        continue
+                    for record in path_records:
+                        record.is_signed = info.is_signed
+                        record.signer_name = info.signer_name
+                        record.issuer_name = info.issuer_name
+                        record.is_trusted = info.is_trusted
+                        record.verification_error = info.verification_error
+                        record.signature_verified = info.signature_verified
+
         except Exception as e:
             self.logger.error(
                 "startup_collection_failed",
@@ -97,12 +149,37 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
 
         duration_ms = (time.monotonic() - start_time) * 1000
 
+        # One collection pass is one completed snapshot: every row shares the
+        # completion timestamp so the backend selects the full snapshot.
+        snapshot_at = datetime.now(timezone.utc)
+        for record in records:
+            record.collected_at = snapshot_at
+
+        # Missing optional registry keys are an expected, harmless absence.
+        # Any other error means a configured inventory source may have omitted
+        # entries (for example schtasks timing out leaves only the registry
+        # rows). Such a pass must not be advertised as a complete snapshot:
+        # the backend would seed its baseline with the partial inventory and
+        # then flag every entry from the next complete pass as new.
+        snapshot_complete = all(
+            getattr(err, "error_type", None) == "FileNotFoundError"
+            for err in errors
+        )
+
         return CollectionResult(
             records=records,
             errors=errors,
             duration_ms=duration_ms,
             record_count=len(records),
+            snapshot_complete=snapshot_complete,
         )
+
+    def _record_executable_path(self, record: StartupTelemetry) -> Optional[str]:
+        for raw_path in (record.executable_path, record.command, record.task_actions):
+            candidate = executable_path_from_command(raw_path or "")
+            if candidate and os.path.exists(candidate):
+                return candidate
+        return None
 
     async def _collect_registry_entries(
         self,
@@ -237,18 +314,20 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
             command = value
 
             if value:
-                # Handle quoted paths
-                if value.startswith('"'):
-                    end_quote = value.find('"', 1)
-                    if end_quote > 0:
-                        executable_path = value[1:end_quote]
-                        arguments = value[end_quote + 1:].strip()
+                executable_path, arguments = split_executable_and_arguments(value)
+                if not executable_path:
+                    # Handle quoted paths
+                    if value.startswith('"'):
+                        end_quote = value.find('"', 1)
+                        if end_quote > 0:
+                            executable_path = value[1:end_quote]
+                            arguments = value[end_quote + 1:].strip()
+                        else:
+                            executable_path = value
                     else:
-                        executable_path = value
-                else:
-                    parts = value.split(None, 1)
-                    executable_path = parts[0]
-                    arguments = parts[1] if len(parts) > 1 else None
+                        parts = value.split(None, 1)
+                        executable_path = parts[0]
+                        arguments = parts[1] if len(parts) > 1 else None
 
                 # Expand environment variables
                 if executable_path:
@@ -260,11 +339,9 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
             if executable_path and os.path.exists(executable_path):
                 exe_sha256, exe_md5 = await self._compute_hashes(executable_path)
 
-            # Check signature
+            # Signature is filled by the completed-snapshot enrichment pass.
             is_signed = False
             signer_name = None
-            if executable_path and os.path.exists(executable_path):
-                is_signed, signer_name = await self._check_signature(executable_path)
 
             record = StartupTelemetry(
                 agent_id=self.config.agent.id if self.config and self.config.agent.id else "unknown",
@@ -371,8 +448,6 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
 
             is_signed = False
             signer_name = None
-            if os.path.exists(executable_path):
-                is_signed, signer_name = await self._check_signature(executable_path)
 
             record = StartupTelemetry(
                 agent_id=self.config.agent.id if self.config and self.config.agent.id else "unknown",
@@ -422,7 +497,7 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=60,
             )
 
             if result.returncode != 0:
@@ -441,6 +516,13 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
 
             for row in reader:
                 try:
+                    task_name = (row.get("TaskName") or "").strip()
+                    # schtasks repeats the CSV header between sections; skip
+                    # those rows instead of storing fake tasks named TaskName.
+                    if not task_name or task_name.lower() == "taskname":
+                        continue
+                    if (row.get("Task To Run") or "").strip().lower() == "task to run":
+                        continue
                     with LogContext(task_name=row.get("TaskName", "")):
                         record = await self._create_task_record(row)
                         if record:
@@ -476,12 +558,14 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
             if not task_name:
                 return None
 
-            # Get executable path from task actions
-            executable_path = row.get("Executable", "") or row.get("Task To Run", "")
-            if executable_path:
-                executable_path = executable_path.strip('"')
-
-            arguments = row.get("Arguments", "") or None
+            # Get executable path from the combined "Task To Run" command line.
+            raw_command = (
+                row.get("Task To Run", "") or row.get("Executable", "")
+            ).strip()
+            executable_path, derived_arguments = split_executable_and_arguments(raw_command)
+            if not executable_path:
+                executable_path = raw_command.strip('"')
+            arguments = row.get("Arguments", "") or derived_arguments
 
             # Compute hashes
             exe_sha256 = None
@@ -491,8 +575,6 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
 
             is_signed = False
             signer_name = None
-            if executable_path and os.path.exists(executable_path):
-                is_signed, signer_name = await self._check_signature(executable_path)
 
             # Determine if task runs with highest privileges
             run_as_admin = row.get("Run With Highest Privileges", "").lower() == "true"
@@ -504,7 +586,7 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
                 source=StartupSource.SCHEDULED_TASK,
                 source_key=task_name,
                 name=task_name,
-                command=executable_path,
+                command=raw_command or executable_path,
                 arguments=arguments,
                 user_context=row.get("UserName", ""),
                 run_as_admin=run_as_admin,
@@ -516,7 +598,7 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
                 signer_name=signer_name,
                 enabled=row.get("Status", "").lower() == "ready",
                 task_triggers=row.get("Trigger", ""),
-                task_actions=f"{executable_path} {arguments}" if arguments else executable_path,
+                task_actions=raw_command or executable_path,
                 task_conditions=row.get("Conditions", ""),
                 task_settings=row.get("Settings", ""),
                 is_complete=True,
@@ -644,7 +726,7 @@ class StartupCollector(BaseCollector[StartupTelemetry]):
     async def _check_signature(self, file_path: str) -> Tuple[bool, Optional[str]]:
         """Check if file has a valid digital signature."""
         try:
-            # Placeholder for signature verification
-            return False, None
+            info = await asyncio.to_thread(get_file_signature, file_path)
+            return info.is_signed and info.is_trusted, info.signer_name
         except Exception:
             return False, None

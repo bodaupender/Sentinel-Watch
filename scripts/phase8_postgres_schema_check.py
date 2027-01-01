@@ -1,18 +1,4 @@
-"""PostgreSQL compatibility evidence for Phase 8.
-
-Runtime verification requires an isolated database URL:
-
-    SW_PHASE8_POSTGRES_URL=postgresql://user:password@host:5432/dbname
-
-The script never prints that URL. Without it, the script still compiles every
-ORM table for the PostgreSQL dialect and checks the constructs that differ from
-SQLite (JSONB, timezone-aware timestamps, UUID storage, enum representation,
-NULL ordering). Runtime results are reported as NOT TESTED, never inferred from
-the compile check.
-"""
-
-from __future__ import annotations
-
+"""Compile the schema and optionally check a marked, empty disposable PostgreSQL database."""
 import asyncio
 import json
 import os
@@ -53,41 +39,14 @@ def compile_schema() -> dict:
 
 
 async def runtime_check(url: str) -> dict:
-    try:
-        import asyncpg  # type: ignore
-    except ImportError:
-        return {"status": "NOT TESTED", "reason": "asyncpg is not installed"}
+    from sentinelwatch_backend.security.database_isolation import disposable_postgres_info
 
     try:
-        connection = await asyncpg.connect(url, timeout=5)
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "status": "NOT TESTED",
-            "reason": f"connection failed: {type(exc).__name__}",
-        }
-
-    try:
-        version = await connection.fetchval("SHOW server_version")
-        # Refuse to migrate anything that already looks like a real deployment.
-        existing = await connection.fetch(
-            "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
-        )
-        if existing:
-            return {
-                "status": "BLOCKED",
-                "reason": (
-                    "target database is not empty; point SW_PHASE8_POSTGRES_URL at "
-                    "an isolated empty test database"
-                ),
-                "server_version": version,
-            }
-        return {
-            "status": "READY",
-            "server_version": version,
-            "note": "empty isolated database reachable; run the migration script with this URL",
-        }
-    finally:
-        await connection.close()
+        version, count = await disposable_postgres_info(url)
+    except Exception as exc:
+        return {"status": "BLOCKED", "reason": type(exc).__name__}
+    return {"status": "BLOCKED" if count else "READY", "server_version": version,
+            "application_tables": count}
 
 
 def main() -> int:
@@ -96,16 +55,9 @@ def main() -> int:
     if url:
         result["runtime"] = asyncio.run(runtime_check(url))
     else:
-        result["runtime"] = {
-            "status": "NOT TESTED",
-            "reason": (
-                "SW_PHASE8_POSTGRES_URL is not set. A local postgres.exe listens "
-                "on 127.0.0.1:5432 but no psql client is installed and no "
-                "credential candidate connected."
-            ),
-        }
+        result["runtime"] = {"status": "NOT TESTED", "reason": "No explicit test URL"}
     print(json.dumps(result, indent=2))
-    return 0
+    return 1 if result["runtime"]["status"] == "BLOCKED" else 0
 
 
 if __name__ == "__main__":

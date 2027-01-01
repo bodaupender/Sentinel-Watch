@@ -68,7 +68,7 @@ WRITABLE_SERVICE_BINARY = DetectionRule(
     # normaliser exposes it as service_binary_writable. The previous condition
     # tested for "service_binary_permissions" in ["WRITE", "FULL"], a field and
     # value vocabulary no component produces.
-    condition="service_binary_path and service_binary_writable",
+    condition="service_binary_path and service_binary_writable and not service_trusted_os_binary",
     mitre_techniques=["T1543.003"],
     evidence_requirements=["service_binary_path", "service_binary_writable"],
     investigation_guidance="Check service binary file permissions. If writable by non-admin users, this could allow service modification by standard users.",
@@ -88,7 +88,7 @@ WRITABLE_SERVICE_DIR = DetectionRule(
     category="service",
     severity="medium",
     confidence=60.0,
-    condition="service_binary_directory and service_directory_writable",
+    condition="service_binary_directory and service_directory_writable and not service_trusted_os_binary",
     mitre_techniques=["T1543.003"],
     evidence_requirements=["service_binary_path", "service_binary_directory", "service_directory_writable"],
     investigation_guidance="Check the directory containing the service binary. If writable by non-admin users, this could allow service binary replacement.",
@@ -136,7 +136,7 @@ SUSPICIOUS_SERVICE_ACCOUNT = DetectionRule(
     # that the condition language does not support, and a pattern that matched
     # almost nothing. This version names the accounts that are expected and
     # allows the documented NT SERVICE\<name> virtual account form.
-    condition='service_account and service_account not in ["LocalSystem", "NetworkService", "LocalService", "NT AUTHORITY\\\\SYSTEM", "NT AUTHORITY\\\\LOCAL SERVICE", "NT AUTHORITY\\\\NETWORK SERVICE"] and not service_account matches regex "(?i)^nt service\\\\"',
+    condition='service_account and service_account not in ["LocalSystem", "NetworkService", "LocalService", "NT AUTHORITY\\SYSTEM", "NT AUTHORITY\\LOCAL SERVICE", "NT AUTHORITY\\NETWORK SERVICE", "NT AUTHORITY\\LOCALSERVICE", "NT AUTHORITY\\NETWORKSERVICE"] and not service_account matches regex "(?i)^nt service\\\\"',
     mitre_techniques=["T1543.003"],
     evidence_requirements=["service_account", "service_name", "service_display_name"],
     investigation_guidance="Check if the service account is expected. Service accounts should typically be a built-in account, an NT SERVICE virtual account, or a documented domain service account. A service running as a personal or local user may indicate privilege escalation or persistence.",
@@ -219,10 +219,11 @@ EXECUTABLE_IN_UNUSUAL_DIR = DetectionRule(
     category="process",
     severity="medium",
     confidence=60.0,
-    condition='process_exe matches regex "(?i)(temp|tmp|appdata|downloads|programdata|users\\\\(desktop|documents|pictures|music|videos))"',
+    condition='(process_exe_user_writable and not process_trusted_signed_non_system) or (process_exe_in_programdata and process_signature_verified and process_signature.is_signed == false)',
     mitre_techniques=["T1059", "T1204"],
-    evidence_requirements=["process_exe", "process_name", "process_cmdline", "process_pid"],
-    investigation_guidance="Executables running from user-writable directories are often malware or unauthorized software. Verify the file hash and origin.",
+    evidence_requirements=["process_exe", "process_name"],
+    evidence_context=["process_username", "parent_process_name", "parent_process_exe", "process_signature", "process_signature_verified", "process_integrity_level", "is_new_process"],
+    investigation_guidance="Executables running from user-writable directories are often malware or unauthorized software. Verify the file hash, signature publisher, account, parent process and baseline history.",
     version=1,
     enabled=True,
     false_positive_rate=0.15,
@@ -239,9 +240,10 @@ SUSPICIOUS_TEMP_EXECUTION = DetectionRule(
     category="process",
     severity="high",
     confidence=80.0,
-    condition='process_exe matches regex "(?i)(temp|tmp)\\\\" and process_name not in ["installer.exe", "setup.exe", "update.exe"]',
+    condition='process_exe_in_temp_dir and process_name not in ["installer.exe", "setup.exe", "update.exe"]',
     mitre_techniques=["T1059", "T1204"],
-    evidence_requirements=["process_exe", "process_name", "process_cmdline", "process_pid"],
+    evidence_requirements=["process_exe", "process_name"],
+    evidence_context=["process_username", "parent_process_name", "parent_process_exe", "process_signature", "process_signature_verified", "is_new_process"],
     investigation_guidance="Execution from temp directories is a common malware technique. Check the file hash, parent process, and any network connections.",
     version=1,
     enabled=True,
@@ -265,6 +267,7 @@ UNSIGNED_EXECUTABLE_ANOMALY = DetectionRule(
     condition='process_signature.is_signed == false and process_signature_verified and (process_username in ["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE"] or process_integrity_level in ["High", "System"])',
     mitre_techniques=["T1055", "T1036"],
     evidence_requirements=["process_exe", "process_signature", "process_signature_verified", "process_username", "process_integrity_level"],
+    evidence_context=["process_name", "process_cmdline", "parent_process_name", "is_new_process"],
     investigation_guidance="Unsigned executables running with high privileges are suspicious. Check the file origin, hash reputation, and parent process.",
     version=1,
     enabled=True,
@@ -302,7 +305,7 @@ SUSPICIOUS_COMMAND_LINE = DetectionRule(
     category="process",
     severity="high",
     confidence=80.0,
-    condition='process_cmdline matches regex "(?i)(-enc|--encoded|-nop|--noninteractive|bypass|-w hidden|downloadstring|invoke-expression|iex|frombase64|powershell.*-e|certutil.*-decode|regsvr32.*scrobj|rundll32.*javascript|mshta.*javascript)"',
+    condition='process_cmdline matches regex "(?i)(-enc|--encoded|--noninteractive|bypass|-w hidden|downloadstring|invoke-expression|\\biex\\b|frombase64|powershell.*-e|certutil.*-decode|regsvr32.*scrobj|rundll32.*javascript|mshta.*javascript)"',
     mitre_techniques=["T1059.001", "T1027", "T1218"],
     evidence_requirements=["process_cmdline", "process_name", "process_pid", "process_username"],
     investigation_guidance="These command line patterns are commonly used in obfuscated payloads and living-off-the-land attacks. Review the full command line and parent process.",
@@ -327,10 +330,11 @@ PROCESS_BASELINE_DEVIATION = DetectionRule(
     # service account, when its path is a user-writable staging location, or when
     # a script host / Office parent launched it. Legitimate binaries in
     # Windows\System32 under SYSTEM are not flagged just because they are new.
-    condition='process_name in ["svchost.exe", "lsass.exe", "csrss.exe", "wininit.exe", "services.exe", "smss.exe", "winlogon.exe"] and ((process_username != "SYSTEM" and process_username != "LOCAL SERVICE" and process_username != "NETWORK SERVICE" and process_username != "NT AUTHORITY\\SYSTEM" and process_username != "NT AUTHORITY\\LOCAL SERVICE" and process_username != "NT AUTHORITY\\NETWORK SERVICE") or (process_exe matches regex "(?i)(\\\\temp\\\\|\\\\appdata\\\\|\\\\users\\\\public\\\\|\\\\downloads\\\\|\\\\programdata\\\\|\\\\recycler\\\\)") or (parent_process_name in ["powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe", "excel.exe", "winword.exe", "outlook.exe"]))',
+    condition='process_name in ["svchost.exe", "lsass.exe", "csrss.exe", "wininit.exe", "services.exe", "smss.exe", "winlogon.exe", "smartscreen.exe", "mousocoreworker.exe"] and (process_system_path_mismatch or (not process_trusted_os_binary and ((process_username != "SYSTEM" and process_username != "LOCAL SERVICE" and process_username != "NETWORK SERVICE" and process_username != "NT AUTHORITY\\SYSTEM" and process_username != "NT AUTHORITY\\LOCAL SERVICE" and process_username != "NT AUTHORITY\\NETWORK SERVICE") or (process_exe matches regex "(?i)(\\\\temp\\\\|\\\\appdata\\\\|\\\\users\\\\public\\\\|\\\\downloads\\\\|\\\\programdata\\\\|\\\\recycler\\\\)"))) or (parent_process_name in ["powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe", "excel.exe", "winword.exe", "outlook.exe"]))',
     mitre_techniques=["T1059", "T1053"],
-    evidence_requirements=["process_name", "process_username", "process_exe", "is_new_process"],
-    investigation_guidance="A system process name running outside SYSTEM or a built-in service account, from a user-writable path, or under a script or Office parent may indicate name masquerading or account compromise. Verify the executable path, account and parent process.",
+    evidence_requirements=["process_name", "process_username", "process_exe"],
+    evidence_context=["process_signature", "process_signature_verified", "parent_process_name", "parent_process_exe", "process_cmdline"],
+    investigation_guidance="A system process name running outside SYSTEM or a built-in service account, from a user-writable path, or under a script or Office parent may indicate name masquerading or account compromise. Verify the executable path, signature publisher, account and parent process.",
     version=1,
     enabled=True,
     false_positive_rate=0.25,
@@ -350,10 +354,11 @@ UNEXPECTED_PROCESS_EXECUTION = DetectionRule(
     # The previous condition was a hard-coded allowlist of ten Windows binaries,
     # not a baseline: every other process on the host matched. is_new_process is
     # produced by the baseline store from previously observed executions.
-    condition="is_new_process",
+    condition="is_new_process and not process_trusted_os_binary",
     mitre_techniques=["T1059"],
     evidence_requirements=["process_name", "process_exe", "process_cmdline", "process_username", "process_pid", "is_new_process"],
-    investigation_guidance="A process not previously observed on this endpoint may be unauthorised software or lateral movement. Verify the executable hash and origin.",
+    evidence_context=["process_signature", "process_signature_verified", "parent_process_name", "parent_process_exe", "process_exe_user_writable", "process_exe_in_programdata"],
+    investigation_guidance="A process not previously observed on this endpoint may be unauthorised software or lateral movement. Verify the executable hash, signature publisher, parent process and origin.",
     version=1,
     enabled=True,
     false_positive_rate=0.35,
@@ -373,10 +378,11 @@ STARTUP_UNEXPECTED_ENTRY = DetectionRule(
     # Values match the agent's StartupSource enum (startup_folder_user /
     # startup_folder_common, not the previously used "startup_folder"), and the
     # five-product allowlist is replaced by the observed baseline.
-    condition='startup_source in ["registry_run", "registry_runonce", "startup_folder_user", "startup_folder_common"] and is_new_startup_entry',
+    condition='startup_source in ["registry_run", "registry_runonce", "startup_folder_user", "startup_folder_common"] and is_new_startup_entry and not startup_trusted_os_binary',
     mitre_techniques=["T1547.001", "T1053.005"],
     evidence_requirements=["startup_source", "startup_name", "startup_command", "startup_user_context", "is_new_startup_entry"],
-    investigation_guidance="Review the new startup entry. Check the executable path, command line, and whether it matches legitimate software. Persistence mechanisms are commonly added to startup locations.",
+    evidence_context=["startup_executable_path", "startup_signer_name", "startup_signature", "startup_signature_verified", "startup_trusted_signature", "startup_path_windows", "startup_path_user_writable", "startup_path_in_programdata", "startup_trusted_os_binary", "startup_registry_key_path", "startup_run_as_admin", "task_actions", "task_triggers"],
+    investigation_guidance="Review the new startup entry. Check the executable path, signature publisher, command line, account context and persistence location before confirming it is legitimate.",
     version=1,
     enabled=True,
     false_positive_rate=0.15,
@@ -395,10 +401,11 @@ STARTUP_NEW_ENTRY = DetectionRule(
     # from the remaining high-risk locations (for example scheduled tasks,
     # services and Winlogon keys) so one startup item does not create two
     # overlapping alerts.
-    condition='is_new_startup_entry and startup_source not in ["registry_run", "registry_runonce", "startup_folder_user", "startup_folder_common"]',
+    condition='is_new_startup_entry and startup_source not in ["registry_run", "registry_runonce", "startup_folder_user", "startup_folder_common"] and not startup_trusted_os_binary',
     mitre_techniques=["T1547.001", "T1053.005"],
     evidence_requirements=["startup_source", "startup_name", "startup_command", "startup_user_context", "is_new_startup_entry"],
-    investigation_guidance="Review the new startup entry. Verify it corresponds to a recent legitimate software installation or update.",
+    evidence_context=["startup_executable_path", "startup_signer_name", "startup_signature", "startup_signature_verified", "startup_trusted_signature", "startup_path_windows", "startup_path_user_writable", "startup_path_in_programdata", "startup_trusted_os_binary", "task_actions", "task_triggers", "task_conditions", "startup_run_as_admin"],
+    investigation_guidance="Review the new startup entry. Verify the executable path, publisher, signature, account and persistence mechanism (scheduled task, WMI or Winlogon) and whether it matches an approved change.",
     version=1,
     enabled=True,
     false_positive_rate=0.20,
@@ -413,10 +420,11 @@ STARTUP_PATH_ANOMALY = DetectionRule(
     category="startup",
     severity="medium",
     confidence=65.0,
-    condition='startup_executable_path matches regex "(?i)(temp|tmp|appdata|downloads|programdata|recycle)"',
+    condition='(startup_path_user_writable and not startup_trusted_signature and startup_source not in ["startup_folder_user", "startup_folder_common"]) or (startup_path_in_programdata and startup_signature_unsigned_verified)',
     mitre_techniques=["T1547.001", "T1053.005"],
     evidence_requirements=["startup_executable_path", "startup_command", "startup_source"],
-    investigation_guidance="Startup entries pointing to temporary or user-writable directories are highly suspicious. Verify the executable and its origin.",
+    evidence_context=["startup_name", "startup_user_context", "startup_signer_name", "startup_signature", "startup_signature_verified", "startup_path_windows", "startup_path_user_writable", "startup_path_in_programdata", "task_actions", "task_triggers"],
+    investigation_guidance="Startup entries pointing to temporary or user-writable directories are highly suspicious. Verify the executable path, signature publisher, account and origin.",
     version=1,
     enabled=True,
     false_positive_rate=0.10,
@@ -427,17 +435,19 @@ STARTUP_PATH_ANOMALY = DetectionRule(
 STARTUP_BASELINE_DEVIATION = DetectionRule(
     rule_id="ST-004",
     rule_name="Startup Baseline Deviation",
-    description="Detects a startup inventory that has grown significantly beyond the endpoint baseline",
+    description="Detects startup inventory growth accompanied by a new entry with weak trust, a user-writable path or a high-risk persistence source",
     category="startup",
     severity="medium",
     confidence=55.0,
-    # A fixed "startup_entry_count > 50" threshold is a global constant, not a
-    # deviation from this host. inventory_growth_ratio compares the observed
-    # inventory against the baseline snapshot size for the same endpoint.
-    condition="inventory_growth_ratio > 1.5",
+    # Growth alone is normal on Windows (updates add tasks and services). The
+    # alert requires a concrete new entry with suspicious evidence: user-writable
+    # path, a verified unsigned binary, or a high-risk persistence mechanism.
+    # Trusted signed OS binaries in Windows are not flagged by filename.
+    condition='inventory_growth_ratio > 1.5 and is_new_startup_entry and (startup_signature_unsigned_verified or (startup_path_user_writable and not startup_trusted_signature and startup_source not in ["startup_folder_user", "startup_folder_common"]) or startup_source in ["wmi_subscription", "image_hijack", "appinit_dll"])',
     mitre_techniques=["T1547", "T1053"],
     evidence_requirements=["observed_entity_count", "baseline_size", "inventory_growth_ratio"],
-    investigation_guidance="Significant increases in startup entries or new persistence mechanisms may indicate systematic compromise.",
+    evidence_context=["startup_source", "startup_name", "startup_command", "startup_executable_path", "startup_user_context", "is_new_startup_entry", "startup_signer_name", "startup_signature", "startup_signature_verified", "startup_signature_unsigned_verified", "startup_trusted_signature", "startup_path_user_writable", "startup_path_windows", "startup_path_in_programdata", "startup_trusted_os_binary", "task_actions", "task_triggers"],
+    investigation_guidance="Review the new startup entries responsible for the inventory growth. Check executable path, publisher, signature, account, parent process and persistence mechanism before treating the growth as compromise.",
     version=1,
     enabled=True,
     false_positive_rate=0.15,
@@ -456,10 +466,11 @@ SUSPICIOUS_SCHEDULED_TASK = DetectionRule(
     # example "C:\\Windows\\System32\\powershell.exe -enc ..."). The previous
     # condition read task_action_executable and task_trigger_type, which are not
     # part of any model and were discarded at ingestion.
-    condition='startup_source == "scheduled_task" and task_actions matches regex "(?i)(powershell|cmd|wscript|cscript|mshta|regsvr32|rundll32)"',
+    condition='startup_source == "scheduled_task" and task_action_lolbin and not (startup_trusted_os_binary and task_managed_by_windows)',
     mitre_techniques=["T1053.005"],
     evidence_requirements=["startup_name", "startup_command", "task_actions", "startup_source"],
-    investigation_guidance="Scheduled tasks running script interpreters or system utilities are commonly used for malware persistence. Review the task action, its trigger and the executing account.",
+    evidence_context=["startup_executable_path", "startup_user_context", "startup_signer_name", "startup_signature", "startup_signature_verified", "task_triggers", "startup_run_as_admin", "startup_path_user_writable"],
+    investigation_guidance="Scheduled tasks running script interpreters or system utilities are commonly used for malware persistence. Review the task action, trigger, executing account, signature publisher and path.",
     version=1,
     enabled=True,
     false_positive_rate=0.20,
@@ -479,7 +490,8 @@ UNUSUAL_AUTO_START_SERVICE = DetectionRule(
     condition='service_start_type == "auto" and is_new_service',
     mitre_techniques=["T1543.003"],
     evidence_requirements=["service_name", "service_display_name", "service_start_type", "service_binary_path", "is_new_service"],
-    investigation_guidance="Auto-start services that are not part of the observed baseline may indicate persistence. Verify the service purpose and binary.",
+    evidence_context=["service_account", "service_binary_directory"],
+    investigation_guidance="Auto-start services that are not part of the observed baseline may indicate persistence. Verify the service purpose, binary path, signature publisher and account.",
     version=1,
     enabled=True,
     false_positive_rate=0.15,
@@ -548,7 +560,7 @@ SYSTEM_PARENT_SCRIPT_SHELL = DetectionRule(
         '"mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe"]'
     ),
     mitre_techniques=["T1059.001", "T1059.003", "T1218"],
-    evidence_requirements=["parent_process_name", "process_name", "process_cmdline", "process_exe", "process_pid", "process_username"],
+    evidence_requirements=["parent_process_name", "process_name"],
     investigation_guidance="Service or system processes normally start executables, not interactive shells or script hosts. Inspect the parent process, service identity and full command line.",
     version=1,
     enabled=True,
@@ -682,6 +694,30 @@ ADMIN_RECONNAISSANCE = DetectionRule(
 )
 
 # All rules grouped for easy loading
+# These fields are derived by the backend, never accepted as rule verdicts from agents.
+STATE_RULES = [
+    DetectionRule(
+        rule_id=rid, rule_name=name, category=source, description=name, severity=severity,
+        confidence=confidence, condition=condition, evidence_requirements=[field],
+        duplicate_window_seconds=window, false_positive_justification=reason,
+        investigation_guidance="Compare the endpoint, approved change history and original evidence.",
+    )
+    for rid, name, source, severity, confidence, condition, field, window, reason in (
+        ("ST-007", "Startup inventory change", "startup", "medium", 75,
+         'inventory_change in ["startup_added", "startup_modified", "startup_removed"]',
+         "startup_name", 21600, "Authorized installation, update or removal"),
+        ("SV-006", "Service configuration changed", "service", "medium", 80,
+         'inventory_change == "service_modified"', "service_name", 14400, "Planned service maintenance"),
+        ("SV-007", "Service executable in a writable location", "service", "medium", 65,
+         "service_image_risky", "service_binary_path", 14400, "Per-user software installation"),
+        ("EV-001", "Repeated failed authentication", "eventlog", "medium", 70,
+         "failed_auth_burst", "event_log_event_id", 900, "Stale saved credentials"),
+        ("EV-002", "Audit log cleared", "eventlog", "high", 90,
+         'event_log_event_id == 1102 and event_log_source == "Security"', "event_log_event_id", 3600, "Authorized audit maintenance"),
+    )
+]
+
+
 ALL_SERVICE_RULES = [
     UNQUOTED_SERVICE_PATH,
     WRITABLE_SERVICE_BINARY,
@@ -723,4 +759,4 @@ ALL_CORRELATION_RULES = [
     CORRELATION_LOGON_PROCESS,
 ]
 
-ALL_RULES = ALL_SERVICE_RULES + ALL_PROCESS_RULES + ALL_STARTUP_RULES + ALL_CORRELATION_RULES
+ALL_RULES = ALL_SERVICE_RULES + ALL_PROCESS_RULES + ALL_STARTUP_RULES + ALL_CORRELATION_RULES + STATE_RULES

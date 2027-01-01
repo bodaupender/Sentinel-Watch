@@ -11,14 +11,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import db_init
+from .api.deps import get_current_user
 from .config import BackendConfig, get_config
 from .database import get_db, get_db_session
 from .logging import get_logger
+from .models import User
 from .security.redaction import redact_text
 
 
@@ -402,6 +404,40 @@ async def readiness_check() -> dict[str, Any]:
         )
 
     return response
+
+
+@router.get("/api/v1/system/status")
+async def system_status(
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    _current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Minimal authenticated status for the dashboard header.
+
+    Public ``/health`` answers availability. This endpoint adds only the
+    coarse database state needed to tell healthy from degraded. Detailed
+    infrastructure probes remain on the local-only diagnostic endpoints.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    timestamp = datetime.now(timezone.utc).isoformat()
+    startup = db_init.get_startup_state()
+    if not startup.get("ready"):
+        return {"status": "starting", "database": "starting", "timestamp": timestamp}
+
+    checker = get_health_checker()
+    database_ready = False
+    try:
+        async with asyncio.timeout(_READINESS_TIMEOUT_SECONDS):
+            connectivity = await checker.check_database(db)
+            database_ready = connectivity.healthy
+    except Exception as exc:
+        logger.warning("system_status_database_check_failed", error=redact_text(str(exc)))
+
+    return {
+        "status": "healthy" if database_ready else "degraded",
+        "database": "ready" if database_ready else "unavailable",
+        "timestamp": timestamp,
+    }
 
 
 @router.get("/health/detailed")

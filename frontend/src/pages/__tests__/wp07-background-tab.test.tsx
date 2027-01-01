@@ -258,7 +258,10 @@ const endpointReportPayload = {
 }
 
 function dashboardApi(url: string) {
-  if (url.startsWith('/api/v1/alerts/stats/summary')) return { total: 2, by_severity: { high: 2 }, by_status: { new: 2 } }
+  if (url.startsWith('/api/v1/alerts/stats/summary')) return { total: 2, unique_alerts: 2, total_occurrences: 2, unassigned_active: 2, by_severity: { high: 2 }, by_status: { new: 2 } }
+  if (url.startsWith('/api/v1/investigations/stats')) return { total: 2, active: 2, new: 2, investigating: 0, unassigned: 2, critical_active: 0, resolved: 0, suppressed: 0, mean_time_to_resolve_hours: null, resolved_sample_size: 0 }
+  if (url.startsWith('/api/v1/storage/policy')) return { hosted: true, scheduled: true, dry_run: false, days: { process_days: 3 }, audit_deletion: false }
+  if (url.startsWith('/api/v1/storage/status')) return { state: 'normal', bytes_and_counters: { database: 1048576 }, budget_gb: 45, reserve_gb: 25 }
   if (url.startsWith('/api/v1/telemetry/processes')) return processesPayload
   if (url.startsWith('/api/v1/telemetry/services')) return { ...processesPayload, data: [], total: 0 }
   if (url.startsWith('/api/v1/reports/endpoints')) return endpointReportPayload

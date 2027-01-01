@@ -16,7 +16,6 @@ import json
 import os
 import secrets
 from phase8_test_mail import test_code
-import signal
 import socket
 import subprocess
 import sys
@@ -46,7 +45,8 @@ def free_port() -> int:
 
 
 def backend_environment(workdir: Path, port: int) -> dict:
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("SW_", "PG", "SENTINELWATCH_", "DATABASE_URL"))}
     env.update(
         {
             "PYTHONPATH": os.pathsep.join([str(BACKEND / "src"), str(ROOT / "scripts")]),
@@ -67,6 +67,8 @@ def backend_environment(workdir: Path, port: int) -> dict:
             "SW_BACKEND_RETENTION__ENABLED": "false",
         }
     )
+    env["SW_TEST_DATABASE_ISOLATION"] = "1"
+    env["SW_TEST_DATABASE_URL"] = env["SW_BACKEND_DATABASE__URL"]
     return env
 
 

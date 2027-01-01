@@ -51,7 +51,8 @@ class _Session:
         self._statuses = list(statuses or [200])
         self._text = text
 
-    def request(self, method, url, json=None, data=None, headers=None):
+    def request(self, method, url, json=None, data=None, headers=None, allow_redirects=True):
+        assert allow_redirects is False
         self.calls.append(
             {
                 "method": method,

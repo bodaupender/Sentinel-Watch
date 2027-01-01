@@ -43,15 +43,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 __all__ = [
     "BaselineBatchResult",
     "BaselineStore",
+    "canonical_service_name",
     "get_baseline_store",
     "reset_baseline_store",
     "process_entity_key",
@@ -90,10 +93,43 @@ def process_entity_key(telemetry: Dict[str, object]) -> Optional[str]:
     return "|".join((_norm(name), _norm_path(exe) if exe else "", _norm(user) if user else ""))
 
 
-def service_entity_key(telemetry: Dict[str, object]) -> Optional[str]:
-    """Identity of a service: the service name is unique per host."""
+_PER_USER_SERVICE_SUFFIX = re.compile(r"_[0-9a-f]{4,8}$", re.IGNORECASE)
 
-    name = telemetry.get("service_name") or telemetry.get("name")
+
+def canonical_service_name(name: object) -> str:
+    """Return the stable service template name.
+
+    Windows creates per-session instances of user services with a ``_<hex>``
+    suffix (for example ``OneSyncSvc_e1924``). Each logon session gets a new
+    suffix, so using the raw name makes every reboot look like a batch of
+    newly installed services (SV-004/ST-006 noise). The suffix is stripped
+    only when the remaining base name is non-empty; a genuinely new base
+    service is still new to the baseline.
+    """
+
+    value = str(name or "").strip()
+    if not value:
+        return ""
+    match = _PER_USER_SERVICE_SUFFIX.search(value)
+    if (
+        match
+        and any(char.isdigit() for char in match.group(0))
+        and any(char in "abcdefABCDEF" for char in match.group(0))
+    ):
+        base = value[: match.start()].strip()
+        if base:
+            return base
+    return value
+
+
+def service_entity_key(telemetry: Dict[str, object]) -> Optional[str]:
+    """Identity of a service: the service template name is unique per host."""
+
+    name = (
+        telemetry.get("service_base_name")
+        or telemetry.get("service_name")
+        or telemetry.get("name")
+    )
     if not name:
         return None
     return _norm(name)
@@ -130,9 +166,40 @@ class _Bucket:
     entities: Dict[str, float] = field(default_factory=dict)
     # Count of distinct entities in the baseline-defining snapshot.
     baseline_size: int = 0
+    # In-progress seed snapshot received in more than one HTTP batch.
+    seed_time: Optional[str] = None
+    seed_size: int = 0
+    seed_slots: Set[int] = field(default_factory=set)
 
     def touch(self, key: str, now: float) -> None:
         self.entities[key] = now
+
+
+def _snapshot_moment(value: object) -> Optional[float]:
+    """Parse a snapshot timestamp for ordering; ``None`` when unparseable."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        moment = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return moment.timestamp()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.timestamp()
+    except ValueError:
+        try:
+            return float(text)
+        except ValueError:
+            return None
+
+
+_MAX_SNAPSHOT_ENTITIES = 100_000
 
 
 @dataclass
@@ -179,12 +246,26 @@ class BaselineStore:
         agent_id: Optional[str],
         source: str,
         keys: Sequence[Optional[str]],
+        *,
+        snapshot_time: Optional[object] = None,
+        snapshot_size: Optional[int] = None,
+        snapshot_slots: Optional[Sequence[Optional[int]]] = None,
     ) -> BaselineBatchResult:
         """Record one snapshot's entity keys and report which are new.
 
         *keys* is the ordered list of entity identities in the batch. Empty or
         ``None`` keys are ignored: they carry no identity and must not create
         baseline entries.
+
+        Agents split a full inventory snapshot into several HTTP batches of at
+        most 100 records. When the caller supplies the snapshot envelope
+        (``snapshot_time``, ``snapshot_size`` and the per-record
+        ``snapshot_slots``), an unseeded bucket remains in seed mode until every
+        slot of that snapshot has been observed. Without this, the first
+        chunk marked the bucket seeded and every entity in the remaining
+        chunks looked new, producing PR-010/SV-004/ST-006 alert storms on a
+        fresh backend. Calls without envelope metadata keep the original
+        single-batch seed behaviour.
         """
 
         agent = agent_id or "unknown"
@@ -192,6 +273,22 @@ class BaselineStore:
         for key in keys:
             if key and key not in unique:
                 unique.append(key)
+
+        stamp = None
+        snapshot_valid = False
+        if (
+            snapshot_time is not None
+            and type(snapshot_size) is int
+            and 1 <= snapshot_size <= _MAX_SNAPSHOT_ENTITIES
+            and snapshot_slots is not None
+            and len(snapshot_slots) == len(keys)
+            and all(
+                type(slot) is int and 0 <= slot < snapshot_size
+                for slot in snapshot_slots
+            )
+        ):
+            stamp = snapshot_time.isoformat() if isinstance(snapshot_time, datetime) else str(snapshot_time).strip()
+            snapshot_valid = bool(stamp)
 
         now = time.time()
         with self._lock:
@@ -203,6 +300,76 @@ class BaselineStore:
             bucket.observed_at = now
 
             if not bucket.seeded:
+                if snapshot_valid:
+                    incoming_moment = _snapshot_moment(stamp)
+                    if bucket.seed_time is not None:
+                        pending_moment = _snapshot_moment(bucket.seed_time)
+                        same_snapshot = (
+                            stamp == bucket.seed_time
+                            or (
+                                incoming_moment is not None
+                                and pending_moment is not None
+                                and incoming_moment == pending_moment
+                            )
+                        ) and bucket.seed_size == snapshot_size
+                        if not same_snapshot:
+                            if (
+                                incoming_moment is not None
+                                and pending_moment is not None
+                                and incoming_moment < pending_moment
+                            ):
+                                # A late retry chunk from an older snapshot must
+                                # not disturb the newer seed or report entities
+                                # as new.
+                                return BaselineBatchResult(
+                                    new_keys=set(),
+                                    seeded_now=True,
+                                    observed_keys=set(unique),
+                                    baseline_size=bucket.baseline_size,
+                                )
+                            bucket.entities.clear()
+                            bucket.seed_slots.clear()
+                            bucket.seed_time = stamp
+                            bucket.seed_size = snapshot_size
+                            bucket.baseline_size = 0
+                    else:
+                        bucket.entities.clear()
+                        bucket.seed_slots.clear()
+                        bucket.seed_time = stamp
+                        bucket.seed_size = snapshot_size
+                        bucket.baseline_size = 0
+
+                    for key in unique:
+                        bucket.touch(key, now)
+                    for slot in snapshot_slots or ():
+                        bucket.seed_slots.add(int(slot))
+                    bucket.baseline_size = len(bucket.entities)
+                    if len(bucket.seed_slots) >= bucket.seed_size:
+                        bucket.seeded = True
+                        bucket.seed_time = None
+                        bucket.seed_size = 0
+                        bucket.seed_slots.clear()
+                    return BaselineBatchResult(
+                        new_keys=set(),
+                        seeded_now=True,
+                        observed_keys=set(unique),
+                        baseline_size=bucket.baseline_size,
+                    )
+
+                if bucket.seed_time is not None:
+                    # Legacy/un-enveloped batch arrived while a multipart seed
+                    # is in progress: observe it silently and keep waiting for
+                    # the remaining snapshot slots.
+                    for key in unique:
+                        bucket.touch(key, now)
+                    bucket.baseline_size = len(bucket.entities)
+                    return BaselineBatchResult(
+                        new_keys=set(),
+                        seeded_now=True,
+                        observed_keys=set(unique),
+                        baseline_size=bucket.baseline_size,
+                    )
+
                 for key in unique:
                     bucket.touch(key, now)
                 bucket.baseline_size = len(bucket.entities)
@@ -292,6 +459,9 @@ class BaselineStore:
                         "seeded": bucket.seeded,
                         "observed_at": bucket.observed_at,
                         "baseline_size": bucket.baseline_size,
+                        "seed_time": bucket.seed_time,
+                        "seed_size": bucket.seed_size,
+                        "seed_slots": sorted(bucket.seed_slots),
                         "entities": dict(bucket.entities),
                     }
                     for (agent, source), bucket in self._buckets.items()
@@ -311,10 +481,26 @@ class BaselineStore:
                 entities = payload.get("entities") or {}
                 if not isinstance(entities, dict):
                     continue
+                seed_slots = set()
+                raw_slots = payload.get("seed_slots") or []
+                if isinstance(raw_slots, list):
+                    for slot in raw_slots:
+                        if type(slot) is int:
+                            seed_slots.add(slot)
+                seed_size = payload.get("seed_size") or 0
+                if type(seed_size) is not int:
+                    seed_size = 0
+                seed_time = payload.get("seed_time")
+                if seed_time is not None:
+                    seed_time = str(seed_time)
+                seeded = bool(payload.get("seeded", False))
                 bucket = _Bucket(
-                    seeded=bool(payload.get("seeded", False)),
+                    seeded=seeded,
                     observed_at=float(payload.get("observed_at") or 0.0),
                     baseline_size=int(payload.get("baseline_size") or 0),
+                    seed_time=None if seeded else seed_time,
+                    seed_size=0 if seeded else seed_size,
+                    seed_slots=set() if seeded else seed_slots,
                 )
                 for key, seen in entities.items():
                     try:

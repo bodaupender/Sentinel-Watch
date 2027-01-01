@@ -58,6 +58,7 @@ propagates that error rather than swallowing it.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - resolved by type checkers only
@@ -411,6 +412,55 @@ class _Parser:
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=1024)
+def _parse_condition_cached(condition: str) -> Any:
+    """Parse a condition expression once and share its immutable AST.
+
+    Rules are evaluated for every telemetry record, but conditions are static
+    (built-in rules are module constants and database rules are loaded per
+    batch). Re-tokenising and re-parsing the same expression for every record
+    and every rule was the dominant CPU cost during ingestion bursts.
+    """
+
+    return _Parser(_tokenize(condition), condition).parse()
+
+
+@lru_cache(maxsize=1024)
+def _compile_regex_cached(pattern: str) -> "re.Pattern[str]":
+    try:
+        # No implicit re.IGNORECASE: a rule that wants case folding says so
+        # with an inline (?i) flag. Forcing it globally silently disabled
+        # case-sensitive patterns authored on purpose.
+        return re.compile(pattern)
+    except re.error as exc:
+        raise ConditionEvaluationError(
+            f"Invalid regular expression {pattern!r}: {exc}"
+        ) from exc
+
+
+@lru_cache(maxsize=2048)
+def _field_names_cached(condition: str) -> Tuple[str, ...]:
+    if not condition or not condition.strip():
+        return ()
+    try:
+        tokens = _tokenize(condition)
+    except ConditionEvaluationError:
+        return ()
+
+    names: List[str] = []
+    for token in tokens:
+        if token.kind != "ident":
+            continue
+        lowered = token.value.lower()
+        if lowered in _KEYWORDS:
+            continue
+        # ``matches`` / ``regex`` already filtered as keywords; anything else is
+        # a field reference.
+        if token.value not in names:
+            names.append(token.value)
+    return tuple(names)
+
+
 class ConditionEvaluator:
     """Evaluates CEL-like condition expressions against telemetry data."""
 
@@ -441,7 +491,7 @@ class ConditionEvaluator:
     def parse(self, condition: str) -> Any:
         """Tokenise and parse *condition*, returning its AST."""
 
-        return _Parser(_tokenize(condition), condition).parse()
+        return _parse_condition_cached(condition)
 
     def validate(self, condition: str) -> None:
         """Raise :class:`ConditionEvaluationError` if *condition* is invalid.
@@ -452,18 +502,13 @@ class ConditionEvaluator:
         """
 
         for pattern in self._collect_regex_patterns(condition):
-            try:
-                re.compile(pattern)
-            except re.error as exc:
-                raise ConditionEvaluationError(
-                    f"Invalid regular expression {pattern!r}: {exc}"
-                ) from exc
+            _compile_regex_cached(pattern)
         self.parse(condition or "")
 
     def fields(self, condition: str) -> List[str]:
         """Return the telemetry field names referenced by *condition*."""
 
-        return sorted(set(_FieldCollector(_tokenize(condition)).collect()))
+        return sorted(set(_field_names_cached(condition)))
 
     # -- internals -------------------------------------------------------
     def _collect_regex_patterns(self, condition: str) -> List[str]:
@@ -478,15 +523,7 @@ class ConditionEvaluator:
         cached = self._regex_cache.get(pattern)
         if cached is not None:
             return cached
-        try:
-            # No implicit re.IGNORECASE: a rule that wants case folding says so
-            # with an inline (?i) flag. Forcing it globally silently disabled
-            # case-sensitive patterns authored on purpose.
-            compiled = re.compile(pattern)
-        except re.error as exc:
-            raise ConditionEvaluationError(
-                f"Invalid regular expression {pattern!r}: {exc}"
-            ) from exc
+        compiled = _compile_regex_cached(pattern)
         self._regex_cache[pattern] = compiled
         return compiled
 
@@ -673,28 +710,7 @@ def extract_field_names(condition: str) -> List[str]:
     the fields worth recording with the alert.
     """
 
-    if not condition or not condition.strip():
-        return []
-    try:
-        tokens = _tokenize(condition)
-    except ConditionEvaluationError:
-        return []
-
-    names: List[str] = []
-    for token in tokens:
-        if token.kind != "ident":
-            continue
-        lowered = token.value.lower()
-        if lowered in _KEYWORDS:
-            continue
-        # ``matches`` / ``regex`` already filtered as keywords; anything else is
-        # a field reference.
-        names.append(token.value)
-    seen: List[str] = []
-    for name in names:
-        if name not in seen:
-            seen.append(name)
-    return seen
+    return list(_field_names_cached(condition or ""))
 
 
 def validate_condition(condition: str) -> None:

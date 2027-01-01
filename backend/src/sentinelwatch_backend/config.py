@@ -6,6 +6,8 @@ All environment variables use prefix: SW_BACKEND_
 """
 
 import copy
+import ipaddress
+import re
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,12 @@ from typing import Any, Optional
 from ruamel.yaml import YAML
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .security.database_isolation import (
+    validate_database_target,
+    project_dotenv_allowed,
+    UnsafeTestDatabaseError,
+)
 
 
 def load_yaml(path: Path) -> dict:
@@ -98,6 +106,26 @@ class ServerConfig(BaseModel):
     workers: int = 1
     timeout: int = 30
     max_body_size: int = 10485760
+    allowed_hosts: str = "localhost,127.0.0.1,::1"
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def validate_hosts(cls, value: str) -> str:
+        hosts = []
+        for part in value.split(","):
+            host = part.strip().lower()
+            try:
+                host = str(ipaddress.ip_address(host))
+                if "%" in host:
+                    raise ValueError("Scoped addresses are not supported")
+            except ValueError:
+                if len(host) > 253 or any(
+                    not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in host.split(".")
+                ):
+                    raise ValueError("Use exact ASCII hosts without wildcards, ports or schemes") from None
+            hosts.append(host)
+        return ",".join(hosts)
 
 
 class DatabaseConfig(BaseModel):
@@ -189,7 +217,7 @@ class NotificationsConfig(BaseModel):
     max_backoff_seconds: int = Field(default=3600, ge=1, le=86400)
     default_cooldown_seconds: int = Field(default=300, ge=0, le=86400)
     max_emails_per_org_per_hour: int = Field(default=20, ge=1, le=10000)
-    digest_enabled: bool = True
+    digest_enabled: bool = False
     password_reset_expire_minutes: int = Field(default=30, ge=5, le=120)
     email_verify_expire_minutes: int = Field(default=60, ge=5, le=1440)
     invitation_expire_hours: int = Field(default=168, ge=1, le=720)
@@ -210,6 +238,16 @@ class NotificationsConfig(BaseModel):
             raise ValueError("frontend_url must start with https:// or http://")
         return value
 
+    @field_validator("brevo_api_base")
+    @classmethod
+    def validate_brevo_api_base(cls, v: str) -> str:
+        # The Brevo API key travels in a request header; never allow it to be
+        # sent over plaintext HTTP.
+        value = v.strip().rstrip("/")
+        if not value.startswith("https://"):
+            raise ValueError("brevo_api_base must start with https://")
+        return value
+
     def email_provider_ready(self) -> bool:
         if not self.email_enabled:
             return False
@@ -226,6 +264,9 @@ class AuthConfig(BaseModel):
     # Bound into every token and required on decode, so a token minted for a
     # different deployment (which may share a key) is rejected here.
     jwt_issuer: str = "sentinelwatch-api"
+    # Bound into every token and required on decode. Keeps tokens minted for
+    # this service from being replayed against another audience sharing a key.
+    jwt_audience: str = "sentinelwatch-api"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
     password_hash_algorithm: str = "argon2"
@@ -458,12 +499,65 @@ class RetentionConfig(BaseModel):
     evidence_days: int = Field(default=365, ge=0, le=36500)
     audit_logs_days: int = Field(default=2555, ge=0, le=36500)
 
-    # Operational knobs for the cleanup job.
-    enabled: bool = True
+    # No scheduled deletion until the operator opts in after a dry run.
+    hosted: bool = False
+    enabled: bool = False
+    audit_deletion_approved: bool = False
+    workflow_cleanup: bool = False
+    notifications_days: int = Field(default=3, ge=0, le=36500)
+    budget_gb: float | None = Field(default=None, gt=0)
+    reserve_gb: float | None = Field(default=None, gt=0)
+    # Operator-supplied local path or trusted provider JSON, never the API host by inference.
+    local_data_directory: str = ""
+    provider_metrics_file: str = ""
+    operator_ids: list[str] = Field(default_factory=list)
+    endpoint_rows_per_minute: int = Field(default=12000, ge=1)
+    tenant_rows_per_minute: int = Field(default=120000, ge=1)
+    pin_limit: int = Field(default=500, ge=1, le=10000)
+    interval_seconds: int | None = Field(default=None, ge=10, le=604800)
+    time_limit_seconds: int = Field(default=45, ge=1, le=600)
+
+    @model_validator(mode="after")
+    def hosted_defaults(self):
+        if self.hosted:
+            for name in ("process_telemetry_days", "service_telemetry_days",
+                         "startup_inventory_days", "eventlog_days", "alerts_days",
+                         "evidence_days", "notifications_days"):
+                if getattr(self, name) == 0:
+                    raise ValueError("Hosted history requires a positive retention window")
+                setattr(self, name, min(3, getattr(self, name)))
+            if "audit_logs_days" not in self.model_fields_set:
+                self.audit_logs_days = 30
+            self.budget_gb = self.budget_gb or 45
+            self.reserve_gb = self.reserve_gb or 25
+            self.interval_seconds = self.interval_seconds or 900
+            self.workflow_cleanup = True
+            if "dry_run" not in self.model_fields_set:
+                self.dry_run = True
+        return self
+
+
     interval_hours: int = Field(default=24, ge=1, le=168)
     batch_size: int = Field(default=500, ge=1, le=10000)
     max_batches_per_run: int = Field(default=200, ge=1, le=100000)
     dry_run: bool = False
+
+    def effective_interval_seconds(self, level: int = 0) -> float:
+        """Return the cleanup interval for the current storage pressure level.
+
+        Hosted configurations use ``interval_seconds`` (default 900s / 15min);
+        older configurations that only set ``interval_hours`` keep working.
+        Pressure levels shorten the interval by the same bounded factors used
+        by the scheduler.
+        """
+        base = self.interval_seconds or self.interval_hours * 3600
+        divisors = (1, 2, 4, 8, 10)
+        try:
+            index = int(level)
+        except (TypeError, ValueError):
+            index = 0
+        index = max(0, min(index, len(divisors) - 1))
+        return base / divisors[index]
 
 
 class FeatureFlagsConfig(BaseModel):
@@ -546,9 +640,40 @@ class BackendConfig(BaseSettings):
         # Environment values must override nested YAML settings; keyword
         # arguments outrank the environment in pydantic-settings, so the
         # overlay has to happen before the model is built.
-        data = apply_env_overrides(data)
-
-        return cls(**data)
+        configured_url = (data.get("database") or {}).get("url")
+        isolation_section = data.get("test_isolation")
+        isolation_required = bool(
+            isolation_section is True
+            or (isinstance(isolation_section, dict) and isolation_section.get("enabled"))
+        )
+        isolation_required = isolation_required or any(
+            part.casefold() in {"acceptance", "integration", "benchmark"}
+            for part in path.resolve().parts
+        )
+        scoped = isolation_required or not project_dotenv_allowed()
+        merged = apply_env_overrides(data)
+        if scoped:
+            validate_database_target(
+                (merged.get("database") or {}).get("url") or DatabaseConfig().url,
+                operation="config", require_isolation=isolation_required,
+            )
+            if configured_url and (
+                isolation_required or os.getenv("SW_BACKEND_ENVIRONMENT", "").lower()
+                in {"acceptance", "benchmark", "integration", "ci"}
+            ):
+                validate_database_target(
+                    configured_url, operation="config", require_isolation=isolation_required,
+                )
+        config = cls(**merged)
+        validate_database_target(
+            config.database.url,
+            operation="config",
+            config_path=path,
+            require_isolation=isolation_required,
+        )
+        if scoped and (config.server.workers != 1 or config.server.debug) and isolation_required:
+            raise UnsafeTestDatabaseError("Acceptance requires one worker with reload disabled.")
+        return config
 
     @classmethod
     def load(cls, config_path: Optional[str | Path] = None) -> "BackendConfig":
@@ -564,7 +689,9 @@ class BackendConfig(BaseSettings):
             if default_path.exists():
                 return cls.load_from_file(default_path)
         # No config file found, use defaults + env vars
-        return cls()
+        config = cls()
+        validate_database_target(config.database.url, operation="config")
+        return config
 
 
 # Global config instance (lazy-loaded)

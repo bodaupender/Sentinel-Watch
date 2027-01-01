@@ -210,7 +210,7 @@ async def test_cors_preflight_rejects_unknown_origin():
 
 
 def test_expected_migration_head_is_the_verified_revision():
-    assert db_init.expected_migration_head() == "b7e3c1d9a2f4"
+    assert db_init.expected_migration_head() == "e65000000001"
 
 
 def test_missing_driver_failure_is_actionable_and_secret_free():
@@ -232,7 +232,7 @@ def test_connection_failure_message_does_not_echo_credentials():
 async def test_subprocess_migration_reports_missing_driver(monkeypatch):
     _mock_migration(monkeypatch, 1, "ModuleNotFoundError: No module named 'aiosqlite'")
 
-    ok = await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///./data/unused.db")
+    ok = await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///:memory:")
 
     assert ok is False
     assert "aiosqlite" in (db_init._last_migration_error or "")
@@ -307,12 +307,12 @@ def _mock_migration(monkeypatch, returncode: int, stderr: str = ""):
 
 async def test_successful_migration_clears_previous_migration_error(monkeypatch):
     _mock_migration(monkeypatch, 1, "connection refused")
-    ok = await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///./data/unused.db")
+    ok = await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///:memory:")
     assert ok is False
     assert db_init._last_migration_error is not None
 
     _mock_migration(monkeypatch, 0)
-    ok = await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///./data/unused.db")
+    ok = await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///:memory:")
     assert ok is True
     assert db_init._last_migration_error is None
 
@@ -338,7 +338,7 @@ async def test_migration_timeout_terminates_child(monkeypatch):
 
     monkeypatch.setattr(db_init.asyncio, "create_subprocess_exec", create)
     monkeypatch.setattr(db_init, "_MIGRATION_TIMEOUT_SECONDS", 0.02)
-    assert not await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///./data/unused.db")
+    assert not await db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///:memory:")
     assert process.killed
     assert "timed out" in db_init._last_migration_error
 
@@ -366,7 +366,7 @@ async def test_migration_cancellation_terminates_child(monkeypatch):
         return process
 
     monkeypatch.setattr(db_init.asyncio, "create_subprocess_exec", create)
-    task = asyncio.create_task(db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///./data/unused.db"))
+    task = asyncio.create_task(db_init._run_migrations_via_subprocess("sqlite+aiosqlite:///:memory:"))
     await asyncio.wait_for(entered.wait(), timeout=1)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -374,7 +374,8 @@ async def test_migration_cancellation_terminates_child(monkeypatch):
     assert process.killed
 
 
-def test_alembic_config_handles_percent_encoded_password():
+def test_alembic_config_handles_percent_encoded_password(monkeypatch):
+    monkeypatch.setenv("SW_BACKEND_ENVIRONMENT", "production")  # config construction only
     url = "postgresql+asyncpg://user:test%40password@localhost/test"
     config = db_init._build_alembic_cfg(url)
     assert config.get_main_option("sqlalchemy.url") == url
@@ -392,6 +393,7 @@ async def test_postgres_at_current_revision_skips_subprocess(monkeypatch):
     async def unexpected(url):
         pytest.fail("A current PostgreSQL revision must not start Alembic again")
 
+    monkeypatch.setenv("SW_BACKEND_ENVIRONMENT", "production")  # both PostgreSQL operations stubbed
     monkeypatch.setattr(db_init, "_postgres_migrations_pending", current)
     monkeypatch.setattr(db_init, "_run_migrations_via_subprocess", unexpected)
     assert await db_init.initialize_database_safe() is True
@@ -428,6 +430,7 @@ async def test_postgres_revision_check_only_accepts_one_exact_head(monkeypatch, 
 
     monkeypatch.setattr(db_init, "expected_migration_head", lambda: "head")
     engine = Engine()
+    monkeypatch.setenv("SW_BACKEND_ENVIRONMENT", "production")  # stubbed SQLAlchemy engine
     monkeypatch.setattr(sqlalchemy_async, "create_async_engine", lambda *args, **kwargs: engine)
     assert await db_init._postgres_migrations_pending("postgresql+asyncpg://user@localhost/test") is expected
     assert engine.disposed
@@ -466,7 +469,7 @@ def test_get_startup_state_returns_isolated_copy():
     assert state["ready"] is False
 
 
-async def test_initialize_clears_stale_migration_error_on_recovery(monkeypatch):
+async def test_initialize_clears_stale_migration_error_on_recovery(monkeypatch, test_config):
     async def migrated():
         return True
 
@@ -491,6 +494,7 @@ async def test_initialize_clears_stale_migration_error_on_recovery(monkeypatch):
 
 
 async def test_already_current_database_clears_stale_migration_error(monkeypatch):
+    set_config(BackendConfig(database={"url":"sqlite+aiosqlite:///:memory:"}))
     async def exists():
         return True
 
@@ -535,7 +539,7 @@ async def test_concurrent_readiness_runs_one_recovery_migration(monkeypatch):
     assert any(result["ready"] for result in results)
 
 
-async def test_missing_tables_make_readiness_false(monkeypatch):
+async def test_missing_tables_make_readiness_false(monkeypatch, test_config):
     async def migrated():
         return True
 
@@ -625,7 +629,7 @@ async def test_ready_endpoint_returns_ready_after_successful_initialization(
     components = {check["component"]: check for check in body["checks"]}
     assert components["schema"]["healthy"] is True
     assert components["migrations"]["healthy"] is True
-    assert components["migrations"]["details"]["version"] == "b7e3c1d9a2f4"
+    assert components["migrations"]["details"]["version"] == "e65000000001"
 
 
 async def test_ready_endpoint_returns_503_when_migrations_failed(
@@ -750,7 +754,7 @@ async def test_readiness_timeout_does_not_block_liveness(migrated_sqlite_config,
     assert response.status_code == 503
 
 
-async def test_schema_check_reports_missing_tables(tmp_path):
+async def test_schema_check_reports_missing_tables(tmp_path, test_config):
     db_path = tmp_path / "empty.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
     async with engine.begin() as conn:

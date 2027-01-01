@@ -31,7 +31,7 @@ from .templates import render_notification, safe_url
 logger = get_logger(__name__)
 
 STALE_PROCESSING_SECONDS = 900
-_SENSITIVE_BODY_KINDS = {"verification_code"}
+_SENSITIVE_BODY_KINDS = {"verification_code", "password_reset", "invitation", "email_verification"}
 
 
 def _now() -> datetime:
@@ -112,6 +112,7 @@ async def process_outbox_once(
                 .values(
                     status=NotificationStatus.FAILED.value,
                     last_error=row.last_error or "max_attempts_exhausted",
+                    html_body="", text_body="",
                     updated_at=_now(),
                 )
                 .execution_options(synchronize_session=False)

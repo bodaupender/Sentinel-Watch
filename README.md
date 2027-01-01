@@ -34,8 +34,13 @@ SentinelWatch is a comprehensive Windows endpoint monitoring platform designed f
 - **Event Log Collection** - Configured Windows event log channels are polled for selected security-relevant events
 - **Agent Authentication** - Unique short-lived access tokens and rotating refresh credentials per endpoint; use HTTPS for remote deployments
 - **Configurable Collection** - Adjustable intervals and batching
+- **Completed Snapshots** - Each collection pass stamps one completion timestamp so the backend never cuts a slow scan in half; the Services dashboard uses the latest completed snapshot per endpoint
+- **Authenticode Evidence** - Process, service and startup records include signature state, signer, issuer and trust evidence collected once per snapshot
+- **Reliable Delivery** - Encrypted bounded offline spool, acknowledged event-log checkpoints and rewind on queue overflow; empty event-log scans commit checkpoints without errors
+- **Complete Startup Baseline** - Startup snapshots retain their full record count and multipart slots even when recoverable registry-key or task-read errors occur, so the backend seeds from the complete inventory rather than a partial first chunk
+- **Service Permission Audit** - Service collection records Windows DACL findings without changing service permissions
 - **Secret Redaction** - Automatic redaction of secrets from command lines
-- **Health Monitoring** - Self-reporting CPU, memory, disk, queue metrics
+- **Health Monitoring** - Self-reporting CPU, memory, disk, queue, session and lifetime counters plus accurate per-collector run/error statistics and the enrolled agent ID
 
 ### Backend Capabilities
 - **RESTful API** - OpenAPI/Swagger documentation
@@ -44,10 +49,15 @@ SentinelWatch is a comprehensive Windows endpoint monitoring platform designed f
 - **Evidence Storage** - Raw telemetry snapshots linked to alerts
 - **Agent Management** - Registration, heartbeat, configuration distribution
 - **Authentication** - JWT with refresh tokens, Argon2id password hashing, MFA (TOTP); the backend signs agent configuration with Ed25519 when a signing key is configured, and agents verify it when `config_integrity.signing_public_key` is set. Set `require_signature: true` to reject unsigned configuration.
-- **Alert Deduplication** - Entity-aware stable keys prevent cross-process suppression; correlation IDs link related alerts to the same telemetry batch
+- **Alert Deduplication & Correlation** - Entity-aware stable keys prevent cross-process suppression; correlated findings from the same telemetry batch share one alert with occurrence counts and ordered evidence
+- **Detection Accuracy** - Environment-aware Windows path, argument, allowlist and baseline checks remove routine startup/service/process false positives while preserving the reviewed rule matrix
 - **Evidence Traceability** - Every alert stores raw telemetry JSONB linked by FK for full investigation chain
 - **Audit Logging** - Administrative action history
 - **Live Dashboard Refresh** - Tenant-scoped SSE invalidation notices with reconnect and REST polling fallback
+- **Investigations API** - Organization-scoped `GET /api/v1/investigations` pagination and `GET /api/v1/investigations/stats` aggregates over all alerts
+- **Measured Ingestion Throughput** - One indexed duplicate lookup and one batch insert savepoint per request, with per-record fallback for concurrent conflicts; snapshot compaction outside ingestion row locks and notification fan-out moved out of the ingestion transaction. See the Phase 70A ingestion report for paired benchmark measurements
+- **Supervision & Recovery** - Controlled backend/agent restart procedures, desktop-session watcher, and bounded service recovery preserve endpoint identity, queue, and configuration
+- **Storage Policy** - 72-hour history retention, 900-second cleanup interval, 45 GB budget with 25 GB reserve, bounded telemetry tables and audited deletion controls
 - **Prometheus Metrics** - Observability endpoints
 
 ### Dashboard Capabilities
@@ -55,6 +65,7 @@ SentinelWatch is a comprehensive Windows endpoint monitoring platform designed f
 - **Process Explorer** - Searchable, filterable process table across all agents
 - **Service Monitor** - Cross-agent service state monitoring
 - **Alert Console** - Triage interface with severity, timeline, evidence
+- **Investigations Workspace** - Server-paginated alert-backed investigations with accurate global totals and status counts
 - **Detection Rules Manager** - View, test, enable/disable rules with MITRE mapping
 - **Audit Log Viewer** - Searchable administrative audit trail
 - **Settings** - User management, agent config, theme, notifications
@@ -71,7 +82,11 @@ Prerequisites: Windows 10/11, Python 3.12, and Node.js 20 or newer (the CI and r
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The installer creates isolated Python environments for the backend and Windows agent, installs the dashboard dependencies, creates a strong local JWT signing key in the ignored `.env` file, and starts the backend and dashboard on `127.0.0.1`. The launcher also starts the endpoint agent on this PC and provisions a random enrollment token in `.env`; collected telemetry is sent only to this PC's local backend. The dashboard opens at http://127.0.0.1:3000; the backend health check is at http://127.0.0.1:8001/health. For a new installation, use the first-owner command below. For hosted or local email verification, see the [email setup and rollout guide](docs/deployment/EMAIL_VERIFICATION.md).
+The installer creates isolated Python environments for the backend and Windows agent, installs the dashboard dependencies, creates a strong local JWT signing key in the ignored `.env` file, and starts the backend and dashboard on `127.0.0.1`. The launcher also starts the endpoint agent on this PC and provisions a random enrollment token in `.env`; collected telemetry is sent only to this PC's local backend. The dashboard opens at http://127.0.0.1:3000; backend liveness is http://127.0.0.1:8001/health and readiness is http://127.0.0.1:8001/ready. For a new installation, use the first-owner command below. For hosted or local email verification, see the [email setup and rollout guide](docs/deployment/EMAIL_VERIFICATION.md).
+
+For the complete step-by-step setup (PostgreSQL option, HTTPS/trusted CA, enrolled Windows agent service, verification and safe restart), see the [Installation Guide](docs/deployment/INSTALLATION_GUIDE.md). For agent service internals and troubleshooting, see the [Windows Agent Guide](docs/deployment/WINDOWS_AGENT_GUIDE.md).
+
+> **Readiness note:** `/ready` enforces fixed health checks, including host memory usage below 90%. Do not relax readiness thresholds to obtain HTTP 200; free memory instead. Keep alert email, digest, and worker settings disabled during acceptance and demonstration.
 
 ### Create the first owner locally or on a private server
 
@@ -171,8 +186,14 @@ See [docs/01-baseline-audit/security-design.md](docs/01-baseline-audit/security-
 - [Development Plan](docs/01-baseline-audit/development-plan.md) - Phase-by-phase implementation plan
 - [Acceptance Matrix](docs/01-baseline-audit/acceptance-matrix.md) - Implementation and verification status as reviewed on 2026-11-17
 - [API Reference](docs/api.md) - Dashboard and agent endpoint guide; interactive API documentation is served at `/docs` while the backend runs in debug mode
+- [Installation Guide](docs/deployment/INSTALLATION_GUIDE.md) - End-to-end local Windows setup, PostgreSQL option, HTTPS, enrolled agent service, verification and safe restart
+- [Release Notes v1.0.3 (Release Candidate)](docs/deployment/RELEASE_NOTES_v1.0.3.md) - Phase 70A stabilization changes and verification status
 - [Deployment Security Checklist](docs/deployment/FINAL_DEPLOYMENT_CHECKLIST.md) - Production configuration checks for signing, TLS, MFA, limits and database
 - [Render and Vercel Deployment](docs/deployment/RENDER_VERCEL_DEPLOYMENT.md) - Render backend, PostgreSQL, Vercel frontend, environment variables and troubleshooting
+- [Windows Agent Guide](docs/deployment/WINDOWS_AGENT_GUIDE.md) - Windows service installation, configuration, event-log checkpoints and troubleshooting
+- [Final Submission Report](docs/00-project-overview/FINAL_SUBMISSION_REPORT.md) - Final defects fixed, validation evidence, publication state and submission readiness
+- [Demo Guide](docs/00-project-overview/DEMO_GUIDE.md) - Step-by-step internship demonstration flow
+- [Troubleshooting Guide](docs/operations/TROUBLESHOOTING.md) - Final release symptoms, causes and checks
 
 ## Development Phases
 
@@ -189,18 +210,49 @@ Status distinguishes implementation from verification: a component may be implem
 | Phase 7 | ✅ Implemented | Idempotent ingestion, telemetry schema contract, runtime reliability |
 | Phase 8 | ✅ Implemented | Reliability and security: buffering, backpressure, stress verification, multi-tenant isolation |
 
-### Email verification update, 25 December 2026
+## Release candidate status (Phase 70A)
 
-The hosted dashboard uses Vercel, the API runs on Render, and PostgreSQL stores cloud data. For local setup, follow the first-owner instructions above. See the [email verification guide](docs/deployment/EMAIL_VERIFICATION.md) for sender configuration, throttling and rollout checks.
+The working tree contains the Phase 70A stabilization candidate. It is **not committed, tagged, pushed, or deployed** to the hosted Render/Vercel services. Current schema migration head is `e65000000001` (27 tables).
 
-| Test environment | Results |
-| --- | --- |
-| Isolated build | 617 backend and 198 frontend tests passed. PostgreSQL migration and rollback were tested on a disposable database. |
-| Windows checkout | 103 selected backend tests and all 198 frontend tests passed. Type checking, lint and production build succeeded. The repository secret scanner reported no findings. |
+| Check | Current status |
+|---|---|
+| Local backend | FastAPI over direct HTTPS on `127.0.0.1:8001` with a private CA; `/health` and `/ready` are verified independently |
+| Database | PostgreSQL 18.7 at `127.0.0.1:5436/sentinelwatch`, least-privilege role `sentinelwatch_app`, migration `e65000000001`; read-only diagnostics |
+| Enrolled endpoint | One Windows laptop endpoint (`LAPTOP-IJMF8R19`) with preserved identity and encrypted queue; no duplicate enrollment |
+| Detection | Built-in rule replay and regression tests pass after Phase 70A false-positive corrections; startup baseline verified against collected entities |
+| Ingestion | Isolated paired benchmark and live telemetry delivery verified; see Phase 70A ingestion report for before/after metrics |
+| Storage | 72-hour history, 900-second cleanup, 45 GB budget, 25 GB reserve, retention enabled, dry-run disabled, audit deletion disabled |
+| Notifications | Alert email, digests and worker disabled; simulated delivery tests only |
+| Security | Isolated security scans and secret scans run on candidate inputs; no secrets or telemetry dumps in the repository |
+| 60-minute observation | See `LIVE_60_MINUTE_OBSERVATION.md` in the private Phase 70A evidence set; not marked passed until the full period completes |
+| Hosted deployment | Not deployed from this candidate; hosted Render/Vercel checks from 26 December belong to the previous revision |
 
-The Windows results overlap with the isolated tests. Email tests used simulated delivery. Live inbox delivery and the hosted rollout of this update still need verification. The Windows agent last recorded 228 passing tests on 23 December and was not retested in this update.
+The Phase 70A corrections include:
 
-**Limitations** — The agent requires Windows. Tamper detection does not prevent changes. End-to-end agent mTLS and proxy provisioning remain incomplete. Windows service behavior and hosted CI remain unverified. When Ollama is unavailable, the dashboard can show a deterministic fallback report. See the [project roadmap](docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md).
+- Windows path/ACL and argument handling that remove SV-002/SV-003, SV-005, SV-001, ST-005 and PR-008 false positives while keeping reviewed detections intact.
+- Alert correlation and deduplication so related findings in one telemetry batch share an alert and occurrence count with linked evidence.
+- Detection snapshot compaction and notification fan-out moved outside the ingestion transaction; ingestion lock scope reduced.
+- Agent startup baseline fix: recoverable startup collection errors no longer mark the snapshot partial, preserving full multipart snapshot seeding.
+- Agent service DACL audit, bounded encrypted queue with deduplication/acknowledgement, and stable counter semantics.
+- Backup/rollback and graceful restart procedures for the backend and Windows agent service.
+
+### Historical release notes (23-26 December 2026)
+
+Earlier verification on the previous revision recorded 667 backend tests (1 skipped live PostgreSQL test), 285 agent tests, 200 dashboard tests, SQLite fresh/populated migration checks, PowerShell installer parsing, dependency audits, and the initial false-positive/ingestion fixes. Those results remain historical evidence and are superseded by Phase 70A where behavior changed. The 25-26 December hosted checks (`https://api.sentinelwatch.us.ci` with migration `b7e3c1d9a2f4`) refer to the previously deployed revision; the backend and frontend in this working tree are **not yet deployed** there. Authenticated dashboard and endpoint verification on the hosted deployment must be repeated only after an approved release deploy.
+
+See the [final submission report](docs/00-project-overview/FINAL_SUBMISSION_REPORT.md), [demo guide](docs/00-project-overview/DEMO_GUIDE.md), [release notes v1.0.3](docs/deployment/RELEASE_NOTES_v1.0.3.md) and [troubleshooting guide](docs/operations/TROUBLESHOOTING.md).
+
+### Known limitations
+
+- The agent requires Windows 10/11; Windows Server is untested. There is no signed standalone installer, MSI or prebuilt agent binary.
+- End-to-end agent mTLS certificate issuance, rotation, revocation and trusted-proxy deployment remain incomplete; agent authentication uses bearer tokens over TLS.
+- Tamper detection does not prevent changes. The local hash-chained audit file is on local disk; ship logs to durable storage for production.
+- The hosted Render/Vercel services have not been redeployed from this release candidate. Their schema remains at the previously deployed revision; the candidate migration head is `e65000000001` and applies to local/self-hosted installs only after approval.
+- Host-level memory pressure or external working-set trimmers (for example `Compact RAM Cleaner`) can break readiness and stall Python services. Keep such tools disabled during acceptance and production operation; do not change the readiness threshold.
+- When Ollama is unavailable, the AI Investigation workspace can show a deterministic fallback report; the rest of the alert workflow remains available.
+- Detection tuning reduces false positives using evidence and signature trust, but rules remain heuristic and need review against local baselines. Dedicated network/DNS/EDR collectors are not implemented.
+
+See the [project roadmap](docs/00-project-overview/PROJECT_COMPLETION_ROADMAP.md).
 
 
 ## Contributing

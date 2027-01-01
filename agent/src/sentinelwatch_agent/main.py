@@ -16,11 +16,12 @@ from typing import Optional
 
 from .config import AgentConfig, merge_collection_config, set_config
 from .disk_queue import DiskQueue
-from .health import HealthMonitor, get_system_info
+from .endpoint_health import endpoint_health
+from .health import HealthMetrics, HealthMonitor, get_system_info
 from .single_instance import SingleInstanceLock
 from .logging import get_logger, log_shutdown, log_startup, setup_logging
 from .metrics_store import MetricsStore
-from .models import AgentHealth
+from .models import AgentHealth, CollectionError
 from .collectors import (
     ProcessCollector,
     ServiceCollector,
@@ -93,6 +94,13 @@ class SentinelWatchAgent:
         # interval during shutdown.
         self._stop_event = asyncio.Event()
         self._last_batches_created = 0
+        self._endpoint_health = {}
+        self._partial_inventories = set()
+        self._latest_metrics: Optional[HealthMetrics] = None
+        try:
+            self._system_info = get_system_info()
+        except Exception:  # pragma: no cover - platform dependent
+            self._system_info = {}
 
         # Initialize identity manager and local integrity baseline
         self.identity_manager = create_identity_manager(data_dir)
@@ -111,10 +119,31 @@ class SentinelWatchAgent:
         # Load the stored identity without mutating it first. Token rotation and
         # its error handling live in _ensure_agent_registered/_register_agent so
         # a failed re-enrollment can restore the last working credential.
+        from urllib.parse import urlsplit
+
+        url = urlsplit(self.config.backend.url)
+        local = url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
+        if (not url.hostname or url.username is not None or url.query or url.fragment
+                or (url.scheme != "https" and not local)):
+            raise RuntimeError("Use a trusted HTTPS backend or HTTP loopback without credentials")
         enrollment_token = self.config.agent.enrollment_token
         identity = self.identity_manager.load()
         if identity is None:
             identity = self.identity_manager.get_or_create_identity(enrollment_token)
+
+        if identity.get("agent_id") and not enrollment_token:
+            if not identity.get("agent_token") or not identity.get("agent_refresh_token"):
+                raise RuntimeError("Missing endpoint credentials. Restore or archive endpoint state.")
+        self._check_deployment(identity)
+        if self._disk_queue:
+            self._disk_queue.verify_owner(identity.get("agent_id") or "")
+            if self._disk_queue.stats()["spooled_batches"] and (
+                not identity.get("agent_id") or
+                not identity.get("agent_token") or not identity.get("agent_refresh_token")
+                or (enrollment_token and self.identity_manager._hash_enrollment_token(enrollment_token)
+                    != identity.get("enrollment_token_hash"))
+            ):
+                raise RuntimeError("Archive the existing queue before changing enrollment.")
 
         # Update config with stored agent_id if available
         if identity.get("agent_id"):
@@ -135,6 +164,10 @@ class SentinelWatchAgent:
                 "Agent enrollment is incomplete. Configure a valid enrollment token or restore a valid enrolled identity."
             )
 
+        # Carry the enrolled identity into health metrics and collector
+        # payloads; the agent is constructed before registration completes.
+        self.agent_health.agent_id = self.config.agent.id or "unknown"
+
         # Initialize multi-batcher
         self._multi_batcher = MultiTelemetryBatcher(
             agent_id=self.config.agent.id or "unknown",
@@ -145,6 +178,8 @@ class SentinelWatchAgent:
         # Restore batches that were spooled during an outage or a previous run.
         # The spool files stay on disk until the backend acknowledges them.
         if self._disk_queue:
+            self._disk_queue.verify_owner(self.config.agent.id)
+            self._disk_queue.expire_inventory(self.config.batching.inventory_max_age_hours)
             restored = 0
             for telemetry_type, records in self._disk_queue.load_records():
                 dropped = await self._multi_batcher.restore_records(
@@ -164,6 +199,9 @@ class SentinelWatchAgent:
             "eventlog": EventLogCollector(self.config),
         }
 
+        if self._stop_event.is_set():
+            return
+
         # Start collectors
         for name, collector in self._collectors.items():
             # Register collector with health monitor
@@ -176,6 +214,29 @@ class SentinelWatchAgent:
             )
 
         logger.info("agent_initialized", collectors=list(self._collectors.keys()))
+
+    def _deployment(self) -> str:
+        backend = self.config.backend
+        return backend.url.rstrip("/") + "/" + backend.api_prefix.strip("/")
+
+    def _check_deployment(self, identity: dict) -> None:
+        if not identity.get("agent_id"):
+            return
+        current = self.identity_manager._get_machine_guid()
+        stored = (identity.get("fingerprint") or {}).get("machine_guid")
+        if not current or current == "unknown" or current != stored:
+            raise RuntimeError("MachineGuid changed. Archive state before independent enrollment.")
+        bound = identity.get("deployment")
+        if not bound:
+            backend = self.config.backend
+            if (not backend.confirmed_legacy_url
+                    or backend.confirmed_legacy_url.rstrip("/") != backend.url.rstrip("/")
+                    or backend.api_prefix != "/agent/v1"):
+                raise RuntimeError("Verify original backend and set confirmed_legacy_url or archive old state.")
+            if not self.identity_manager.save(dict(identity, deployment=self._deployment())):
+                raise RuntimeError("Could not bind legacy identity")
+        elif bound != self._deployment():
+            raise RuntimeError("Backend changed. Archive endpoint state and enroll independently.")
 
     async def _ensure_agent_registered(self) -> None:
         """Restore stored credentials, or enroll when explicitly configured.
@@ -269,6 +330,9 @@ class SentinelWatchAgent:
 
         agent_id = identity["agent_id"]
         self.config.agent.id = agent_id
+        agent_health = getattr(self, "agent_health", None)
+        if agent_health is not None:
+            agent_health.agent_id = agent_id
         if identity.get("private_key_pem"):
             self.config.agent.private_key_pem = identity["private_key_pem"]
         self._http_client.set_agent_credentials(
@@ -333,6 +397,8 @@ class SentinelWatchAgent:
             # Get system info
             import platform
             machine_guid = self._get_machine_guid()
+            if not machine_guid or machine_guid == "unknown":
+                raise RuntimeError("MachineGuid unavailable, refusing ambiguous enrollment")
             hostname = platform.node()
             os_version = f"{platform.system()} {platform.release()} {platform.version()}"
 
@@ -362,13 +428,18 @@ class SentinelWatchAgent:
                         return
 
                     # Update identity with new agent_id
-                    if not self.identity_manager.update_agent_token(agent_id, agent_token, agent_refresh_token):
+                    if not self.identity_manager.update_agent_token(
+                        agent_id, agent_token, agent_refresh_token, deployment=self._deployment()
+                    ):
                         logger.error("agent_credential_persistence_failed", agent_id=agent_id)
                         self._restore_previous_identity(previous_identity)
                         return
 
                     # Update config
                     self.config.agent.id = agent_id
+                    agent_health = getattr(self, "agent_health", None)
+                    if agent_health is not None:
+                        agent_health.agent_id = agent_id
                     self._http_client.set_agent_credentials(
                         agent_token,
                         agent_refresh_token,
@@ -421,23 +492,69 @@ class SentinelWatchAgent:
 
     async def _on_collector_result(self, collector_name: str, result) -> None:
         """Handle collection result from a collector."""
-        # Update health stats
-        collector_stats = self.agent_health.get_collector(collector_name)
-        self.agent_health.collectors[collector_name] = collector_stats
+        collector = self._collectors.get(collector_name)
+
+        # Update health stats from the collector's own counters immediately.
+        if collector is not None:
+            try:
+                self.agent_health.collectors[collector_name] = collector.get_stats()
+            except Exception:  # pragma: no cover - defensive
+                self.agent_health.get_collector(collector_name)
+        else:
+            self.agent_health.get_collector(collector_name)
+
+        # ``dropped_total`` is read by event-log checkpoint handling even when
+        # a scan returns no records, so it must always be defined.
+        dropped_total = 0
 
         # Forward records to batcher. When a bounded buffer is saturated the
         # callback deliberately sleeps: the collector's run loop awaits this
         # callback, so collection slows down instead of piling records into a
         # queue that cannot drain. This is the upstream backpressure signal.
-        if self._multi_batcher and result.records:
+        if collector_name in ("service", "process"):
+            if not result.records or any(
+                getattr(err, "error_type", None) != "ProcessTerminated"
+                for err in result.errors
+            ):
+                self._partial_inventories.add(collector_name)
+            else:
+                self._partial_inventories.discard(collector_name)
+        startup_incomplete = (
+            collector_name == "startup"
+            and not getattr(result, "snapshot_complete", True)
+        )
+        if startup_incomplete:
+            logger.warning(
+                "startup_snapshot_incomplete_skipped",
+                records=len(result.records),
+                errors=len(getattr(result, "errors", []) or []),
+                error_types=sorted({
+                    str(getattr(err, "error_type", None))
+                    for err in getattr(result, "errors", []) or []
+                }),
+            )
+        elif self._multi_batcher and result.records:
             # Every record handed to a bounded buffer is "generated" for the
             # accounting identity; its terminal outcome is recorded later.
             self.health_monitor.record_records_generated(len(result.records))
-            dropped_total = 0
-            for record in result.records:
-                dropped_total += await self._multi_batcher.add_record(
-                    collector_name, record
+            partial = any(
+                getattr(err, "error_type", None) != "ProcessTerminated"
+                and not (
+                    collector_name == "startup"
+                    and getattr(err, "error_type", None) == "FileNotFoundError"
                 )
+                for err in getattr(result, "errors", [])
+            )
+            for slot, record in enumerate(result.records):
+                if collector_name in ("process", "service", "startup") and hasattr(record, "snapshot_slot"):
+                    record.snapshot_slot = slot
+                    record.snapshot_size = 0 if partial else len(result.records)
+                try:
+                    dropped_total += await self._multi_batcher.add_record(collector_name, record)
+                except (asyncio.CancelledError, Exception):
+                    if collector_name == "eventlog" and collector:
+                        collector.discard_pending_checkpoints()
+                    raise
             if dropped_total:
                 self.health_monitor.record_queue_overflow(dropped_total)
 
@@ -454,8 +571,7 @@ class SentinelWatchAgent:
         # records on the next poll; backend idempotency removes duplicates. If
         # the bounded in-memory batcher dropped records, rewind the cursor so
         # the next poll reads them again instead of checkpointing past them.
-        collector = self._collectors.get(collector_name)
-        if collector_name == "eventlog" and dropped_total:
+        if collector_name == "eventlog" and (dropped_total or (result.records and not self._multi_batcher)):
             discard = getattr(collector, "discard_pending_checkpoints", None)
             if callable(discard):
                 discard()
@@ -468,7 +584,8 @@ class SentinelWatchAgent:
             commit_checkpoints = getattr(collector, "commit_checkpoints", None)
             if callable(commit_checkpoints):
                 try:
-                    commit_checkpoints()
+                    if commit_checkpoints() is False:
+                        logger.warning("checkpoint_write_pending")
                 except Exception as exc:  # pragma: no cover - defensive
                     logger.warning(
                         "checkpoint_commit_failed",
@@ -484,6 +601,7 @@ class SentinelWatchAgent:
                 records=result.record_count,
                 errors=len(result.errors),
                 duration_ms=result.duration_ms,
+                snapshot_complete=getattr(result, "snapshot_complete", True),
             )
 
         # Update agent health
@@ -500,6 +618,10 @@ class SentinelWatchAgent:
 
         # Initialize components
         await self.initialize()
+        if self._stop_event.is_set():
+            if self._multi_batcher:
+                await self._multi_batcher.stop()
+            return
 
         # Register signal handlers
         loop = asyncio.get_running_loop()
@@ -527,6 +649,7 @@ class SentinelWatchAgent:
 
         # Start background tasks
         self._tasks = [
+            asyncio.create_task(self._endpoint_health_loop()),
             asyncio.create_task(self._health_collection_loop()),
             asyncio.create_task(self._config_poll_loop()),
             asyncio.create_task(self._flush_loop()),
@@ -542,10 +665,42 @@ class SentinelWatchAgent:
             pass
         finally:
             await asyncio.gather(*self._collector_tasks, return_exceptions=True)
+            try:
+                await self._spool_pending_records()
+            except Exception as exc:  # pragma: no cover - shutdown must not raise
+                logger.error("shutdown_spool_drain_failed", error=str(exc))
             if self._multi_batcher:
                 await self._multi_batcher.stop()
             self.metrics_store.flush(force=True)
             logger.info("agent_stopped")
+
+    async def _spool_pending_records(self) -> int:
+        """Move every in-memory buffered record into the encrypted spool.
+
+        Called during graceful shutdown after collectors and the flush loop
+        have stopped. Existing spool entries are deduplicated by batch key, so
+        re-spooling a failed batch that was already requeued is harmless.
+        """
+        if not self._multi_batcher or not self._disk_queue or not self._disk_queue.enabled:
+            return 0
+        drain_all = getattr(self._multi_batcher, "drain_all", None)
+        if not callable(drain_all):
+            return 0
+        drained = await drain_all()
+        agent_id = self.config.agent.id or "unknown"
+        stored = 0
+        for telemetry_type, batches in drained.items():
+            for batch in batches:
+                records = getattr(batch, "records", None) or []
+                if not records:
+                    continue
+                batch_agent_id = getattr(batch, "agent_id", None) or agent_id
+                key = self._disk_queue.store(telemetry_type, batch_agent_id, records)
+                if key is not None:
+                    stored += len(records)
+        if stored:
+            logger.info("shutdown_spooled_records", records=stored)
+        return stored
 
     def _signal_handler(self, sig: signal.Signals) -> None:
         """Handle shutdown signals."""
@@ -572,23 +727,43 @@ class SentinelWatchAgent:
             if not task.done():
                 task.cancel()
 
+    async def _endpoint_health_loop(self) -> None:
+        while self._running:
+            try:
+                self._endpoint_health = await asyncio.to_thread(endpoint_health)
+                if self._disk_queue:
+                    self._disk_queue.expire_inventory(self.config.batching.inventory_max_age_hours)
+            except Exception as exc:
+                logger.warning("endpoint_health_failed", reason=type(exc).__name__)
+            await asyncio.sleep(900)
+
     async def _health_collection_loop(self) -> None:
         """Periodically collect and log health metrics."""
         health_collector = self.health_monitor.register_collector("health")
 
         while self._running:
             start_time = asyncio.get_event_loop().time()
+            if self.config.agent.id:
+                self.agent_health.agent_id = self.config.agent.id
+            elif not self.agent_health.agent_id:
+                self.agent_health.agent_id = "unknown"
 
             try:
-                metrics = self.health_monitor.collect()
+                metrics = self.health_monitor.collect(
+                    agent_id=self.agent_health.agent_id
+                )
+                self._latest_metrics = metrics
                 logger.info("health_metrics", **metrics.to_dict())
 
                 # Update agent health. CPU and memory describe this agent
                 # process, not the whole host, so dashboard health reflects
                 # the agent's own resource footprint.
-                self.agent_health.cpu_percent = metrics.agent_cpu_percent
-                self.agent_health.memory_bytes = int(metrics.agent_memory_mb * 1024 * 1024)
-                self.agent_health.memory_percent = metrics.agent_memory_percent
+                if metrics.agent_cpu_percent is not None:
+                    self.agent_health.cpu_percent = metrics.agent_cpu_percent
+                if metrics.agent_memory_mb is not None:
+                    self.agent_health.memory_bytes = int(metrics.agent_memory_mb * 1024 * 1024)
+                if metrics.agent_memory_percent is not None:
+                    self.agent_health.memory_percent = metrics.agent_memory_percent
                 self.agent_health.disk_usage_percent = metrics.disk_percent
                 self.agent_health.disk_usage_bytes = int(
                     (metrics.disk_percent / 100.0)
@@ -789,8 +964,33 @@ class SentinelWatchAgent:
 
         batch_agent_id = getattr(batch, "agent_id", None) or self.config.agent.id
         self.health_monitor.record_batch_attempt()
-        response, error = await self._http_client.send_telemetry_batch(batch)
+        try:
+            response, error = await self._http_client.send_telemetry_batch(batch)
+        except asyncio.CancelledError:
+            # Shutdown cancelled an in-flight upload. The batch has already
+            # left the in-memory batcher, so spool it before unwinding.
+            if self._disk_queue:
+                self._disk_queue.store(telemetry_type, batch_agent_id, batch.records)
+            raise
 
+        if not error:
+            counts = (
+                [response.get(k, 0) for k in ("accepted", "duplicates", "rejected")]
+                if isinstance(response, dict) else []
+            )
+            if (
+                not counts or "accepted" not in response
+                or any(type(n) is not int or n < 0 for n in counts)
+                or sum(counts) != len(batch.records)
+                or (telemetry_type == "eventlog" and counts[2])
+            ):
+                # Never advance a channel past an unconfirmed or rejected security event.
+                error = CollectionError(
+                    collector_name="http_client",
+                    error_type="InvalidAcknowledgement",
+                    error_message="Incomplete or rejected telemetry acknowledgement",
+                    is_recoverable=True,
+                )
         if error:
             logger.error(
                 "batch_send_failed",
@@ -809,6 +1009,18 @@ class SentinelWatchAgent:
                     dropped_records=dropped,
                 )
                 self.health_monitor.record_queue_overflow(dropped)
+                if telemetry_type == "eventlog":
+                    eventlog_collector = self._collectors.get("eventlog")
+                    rewind = getattr(
+                        eventlog_collector, "rewind_unacknowledged_checkpoints", None
+                    )
+                    if callable(rewind):
+                        try:
+                            rewind()
+                        except Exception as exc:  # pragma: no cover - defensive
+                            logger.warning(
+                                "checkpoint_rewind_failed", error=str(exc)
+                            )
             self._sync_transport_counters()
             return False
 
@@ -839,7 +1051,6 @@ class SentinelWatchAgent:
             acknowledge = getattr(eventlog_collector, "acknowledge_records", None)
             if callable(acknowledge):
                 acknowledge(batch.records)
-        self.agent_health.last_heartbeat_at = datetime.now(timezone.utc)
         self._sync_transport_counters()
         return True
 
@@ -861,7 +1072,6 @@ class SentinelWatchAgent:
             return backend.flush_interval_seconds
         exponent = min(consecutive_failures - 1, 8)
         delay = backend.flush_backoff_base_seconds * (2 ** exponent)
-        delay = min(backend.flush_backoff_max_seconds, delay)
         delay *= random.uniform(0.8, 1.2)
         return min(backend.flush_backoff_max_seconds, delay)
 
@@ -906,14 +1116,24 @@ class SentinelWatchAgent:
                         batches = await self._multi_batcher.flush_all(
                             max_batches_per_type=2
                         )
-                        for telemetry_type, chunks in batches.items():
-                            for batch in chunks:
-                                if not batch or not batch.records:
-                                    continue
-                                if await self._send_batch(telemetry_type, batch):
+                        pending = [
+                            (kind, chunk) for kind, chunks in batches.items()
+                            for chunk in chunks if chunk and chunk.records
+                        ]
+                        for index, (kind, chunk) in enumerate(pending):
+                            try:
+                                if await self._send_batch(kind, chunk):
                                     drained = True
                                 else:
                                     consecutive_failures += 1
+                            except (asyncio.CancelledError, Exception):
+                                # flush_all detached even the chunks not attempted yet.
+                                if self._disk_queue:
+                                    for key, saved in pending[index:]:
+                                        self._disk_queue.store(
+                                            key, saved.agent_id, saved.records
+                                        )
+                                raise
                     self._sync_transport_counters()
 
             except Exception as e:
@@ -940,6 +1160,27 @@ class SentinelWatchAgent:
             except asyncio.CancelledError:
                 break
 
+    def _collector_capabilities(self) -> dict:
+        """Report platform/dependency support for each configured collector."""
+        capabilities = {}
+        for name, collector in self._collectors.items():
+            getter = getattr(collector, "get_capability", None)
+            capability = None
+            if callable(getter):
+                try:
+                    capability = getter()
+                except Exception:
+                    capability = None
+            if not isinstance(capability, dict):
+                capability = {
+                    "collector_name": name,
+                    "supported": True,
+                    "available": True,
+                    "reason": None,
+                }
+            capabilities[name] = capability
+        return capabilities
+
     def _heartbeat_payload(self) -> dict:
         """Build the heartbeat health payload, including real batch counters."""
         self._sync_transport_counters()
@@ -965,13 +1206,25 @@ class SentinelWatchAgent:
             or stats.status.value in ("degraded", "unhealthy")
             for stats in self.agent_health.collectors.values()
         )
+        collector_capabilities = self._collector_capabilities()
+        capability_impaired = any(
+            bool(cap.get("supported")) and not bool(cap.get("available"))
+            for cap in collector_capabilities.values()
+        )
         degraded = bool(
             collector_degraded
+            or self._partial_inventories
+            or capability_impaired
             or queue_stats.get("dropped_records")
             or queue_stats.get("last_error")
         )
+        metrics = self._latest_metrics or HealthMetrics()
+        system_info = dict(self._system_info or {})
+        system_info.update(self._endpoint_health)
+        system_info["incomplete_inventories"] = sorted(self._partial_inventories)
         return {
             "degraded": degraded,
+            "agent_id": self.config.agent.id or self.agent_health.agent_id,
             "agent_version": AGENT_VERSION,
             "started_at": self._started_at.isoformat(),
             "boot_time": boot_time.isoformat() if boot_time else None,
@@ -980,10 +1233,42 @@ class SentinelWatchAgent:
             ),
             "persistent_queue": queue_stats,
             "eventlog_channels": eventlog_status,
+            "collector_capabilities": collector_capabilities,
+            "system": system_info,
             "cpu_percent": self.agent_health.cpu_percent,
             "memory_mb": self.agent_health.memory_bytes / (1024 * 1024),
             "memory_percent": self.agent_health.memory_percent,
             "disk_usage_percent": self.agent_health.disk_usage_percent,
+            "disk_free_gb": metrics.disk_free_gb,
+            "disk_total_gb": metrics.disk_total_gb,
+            "network_bytes_sent": metrics.network_bytes_sent,
+            "network_bytes_recv": metrics.network_bytes_recv,
+            "network_packets_sent": metrics.network_packets_sent,
+            "network_packets_recv": metrics.network_packets_recv,
+            "host": {
+                "agent_cpu_available": metrics.agent_cpu_percent is not None,
+                "agent_memory_available": metrics.agent_memory_mb is not None,
+                "total_memory_mb": metrics.total_memory_mb,
+                "available_memory_mb": metrics.available_memory_mb,
+                "last_transmission": (
+                    self.health_monitor.last_transmission.isoformat()
+                    if self.health_monitor.last_transmission else None
+                ),
+                "last_authenticated_heartbeat": (
+                    self.agent_health.last_heartbeat_at.isoformat()
+                    if self.agent_health.last_heartbeat_at else None
+                ),
+                "cpu_percent": metrics.cpu_percent,
+                "memory_mb": metrics.memory_mb,
+                "memory_percent": metrics.memory_percent,
+                "disk_free_gb": metrics.disk_free_gb,
+                "disk_total_gb": metrics.disk_total_gb,
+                "disk_percent": metrics.disk_percent,
+                "process_count": metrics.process_count,
+                "thread_count": metrics.thread_count,
+                "open_files": metrics.open_files,
+                "open_connections": metrics.open_connections,
+            },
             "queue_depth": self.agent_health.queue_depth,
             "queue_bytes": self.agent_health.queue_bytes,
             "records_dropped": self.agent_health.records_dropped,
@@ -1019,7 +1304,10 @@ class SentinelWatchAgent:
 
                     if error:
                         logger.warning("heartbeat_failed", error=error.error_message)
+                    elif not isinstance(response, dict) or type(response.get("config_update_available")) is not bool:
+                        logger.warning("invalid_heartbeat_acknowledgement")
                     else:
+                        self.health_monitor.record_heartbeat()
                         self.agent_health.last_heartbeat_at = datetime.now(timezone.utc)
                         if response and response.get("config_update_available"):
                             self._config_poll_event.set()

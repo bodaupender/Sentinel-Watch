@@ -22,6 +22,7 @@ from .models import (
     User,
 )
 from .models.user import UserRole, UserStatus
+from .security.database_isolation import project_dotenv_allowed
 
 
 def _project_root() -> Path:
@@ -30,7 +31,11 @@ def _project_root() -> Path:
 
 def _load_installation(config_path: str | None) -> Path:
     root = _project_root()
-    load_dotenv(root / ".env", override=False)
+    if project_dotenv_allowed() and not (
+        config_path and any(p.casefold() in {"acceptance", "integration", "benchmark"}
+                            for p in Path(config_path).resolve().parts)
+    ):
+        load_dotenv(root / ".env", override=False)
     backend_dir = root / "backend"
     selected_config = Path(config_path).resolve() if config_path else backend_dir / "config" / "backend.yaml"
     if not selected_config.exists():

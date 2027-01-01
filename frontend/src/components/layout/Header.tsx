@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import api from '@lib/api'
+import { deriveBackendStatus, STARTUP_GRACE_MS, type SystemStatusPayload } from '@lib/apiStatus'
 import { asArray, formatRelative, getApiError } from '@lib/api-contracts'
 import { useAuthStore } from '@hooks/useAuthStore'
 import { useThemeStore } from '@hooks/useThemeStore'
@@ -158,27 +159,39 @@ export function Header({
     queryKey: ['system', 'health'],
     queryFn: async () => (await api.get<{ status: string; version?: string; timestamp?: string }>('/health')).data,
     enabled: isAuthenticated,
+    refetchInterval: (query) => (query.state.status === 'error' ? 5_000 : 30_000),
+    retry: 2,
+    retryDelay: (attempt) => Math.min(1_000 * 2 ** attempt, 4_000),
+  })
+
+  const systemStatusQuery = useQuery({
+    queryKey: ['system', 'status'],
+    queryFn: async () => (await api.get<SystemStatusPayload>('/api/v1/system/status')).data,
+    enabled: isAuthenticated && healthQuery.isSuccess,
     refetchInterval: 30_000,
     retry: 1,
+    retryDelay: 1_000,
   })
 
-  const readinessQuery = useQuery({
-    queryKey: ['system', 'ready'],
-    queryFn: async () => (await api.get<{ status: string }>('/ready')).data,
-    enabled: isAuthenticated,
-    refetchInterval: 30_000,
-    retry: 0,
-  })
+  const [startupGraceExpired, setStartupGraceExpired] = useState(false)
+  useEffect(() => {
+    if (!healthQuery.isError) {
+      setStartupGraceExpired(false)
+      return
+    }
+    const timer = window.setTimeout(() => setStartupGraceExpired(true), STARTUP_GRACE_MS)
+    return () => window.clearTimeout(timer)
+  }, [healthQuery.isError])
 
-  const backendStatus: 'checking' | 'online' | 'degraded' | 'offline' = healthQuery.isLoading
-    ? 'checking'
-    : healthQuery.isError
-      ? 'offline'
-      : readinessQuery.isError
-        ? 'degraded'
-        : readinessQuery.isSuccess
-          ? 'online'
-          : 'checking'
+  const backendStatus = deriveBackendStatus({
+    healthIsLoading: healthQuery.isLoading,
+    healthIsError: healthQuery.isError,
+    healthData: healthQuery.data,
+    startupGraceExpired,
+    statusIsLoading: systemStatusQuery.isLoading,
+    statusIsError: systemStatusQuery.isError,
+    statusData: systemStatusQuery.data,
+  })
 
   const notificationsQuery = useQuery({
     queryKey: ['notifications', 'header', selectedOrganizationId],
@@ -255,9 +268,10 @@ export function Header({
 
   const statusMeta = {
     checking: { label: 'Checking API', className: 'text-muted-foreground', dot: 'bg-muted-foreground' },
-    online: { label: 'API connected', className: 'text-emerald-600 dark:text-emerald-400', dot: 'bg-emerald-500' },
+    starting: { label: 'API starting', className: 'text-sky-600 dark:text-sky-400', dot: 'bg-sky-500' },
+    healthy: { label: 'API healthy', className: 'text-emerald-600 dark:text-emerald-400', dot: 'bg-emerald-500' },
     degraded: { label: 'API degraded', className: 'text-amber-600 dark:text-amber-400', dot: 'bg-amber-500' },
-    offline: { label: 'API unavailable', className: 'text-red-600 dark:text-red-400', dot: 'bg-red-500' },
+    unavailable: { label: 'API unavailable', className: 'text-red-600 dark:text-red-400', dot: 'bg-red-500' },
   }[backendStatus]
 
   return (
@@ -407,7 +421,13 @@ export function Header({
           title={`Backend: ${statusMeta.label}${healthQuery.data?.version ? ` · v${healthQuery.data.version}` : ''}`}
           role="status"
         >
-          {backendStatus === 'offline' ? <WifiOff className="h-3.5 w-3.5" /> : <Wifi className="h-3.5 w-3.5" />}
+          {backendStatus === 'unavailable' ? (
+            <WifiOff className="h-3.5 w-3.5" />
+          ) : backendStatus === 'starting' || backendStatus === 'checking' ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Wifi className="h-3.5 w-3.5" />
+          )}
           <span className={cn('h-1.5 w-1.5 rounded-full', statusMeta.dot)} aria-hidden="true" />
           <span>{statusMeta.label}</span>
         </div>

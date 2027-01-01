@@ -49,6 +49,12 @@ import { useAuthStore } from '@hooks/useAuthStore'
 
 const getMock = vi.mocked(api.get)
 
+function statusResponse(url: string) {
+  if (url === '/health') return { data: { status: 'healthy', version: '0.1.0' } }
+  if (url === '/api/v1/system/status') return { data: { status: 'healthy' } }
+  return null
+}
+
 function AgentsProbe({ queryFn }: { queryFn: () => Promise<unknown> }) {
   useQuery({ queryKey: ['agents', 'probe'], queryFn, retry: false })
   return null
@@ -91,6 +97,8 @@ describe('Header organization reconciliation', () => {
     useAuthStore.setState({ selectedOrganizationId: 'org-from-other-tenant' })
     localStorage.setItem('sentinelwatch-organization', 'org-from-other-tenant')
     getMock.mockImplementation((async (url: string) => {
+      const status = statusResponse(url)
+      if (status) return status
       if (url === '/api/v1/organizations') {
         return {
           data: [
@@ -118,6 +126,8 @@ describe('Header organization reconciliation', () => {
     const probe = vi.fn().mockResolvedValue({ ok: true })
     useAuthStore.setState({ selectedOrganizationId: 'org-2' })
     getMock.mockImplementation((async (url: string) => {
+      const status = statusResponse(url)
+      if (status) return status
       if (url === '/api/v1/organizations') {
         return {
           data: [
@@ -140,6 +150,8 @@ describe('Header organization reconciliation', () => {
     useAuthStore.setState({ selectedOrganizationId: 'org-from-other-tenant' })
     localStorage.setItem('sentinelwatch-organization', 'org-from-other-tenant')
     getMock.mockImplementation((async (url: string) => {
+      const status = statusResponse(url)
+      if (status) return status
       if (url === '/api/v1/organizations') return { data: [] }
       throw new Error(`unexpected request: ${url}`)
     }) as never)
@@ -149,5 +161,41 @@ describe('Header organization reconciliation', () => {
     await waitFor(() => expect(useAuthStore.getState().selectedOrganizationId).toBeNull())
     expect(localStorage.getItem('sentinelwatch-organization')).toBeNull()
     expect(screen.queryByRole('combobox', { name: /organization/i })).toBeNull()
+  })
+})
+
+describe('Header API status', () => {
+  it('uses public health and authenticated status, never the blocked /ready path', async () => {
+    getMock.mockImplementation((async (url: string) => {
+      const status = statusResponse(url)
+      if (status) return status
+      if (url === '/api/v1/organizations') return { data: [] }
+      throw new Error(`unexpected request: ${url}`)
+    }) as never)
+
+    renderHeader(vi.fn().mockResolvedValue({ ok: true }))
+
+    await waitFor(() =>
+      expect(screen.getByRole('status').textContent).toContain('API healthy'),
+    )
+    const urls = getMock.mock.calls.map(([url]) => url)
+    expect(urls).toContain('/health')
+    expect(urls).toContain('/api/v1/system/status')
+    expect(urls).not.toContain('/ready')
+  })
+
+  it('shows API degraded when the authenticated database status is degraded', async () => {
+    getMock.mockImplementation((async (url: string) => {
+      if (url === '/health') return { data: { status: 'healthy', version: '0.1.0' } }
+      if (url === '/api/v1/system/status') return { data: { status: 'degraded' } }
+      if (url === '/api/v1/organizations') return { data: [] }
+      throw new Error(`unexpected request: ${url}`)
+    }) as never)
+
+    renderHeader(vi.fn().mockResolvedValue({ ok: true }))
+
+    await waitFor(() =>
+      expect(screen.getByRole('status').textContent).toContain('API degraded'),
+    )
   })
 })

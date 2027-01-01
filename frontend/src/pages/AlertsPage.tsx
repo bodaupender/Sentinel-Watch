@@ -4,7 +4,7 @@ import { AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, ChevronLe
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import api from '@lib/api'
-import { asArray, formatRelative, getApiError } from '@lib/api-contracts'
+import { asArray, formatNumber, formatRelative, getApiError, toPageResult } from '@lib/api-contracts'
 import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@components/ui/table'
 import { Input } from '@components/ui/input'
@@ -29,11 +29,27 @@ interface Alert {
   status: string
   mitre_techniques: string[] | null
   finding_count: number
+  occurrence_count?: number
+  confidence?: number | null
+  first_seen?: string | null
+  last_seen?: string | null
   summary: string
   description: string | null
   assignee: string | null
+  escalation?: { severity?: string; confidence?: number; seen?: string } | null
   created_at: string
   updated_at: string
+  resolved_at?: string | null
+  resolution?: string | null
+}
+
+interface AlertSummaryStats {
+  total?: number
+  unique_alerts?: number
+  total_occurrences?: number
+  unassigned_active?: number
+  by_status?: Record<string, number>
+  by_severity?: Record<string, number>
 }
 
 const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'] as const
@@ -70,9 +86,8 @@ export function AlertsPage() {
   const alertsQuery = useQuery({
     queryKey: ['alerts', 'list', page, pageSize, search.trim(), severityFilter, statusFilter, agentFilter, sort, order],
     queryFn: async () => {
-      const skip = (page - 1) * pageSize
       const params = new URLSearchParams({
-        skip: String(skip),
+        page: String(page),
         limit: String(pageSize),
         sort,
         order,
@@ -84,9 +99,17 @@ export function AlertsPage() {
       const payload = (await api.get(`/api/v1/alerts?${params.toString()}`)).data
       if (payload === undefined) throw new Error('Unexpected alerts response')
       if (payload === null) return null
-      return asArray<Alert>(payload)
+      return toPageResult<Alert>(payload, page, pageSize)
     },
     placeholderData: (previous) => previous,
+    refetchInterval: 30_000,
+  })
+
+  // Summary counts come from the organization-wide aggregate, not from the
+  // current page of the alert list.
+  const summaryQuery = useQuery<AlertSummaryStats>({
+    queryKey: ['alerts', 'summary'],
+    queryFn: async () => (await api.get<AlertSummaryStats>('/api/v1/alerts/stats/summary')).data,
     refetchInterval: 30_000,
   })
 
@@ -127,7 +150,31 @@ export function AlertsPage() {
     onError: (error) => toast.error(getApiError(error)),
   })
 
-  const alerts = useMemo(() => alertsQuery.data ?? [], [alertsQuery.data])
+  const reopenMutation = useMutation({
+    mutationFn: async (id: string) => (await api.post(`/api/v1/alerts/${id}/reopen`)).data,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['alerts'] })
+      toast.success('Alert reopened')
+    },
+    onError: (error) => toast.error(getApiError(error)),
+  })
+
+  const alerts = useMemo(() => alertsQuery.data?.data ?? [], [alertsQuery.data])
+  const totalAlerts = alertsQuery.data?.total ?? null
+  const totalPages = alertsQuery.data?.totalPages ?? null
+  const hasNextPage = alertsQuery.data?.hasNextPage ?? false
+  const summary = summaryQuery.data
+  const summaryUnavailable = summaryQuery.isError
+  const summaryCards = [
+    { label: 'Unique alerts (retained)', value: summaryUnavailable ? null : summary?.unique_alerts ?? summary?.total ?? null },
+    { label: 'Correlated occurrences', value: summaryUnavailable ? null : summary?.total_occurrences ?? null },
+    {
+      label: 'Active (new + investigating)',
+      value: summaryUnavailable ? null : summary?.by_status ? (summary.by_status.new ?? 0) + (summary.by_status.investigating ?? 0) : null,
+    },
+    { label: 'Unassigned active', value: summaryUnavailable ? null : summary?.unassigned_active ?? null },
+    { label: 'Critical (retained)', value: summaryUnavailable ? null : summary?.by_severity?.critical ?? null },
+  ]
   const allOnPageSelected = alerts.length > 0 && alerts.every((alert) => selected.has(alert.id))
 
   const handleSort = (column: SortKey) => {
@@ -156,7 +203,6 @@ export function AlertsPage() {
     })
   }
 
-  const activeCount = useMemo(() => alerts.filter((alert) => alert.status === 'new' || alert.status === 'investigating').length, [alerts])
   const sortIcon = (column: SortKey) =>
     sort === column ? (
       order === 'asc' ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />
@@ -174,22 +220,36 @@ export function AlertsPage() {
             <span>Newest first by default</span>
             <span aria-hidden="true">·</span>
             <span>Refreshes every 30 seconds</span>
-            {activeCount > 0 && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span>{activeCount} active on this page</span>
-              </>
-            )}
           </>
         }
       />
+
+      <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        {summaryCards.map((card) => (
+          <Card key={card.label}>
+            <CardContent className="pt-4">
+              <p className="text-xs text-muted-foreground">{card.label}</p>
+              <p className="mt-1 text-2xl font-semibold">{formatNumber(card.value)}</p>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+      {summaryUnavailable && (
+        <p className="mb-4 text-xs text-destructive">
+          Alert summary is unavailable: {getApiError(summaryQuery.error)}. Counts are not shown as zero.
+        </p>
+      )}
 
       <Card>
         <CardHeader>
           <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
             <CardTitle className="text-base">
               Alert queue
-              {alertsQuery.isSuccess && <span className="ml-2 font-normal text-muted-foreground">({alerts.length} on this page)</span>}
+              {alertsQuery.isSuccess && (
+                <span className="ml-2 font-normal text-muted-foreground">
+                  ({formatNumber(totalAlerts ?? alerts.length)} matching · {alerts.length} on this page)
+                </span>
+              )}
             </CardTitle>
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative w-full sm:w-64">
@@ -252,12 +312,13 @@ export function AlertsPage() {
               <Button size="sm" variant="outline" onClick={() => bulkTriageMutation.mutate('false_positive')} disabled={bulkTriageMutation.isPending}>
                 <XCircle className="mr-2 h-3.5 w-3.5" /> Mark false positive
               </Button>
-              <Button size="sm" variant="outline" onClick={() => bulkTriageMutation.mutate('resolved')} disabled={bulkTriageMutation.isPending}>
-                <CheckCircle2 className="mr-2 h-3.5 w-3.5" /> Mark resolved
+              <Button size="sm" variant="outline" onClick={() => bulkTriageMutation.mutate('benign')} disabled={bulkTriageMutation.isPending}>
+                <CheckCircle2 className="mr-2 h-3.5 w-3.5" /> Mark benign
               </Button>
               <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
                 Clear
               </Button>
+              <span className="text-xs text-muted-foreground">Resolve with a disposition from an alert&apos;s actions menu.</span>
             </div>
           )}
         </CardHeader>
@@ -324,8 +385,25 @@ export function AlertsPage() {
                         <TableCell className="max-w-md">
                           <Link to={`/alert/${alert.id}`} className="font-medium hover:text-primary hover:underline">
                             {alert.summary}
+                          {alert.occurrence_count && alert.occurrence_count > 1 ? (
+                            <span className="ml-2 text-xs text-muted-foreground">×{alert.occurrence_count}</span>
+                          ) : null}
                           </Link>
+                          <div className="text-xs text-muted-foreground">
+                            {alert.confidence != null && <span>Confidence {alert.confidence}% </span>}
+                            {alert.first_seen && <time dateTime={alert.first_seen}>First {new Date(alert.first_seen).toLocaleString()} </time>}
+                            {alert.last_seen && <time dateTime={alert.last_seen}>Last {new Date(alert.last_seen).toLocaleString()}</time>}
+                            {alert.occurrence_count && alert.occurrence_count > 1 && (
+                              <span className="ml-1">· {alert.occurrence_count} correlated occurrences</span>
+                            )}
+                          </div>
                           <p className="truncate text-xs text-muted-foreground">{alert.rule_name ?? alert.rule_id ?? 'Unknown detection rule'}</p>
+                          {alert.escalation?.severity && (
+                            <span className="mt-1 inline-block text-xs text-orange-500">
+                              Escalated to {alert.escalation.severity}
+                              {alert.escalation.seen ? ` · ${formatRelative(alert.escalation.seen)}` : ''}
+                            </span>
+                          )}
                         </TableCell>
                         <TableCell className="font-mono text-xs">{alert.agent_hostname ?? alert.agent_id.slice(0, 8)}</TableCell>
                         <TableCell>
@@ -376,6 +454,14 @@ export function AlertsPage() {
                                 <Shield className="mr-2 h-4 w-4" /> Suppress
                               </DropdownMenuItem>
                               <DropdownMenuSeparator />
+                              {(alert.status !== 'new' || alert.resolution) && (
+                                <DropdownMenuItem
+                                  onClick={() => reopenMutation.mutate(alert.id)}
+                                  disabled={reopenMutation.isPending}
+                                >
+                                  Reopen alert
+                                </DropdownMenuItem>
+                              )}
                               <DropdownMenuItem
                                 onClick={() => resolveMutation.mutate({ id: alert.id, resolution: 'true_positive' })}
                                 disabled={resolveMutation.isPending}
@@ -405,7 +491,8 @@ export function AlertsPage() {
 
               <div className="mt-4 flex flex-col gap-3 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
                 <p>
-                  Page {page} · {alerts.length} alert{alerts.length === 1 ? '' : 's'}
+                  Page {page}{totalPages ? ` of ${totalPages}` : ''} · {formatNumber(totalAlerts ?? alerts.length)} matching alert
+                  {(totalAlerts ?? alerts.length) === 1 ? '' : 's'} · {alerts.length} on this page
                   {alertsQuery.isFetching && ' · refreshing…'}
                 </p>
                 <div className="flex items-center gap-2">
@@ -416,7 +503,7 @@ export function AlertsPage() {
                     variant="outline"
                     size="sm"
                     onClick={() => setPage((value) => value + 1)}
-                    disabled={alerts.length < pageSize || alertsQuery.isFetching}
+                    disabled={!hasNextPage || alertsQuery.isFetching}
                   >
                     Next <ChevronRight className="ml-1 h-4 w-4" />
                   </Button>
@@ -424,8 +511,8 @@ export function AlertsPage() {
               </div>
               <p className="mt-3 flex items-start gap-1.5 text-xs text-muted-foreground">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                The alerts API returns a list rather than a total count. Pagination stops when a page returns fewer than {pageSize} records,
-                so empty pages are not presented as a known total.
+                Total matching alerts come from the server response. Recurring detections increment the correlated occurrence count on the same
+                alert record; they do not create a new unique alert.
               </p>
             </>
           )}

@@ -21,6 +21,10 @@ sys.path.insert(0, str(backend_src))
 
 # Import the config loader
 from sentinelwatch_backend.config import get_config, normalize_database_url
+from sentinelwatch_backend.security.database_isolation import (
+    validate_database_target,
+    verify_test_database_identity,
+)
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -54,6 +58,7 @@ if not database_url:
 
 # Accept Render-style URLs (postgresql://) and select the async driver.
 database_url = normalize_database_url(database_url)
+validate_database_target(database_url, operation="alembic")
 
 # Set the database URL in alembic config. ConfigParser interpolates ``%``, so
 # a percent-encoded password in the URL must be escaped for this setter only.
@@ -119,6 +124,10 @@ async def run_async_migrations() -> None:
     )
 
     async with connectable.connect() as connection:
+        await verify_test_database_identity(connection, database_url)
+        # Identity SELECTs start SQLAlchemy's autobegin transaction. End that
+        # read-only transaction so Alembic can begin and commit its DDL cleanly.
+        await connection.rollback()
         await connection.run_sync(do_run_migrations)
 
     await connectable.dispose()

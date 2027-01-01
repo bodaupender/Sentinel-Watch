@@ -82,7 +82,8 @@ interface SidebarProps {
 function isItemActive(pathname: string, href: string): boolean {
   if (href === '/') return pathname === '/'
   if (href === '/endpoints') return pathname === '/endpoints' || pathname === '/agents' || pathname.startsWith('/endpoints/')
-  if (href === '/investigations') return pathname === '/investigations' || pathname.startsWith('/alert/')
+  if (href === '/alerts') return pathname === '/alerts' || pathname.startsWith('/alert/')
+  if (href === '/investigations') return pathname === '/investigations'
   return pathname === href || pathname.startsWith(`${href}/`)
 }
 

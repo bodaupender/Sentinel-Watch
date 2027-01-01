@@ -8,7 +8,7 @@
 > [RENDER_VERCEL_DEPLOYMENT.md](RENDER_VERCEL_DEPLOYMENT.md) and the root
 > `render.yaml`. The repository's Python requirement is 3.12. Redis is not used
 > by the delivered runtime; remove it unless a separate component needs it. The
-> verified latest database migration head is `b7e3c1d9a2f4`. Use
+> source migration head is `d63d00000001`. Use
 > [FINAL_DEPLOYMENT_CHECKLIST.md](FINAL_DEPLOYMENT_CHECKLIST.md) before exposing
 > the service.
 
@@ -109,7 +109,7 @@ sudo -u sentinelwatch ./venv/bin/python -m alembic upgrade head
 
 Run the migration from the `backend` directory with `SW_BACKEND_DATABASE__URL`
 (or the configured database) pointing at the intended database. The verified
-head is `b7e3c1d9a2f4`.
+head is `d63d00000001`.
 
 ---
 
@@ -401,6 +401,10 @@ scrape_configs:
 | `ValidationError: JWT secret` | Default secret in prod | Set `SW_BACKEND_AUTH__JWT_SECRET` env var |
 | `ssl.SSLError` | Cert mismatch | Check cert/key paths and permissions |
 | `AsyncContextNotStarted` | TestClient issue | Use httpx.AsyncClient for integration tests |
+| Services dashboard shows zero services | Stale or split snapshot timestamps, or an older backend revision | Deploy the release with OR-combined snapshot predicates, 15-second tolerance and stale-as-false behavior; check `/ready` migration `d63d00000001` and the service collector heartbeat |
+| Slow telemetry ingestion or growing agent queue | Per-record insert savepoints | Upgrade to the batch-insert release; inspect `telemetry_ingest_timing` logs (`insert_ms`, `detect_ms`, `total_ms`). Local measured 500-record ingest: 1.32 s (was 6.35 s) |
+| Investigations count stuck at 500 | Dashboard used a 500-alert page as a global count | Deploy backend `/api/v1/investigations` and `/api/v1/investigations/stats` with the updated dashboard |
+| Event-log checkpoint warning on an empty scan | Old `dropped_total` initialization bug | Upgrade the Windows agent; empty scans now commit checkpoints and overflow still discards pending checkpoints |
 
 ### Log Locations
 | Log | Path |
@@ -432,6 +436,15 @@ cp /opt/sentinelwatch/config/backend.yaml.backup /opt/sentinelwatch/config/backe
 sudo systemctl start sentinelwatch-backend
 sudo systemctl status sentinelwatch-backend
 ```
+
+---
+
+## Final submission release verification (26 December 2026)
+
+- `GET /health` and `GET /ready` on `https://api.sentinelwatch.us.ci` returned HTTP 200; readiness reported migration `b7e3c1d9a2f4` and 27 tables.
+- SQLite migration verification passed fresh and populated upgrades, downgrade/re-upgrade, metadata agreement, dedup indexes and UTC timestamps.
+- Live PostgreSQL integration tests require `SENTINELWATCH_TEST_POSTGRES_URL` pointed at an isolated empty database. Do not point them at production; no isolated URL was available in this workspace, so the live PostgreSQL test remains skipped.
+- The deployed cloud backend must be redeployed from the approved release commit before new APIs and ingestion fixes are available. Public readiness does not prove the deployed revision contains this release.
 
 ---
 

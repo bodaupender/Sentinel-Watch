@@ -14,6 +14,7 @@ from ...database import get_db
 from ...models import AuditLog, Organization, User
 from ...models.audit import AuditActorType
 from ...security.audit import record_audit_event
+from ...security.csv_safety import sanitize_csv_row
 from ..deps import get_current_analyst, get_current_organization
 
 router = APIRouter(prefix="/audit", tags=["audit"])
@@ -149,7 +150,7 @@ async def export_audit_csv(
     ])
 
     for log in logs:
-        writer.writerow([
+        writer.writerow(sanitize_csv_row([
             log.timestamp.isoformat(),
             log.actor_type,
             log.actor_id,
@@ -162,7 +163,7 @@ async def export_audit_csv(
             log.request_id or "",
             log.result,
             log.error_message or "",
-        ])
+        ]))
 
     output.seek(0)
     return StreamingResponse(

@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { toast } from 'sonner'
 import { useAuthStore } from '@hooks/useAuthStore'
 import { authApi } from '@lib/api'
+import { describeApiError } from '@lib/apiError'
 import { Button } from '@components/ui/button'
 import { Input } from '@components/ui/input'
 import { Label } from '@components/ui/label'
@@ -53,12 +54,20 @@ export function LoginPage() {
       toast.success('Welcome back!')
       navigate('/')
     } catch (error: unknown) {
-      const axiosError = error as { response?: { data?: { detail?: string; mfa_required?: boolean } } }
+      const axiosError = error as { response?: { status?: number; data?: { detail?: string; mfa_required?: boolean } } }
       if (axiosError.response?.data?.mfa_required) {
         setShowMFA(true)
         toast.info('MFA code required')
       } else {
-        toast.error(axiosError.response?.data?.detail || 'Login failed')
+        const detail = axiosError.response?.data?.detail
+        const status = axiosError.response?.status
+        if (typeof detail === 'string' && detail) {
+          toast.error(detail)
+        } else if (!axiosError.response || status === 502 || status === 503 || status === 504) {
+          toast.error('The SentinelWatch API is not reachable yet. It may still be starting. Wait a moment and try again.')
+        } else {
+          toast.error(describeApiError(error).message)
+        }
       }
     }
   }

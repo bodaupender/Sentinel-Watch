@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from 'react'
-import { useParams } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import { MoreHorizontal, FileText as FileTextIcon, Cpu, Info, Network, Shield, Flag, FlagOff, Clock, AlertCircle, User, Copy, Plus, ExternalLink } from 'lucide-react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@components/ui/card'
@@ -37,6 +37,12 @@ interface AlertDetail {
   mitre_tactics: string[] | null
   correlation_key: string | null
   finding_count: number
+  occurrence_count?: number
+  confidence?: number | null
+  first_seen?: string | null
+  last_seen?: string | null
+  escalation?: { severity?: string; confidence?: number; seen?: string; sequence?: number; digest?: string } | null
+  evidence_pinned?: boolean
   summary: string
   description: string | null
   evidence_id?: string | null
@@ -240,6 +246,27 @@ export function AlertInvestigationPage() {
     },
   })
 
+  const reopenMutation = useMutation({
+    mutationFn: async () => (await api.post(`/api/v1/alerts/${id}/reopen`)).data,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['alert', 'detail', id] })
+      queryClient.invalidateQueries({ queryKey: ['alert', 'history', id] })
+      queryClient.invalidateQueries({ queryKey: ['alerts'] })
+      toast.success('Alert reopened')
+    },
+    onError: (error) => toast.error(getApiError(error)),
+  })
+
+  const holdMutation = useMutation({
+    mutationFn: async (pinned: boolean) =>
+      (await api.put(`/api/v1/storage/holds/${id}`, null, { params: { pinned } })).data,
+    onSuccess: (data: { pinned?: boolean }) => {
+      queryClient.invalidateQueries({ queryKey: ['alert', 'detail', id] })
+      toast.success(data?.pinned ? 'Evidence protected under a storage hold' : 'Evidence hold released')
+    },
+    onError: (error) => toast.error(getApiError(error)),
+  })
+
   const getStatusBadge = (status: string) => {
     const variants: Record<string, string> = {
       new: 'badge-high',
@@ -253,14 +280,14 @@ export function AlertInvestigationPage() {
     return cn('badge', variants[status] || 'badge-info')
   }
 
+  // Resolved and suppressed outcomes carry a disposition and are applied
+  // through the Resolve dialog, which sets resolved_at and resolution.
   const statusOptions = [
     { value: 'new', label: 'New' },
     { value: 'investigating', label: 'Investigating' },
     { value: 'true_positive', label: 'True Positive' },
     { value: 'false_positive', label: 'False Positive' },
     { value: 'benign', label: 'Benign' },
-    { value: 'resolved', label: 'Resolved' },
-    { value: 'suppressed', label: 'Suppressed' },
   ]
 
   const resolutionOptions = [
@@ -337,6 +364,12 @@ export function AlertInvestigationPage() {
                 {mitreTechniques[0]}
               </Badge>
             )}
+            {alert.evidence_pinned && (
+              <Badge className="badge-info text-xs">Evidence protected</Badge>
+            )}
+            {alert.escalation?.severity && (
+              <Badge className="badge-high text-xs">Escalated to {alert.escalation.severity}</Badge>
+            )}
           </div>
           <h1 className="text-2xl font-bold">{alert.summary}</h1>
           <p className="text-muted-foreground text-sm mt-1">{alert.description}</p>
@@ -350,6 +383,22 @@ export function AlertInvestigationPage() {
             <FlagOff className="mr-2 h-4 w-4" />
             Resolve
           </Button>
+          {(alert.status !== 'new' || alert.resolution) && (
+            <Button variant="outline" onClick={() => reopenMutation.mutate()} disabled={reopenMutation.isPending}>
+              {reopenMutation.isPending ? 'Reopening…' : 'Reopen'}
+            </Button>
+          )}
+          {alert.evidence_id && (
+            <Button
+              variant="outline"
+              onClick={() => holdMutation.mutate(!alert.evidence_pinned)}
+              disabled={holdMutation.isPending}
+              title="Storage hold keeps evidence past the 72-hour retention policy. Organization administrators only."
+            >
+              <Shield className="mr-2 h-4 w-4" />
+              {alert.evidence_pinned ? 'Release evidence hold' : 'Protect evidence'}
+            </Button>
+          )}
           <Button variant="outline" onClick={() => setActiveTab('notes')}>
             <FileTextIcon className="mr-2 h-4 w-4" />
             Add Note
@@ -461,7 +510,10 @@ export function AlertInvestigationPage() {
               </CardHeader>
               <CardContent>
                 <div className="text-lg font-bold">{alert.agent_hostname || 'Unknown'}</div>
-                <p className="text-xs text-muted-foreground">{alert.agent_id}</p>
+                <p className="break-all text-xs text-muted-foreground">{alert.agent_id}</p>
+                <Link to={`/endpoints/${alert.agent_id}`} className="mt-1 inline-block text-xs text-primary hover:underline">
+                  View endpoint details
+                </Link>
               </CardContent>
             </Card>
             <Card>
@@ -529,15 +581,52 @@ export function AlertInvestigationPage() {
               <div className="grid gap-4 md:grid-cols-2">
                 <div>
                   <Label className="text-xs font-medium text-muted-foreground">Correlation Key</Label>
-                  <p className="font-mono text-sm">{alert.correlation_key || 'N/A'}</p>
+                  <p className="break-all font-mono text-sm">{alert.correlation_key || 'N/A'}</p>
                 </div>
                 <div>
                   <Label className="text-xs font-medium text-muted-foreground">Finding Count</Label>
                   <p className="font-mono text-sm">{alert.finding_count}</p>
                 </div>
                 <div>
+                  <Label className="text-xs font-medium text-muted-foreground">Correlated Occurrences</Label>
+                  <p className="font-mono text-sm">{alert.occurrence_count ?? 1}</p>
+                  <p className="text-xs text-muted-foreground">Repeated observations grouped on this one alert</p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-muted-foreground">Confidence</Label>
+                  <p className="font-mono text-sm">{alert.confidence != null ? `${alert.confidence}%` : 'Not provided'}</p>
+                  <p className="text-xs text-muted-foreground">Rule score, not a calibrated probability</p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-muted-foreground">First Seen</Label>
+                  <p className="font-mono text-sm">{alert.first_seen ? formatDate(alert.first_seen) : 'Not provided'}</p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-muted-foreground">Last Seen</Label>
+                  <p className="font-mono text-sm">{alert.last_seen ? formatDate(alert.last_seen) : 'Not provided'}</p>
+                </div>
+                {alert.escalation && (alert.escalation.severity || alert.escalation.seen) && (
+                  <div className="md:col-span-2 rounded-md border border-orange-500/40 bg-orange-500/5 p-3">
+                    <Label className="text-xs font-medium text-orange-500">Latest Severity Escalation</Label>
+                    <p className="text-sm">
+                      Escalated to {alert.escalation.severity ?? 'a higher severity'}
+                      {alert.escalation.seen ? ` at ${formatDate(alert.escalation.seen)}` : ''}.
+                      Original evidence is retained; this summary is the latest escalation only.
+                    </p>
+                    {alert.escalation.digest && (
+                      <p className="mt-1 break-all font-mono text-[11px] text-muted-foreground">
+                        Observation digest {alert.escalation.digest}
+                      </p>
+                    )}
+                  </div>
+                )}
+                <div>
                   <Label className="text-xs font-medium text-muted-foreground">Assignee</Label>
                   <p className="font-mono text-sm">{alert.assignee || 'Unassigned'}</p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-muted-foreground">Evidence Hold</Label>
+                  <p className="font-mono text-sm">{alert.evidence_pinned ? 'Protected' : 'Not protected'}</p>
                 </div>
                 <div>
                   <Label className="text-xs font-medium text-muted-foreground">Created</Label>
@@ -556,10 +645,18 @@ export function AlertInvestigationPage() {
                   <p className="font-mono text-sm">{alert.resolved_at ? formatDate(alert.resolved_at) : 'Not resolved'}</p>
                 </div>
                 <div>
+                  <Label className="text-xs font-medium text-muted-foreground">Resolution</Label>
+                  <p className="font-mono text-sm">{alert.resolution || 'N/A'}</p>
+                </div>
+                <div>
                   <Label className="text-xs font-medium text-muted-foreground">Resolved By</Label>
                   <p className="font-mono text-sm">{alert.resolved_by || 'N/A'}</p>
                 </div>
               </div>
+              <p className="text-xs text-muted-foreground">
+                Supporting telemetry older than the 72-hour retention policy may have expired. Evidence attached to a protected alert stays available
+                under its hold. Process, service and event context is shown only when the API returns it; it is never inferred.
+              </p>
             </CardContent>
           </Card>
         </TabsContent>

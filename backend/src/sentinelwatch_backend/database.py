@@ -14,6 +14,13 @@ from sqlalchemy.orm import DeclarativeBase
 
 from .config import get_config
 from .logging import get_logger
+from .security.database_isolation import (
+    redact_database_url,
+    project_dotenv_allowed,
+    UnsafeTestDatabaseError,
+    validate_database_target,
+    verify_test_database_identity,
+)
 
 
 logger = get_logger(__name__)
@@ -71,7 +78,10 @@ def get_engine():
     global _engine
     if _engine is None:
         config = get_config()
+        validate_database_target(config.database.url, operation="connect")
         is_sqlite = "sqlite" in config.database.url
+        if not is_sqlite and not project_dotenv_allowed():
+            raise UnsafeTestDatabaseError("Call init_database before isolated PostgreSQL access.")
         engine_kwargs: dict = {}
         if not is_sqlite:
             engine_kwargs["pool_size"] = config.database.pool_size
@@ -111,7 +121,8 @@ async def init_database() -> None:
     global _engine, _session_factory
 
     config = get_config()
-    logger.info("database_initializing", url=config.database.url)
+    validate_database_target(config.database.url, operation="connect")
+    logger.info("database_initializing", url=redact_database_url(config.database.url))
 
     is_sqlite = "sqlite" in config.database.url
     engine_kwargs: dict = {}
@@ -121,7 +132,7 @@ async def init_database() -> None:
         engine_kwargs["pool_timeout"] = config.database.pool_timeout
         engine_kwargs["pool_recycle"] = config.database.pool_recycle
 
-    _engine = create_async_engine(
+    candidate = create_async_engine(
         config.database.url,
         echo=config.database.echo,
         connect_args=_sqlite_connect_args() if is_sqlite else {},
@@ -129,7 +140,15 @@ async def init_database() -> None:
     )
 
     if is_sqlite:
-        _configure_sqlite_engine(_engine)
+        _configure_sqlite_engine(candidate)
+    else:
+        try:
+            async with candidate.connect() as conn:
+                await verify_test_database_identity(conn, config.database.url)
+        except BaseException:
+            await candidate.dispose()
+            raise
+    _engine = candidate
 
     _session_factory = async_sessionmaker(
         _engine,

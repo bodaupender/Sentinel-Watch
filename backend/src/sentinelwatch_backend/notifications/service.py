@@ -7,7 +7,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -108,8 +108,14 @@ async def get_or_create_policy(db: AsyncSession, organization_id: str) -> Notifi
             cooldown_seconds=get_config().notifications.default_cooldown_seconds,
             max_emails_per_hour=get_config().notifications.max_emails_per_org_per_hour,
         )
-        db.add(policy)
-        await db.flush()
+        try:
+            async with db.begin_nested():
+                db.add(policy)
+                await db.flush()
+        except IntegrityError:
+            policy = await db.get(NotificationPolicy, organization_id)
+            if policy is None:
+                raise
     return policy
 
 
@@ -159,8 +165,21 @@ async def consume_one_time_token(
         return None
     if user_id is not None and row.user_id != user_id:
         return None
-    row.used_at = _now()
-    await db.flush()
+    # The conditional write, not the earlier read, decides the sole winner.
+    now = _now()
+    claimed = await db.execute(
+        update(OneTimeToken)
+        .where(
+            OneTimeToken.id == row.id,
+            OneTimeToken.used_at.is_(None),
+            OneTimeToken.expires_at > now,
+        )
+        .values(used_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        return None
+    await db.refresh(row)
     return row
 
 
@@ -318,8 +337,8 @@ async def create_outbox_email(
         category=category,
         severity=severity,
         subject=rendered.subject,
-        html_body=rendered.html_body,
-        text_body=rendered.text_body,
+        html_body="" if reason and kind in {"verification_code", "password_reset", "invitation", "email_verification"} else rendered.html_body,
+        text_body="" if reason and kind in {"verification_code", "password_reset", "invitation", "email_verification"} else rendered.text_body,
         idempotency_key=idempotency_key,
         payload=_safe_payload(ctx),
         status=status,
@@ -721,7 +740,7 @@ async def notify_new_alerts(
                     kind=kind,
                     severity=severity,
                     context=context,
-                    idempotency_base=f"alert|{alert.id}",
+                    idempotency_base=f"alert|{alert.id}|{severity}",
                     action_path=f"/alert/{alert.id}",
                     alert_gate=True,
                     respect_cooldown=True,

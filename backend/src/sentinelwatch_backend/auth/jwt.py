@@ -29,7 +29,7 @@ REFRESH_TOKEN_TYPE = "refresh"
 AGENT_TOKEN_TYPE = "agent"
 
 # Claims this module owns. Callers cannot set or shadow them through ``data``.
-_RESERVED_CLAIMS = frozenset({"exp", "iat", "type", "iss", "jti"})
+_RESERVED_CLAIMS = frozenset({"exp", "iat", "type", "iss", "jti", "aud"})
 
 
 class InvalidTokenError(ValueError):
@@ -59,6 +59,7 @@ def _encode(
         "iat": now,
         "type": token_type,
         "iss": config.auth.jwt_issuer,
+        "aud": config.auth.jwt_audience,
         # Unique id. Without it, two tokens minted for the same subject in the
         # same second carry identical claims and therefore identical bytes
         # (HMAC is deterministic), which makes rotation a no-op and lets a
@@ -102,9 +103,9 @@ def create_refresh_token(
 def decode_token(token: str, *, expected_type: str) -> Dict[str, Any]:
     """Decode a token and require it to be of ``expected_type``.
 
-    Verifies signature, allowed algorithm, expiration, issuer and the token
-    type. ``expected_type`` is keyword-only and mandatory so no call site can
-    accidentally accept whatever token happens to be presented.
+    Verifies signature, allowed algorithm, expiration, issuer, audience and the
+    token type. ``expected_type`` is keyword-only and mandatory so no call site
+    can accidentally accept whatever token happens to be presented.
     """
     config = get_config()
     try:
@@ -113,7 +114,14 @@ def decode_token(token: str, *, expected_type: str) -> Dict[str, Any]:
             config.auth.jwt_secret,
             algorithms=[config.auth.jwt_algorithm],
             issuer=config.auth.jwt_issuer,
-            options={"require_exp": True, "require_iat": True, "require_sub": True},
+            audience=config.auth.jwt_audience,
+            options={
+                "require_exp": True,
+                "require_iat": True,
+                "require_sub": True,
+                "require_iss": True,
+                "require_aud": True,
+            },
         )
     except PyJWTError as exc:
         raise InvalidTokenError("Invalid token") from exc
@@ -130,3 +138,45 @@ def verify_token(token: str, *, expected_type: str = ACCESS_TOKEN_TYPE) -> bool:
         return True
     except ValueError:
         return False
+
+
+def password_state_micros(changed_at: Optional[datetime]) -> int:
+    """Opaque password-change state bound into newly issued access tokens."""
+    if changed_at is None:
+        return 0
+    if changed_at.tzinfo is None:
+        changed_at = changed_at.replace(tzinfo=timezone.utc)
+    return int(changed_at.timestamp() * 1_000_000)
+
+
+def access_token_matches_password_state(
+    payload: Dict[str, Any],
+    password_changed_at: Optional[datetime],
+) -> bool:
+    """Return False when an access token predates the current password state.
+
+    Tokens minted since Phase 67 carry a ``pwd_ts`` claim with the microsecond
+    password-change timestamp, so a token issued before a reset is rejected
+    immediately even inside the same clock second. Older tokens without the
+    claim fall back to comparing second-granularity ``iat`` with the floored
+    change time.
+    """
+    current_state = password_state_micros(password_changed_at)
+    if "pwd_ts" in payload:
+        try:
+            token_state = int(payload["pwd_ts"])
+        except (TypeError, ValueError):
+            return False
+        return token_state == current_state
+    if current_state == 0:
+        return True
+    if password_changed_at is None:
+        return False
+    changed_at = password_changed_at
+    if changed_at.tzinfo is None:
+        changed_at = changed_at.replace(tzinfo=timezone.utc)
+    try:
+        issued_at = datetime.fromtimestamp(float(payload["iat"]), tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return issued_at >= changed_at.replace(microsecond=0)

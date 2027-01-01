@@ -20,6 +20,7 @@ import { EmptyState, LoadingState } from '@components/ui/states'
 import { ApiErrorState, ApiPendingState } from '@components/ApiState'
 import { isQueryPaused } from '@lib/queryState'
 import { useAuthStore } from '@hooks/useAuthStore'
+import { SuppressionPanel } from '@components/SuppressionPanel'
 
 interface CustomRule {
   condition?: string
@@ -352,9 +353,10 @@ export function DetectionRulesPage() {
       </Card>
 
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList>
+        <TabsList className="flex h-auto flex-wrap justify-start">
           <TabsTrigger value="builtin">Built-in rules ({builtinQuery.data?.length ?? '…'})</TabsTrigger>
           <TabsTrigger value="custom">Custom rules ({customQuery.data?.length ?? '…'})</TabsTrigger>
+          <TabsTrigger value="suppressions">Suppressions</TabsTrigger>
         </TabsList>
 
         <TabsContent value="builtin">
@@ -517,6 +519,10 @@ export function DetectionRulesPage() {
               )}
             </CardContent>
           </Card>
+        </TabsContent>
+
+        <TabsContent value="suppressions">
+          <SuppressionPanel />
         </TabsContent>
       </Tabs>
 

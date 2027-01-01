@@ -14,7 +14,7 @@ export function LiveUpdatesBridge() {
   const queryClient = useQueryClient()
 
   useEffect(() => {
-    if (!isAuthenticated || !accessToken) return
+    if (!isAuthenticated || !accessToken || !organizationId) return
 
     let stopped = false
     let controller: AbortController | undefined
@@ -41,6 +41,9 @@ export function LiveUpdatesBridge() {
             signal: controller.signal,
           })
 
+          // A denied role cannot be fixed by retrying. A changed tenant or
+          // access token re-runs this effect. Polling remains available.
+          if (stopped || response.status === 403 || response.status === 404) return
           if (response.status === 401) {
             await useAuthStore.getState().refreshAccessToken()
             retryDelay = 1000

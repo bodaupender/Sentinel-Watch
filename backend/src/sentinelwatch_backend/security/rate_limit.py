@@ -68,7 +68,7 @@ class TokenBucketRateLimiter:
             return allowed, retry_after
 
 
-def _rate_limit_for_path(path: str, config):
+def _rate_limit_for_path(path: str, config, method: str = "GET"):
     """Map a request path to its rate-limit class.
 
     Agent endpoints are served at /agent/v1 (their router has no /api parent
@@ -83,6 +83,11 @@ def _rate_limit_for_path(path: str, config):
         return None
     if path.startswith("/api/v1/auth/"):
         return "auth", config.auth_limit, config.auth_burst
+    # Invitation creation, acceptance and resend can generate email or
+    # accounts. Share one budget across tenant IDs without throttling lists.
+    if (method == "POST" and path.startswith("/api/v1/organizations/")
+            and "invitations" in path.split("/")):
+        return "invitation", config.auth_limit, config.auth_burst
     return "default", config.default_limit, config.default_burst
 
 
@@ -93,7 +98,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.limiter = limiter or TokenBucketRateLimiter()
 
     async def dispatch(self, request: Request, call_next):
-        limits = _rate_limit_for_path(request.url.path, self.config)
+        limits = _rate_limit_for_path(request.url.path, self.config, request.method)
         if not self.config.enabled or limits is None or request.method == "OPTIONS":
             return await call_next(request)
 

@@ -78,8 +78,8 @@ export function buildContentSecurityPolicy({
     if (origin) connectSrc.push(origin)
   }
   if (isDevelopment) {
-    // Vite HMR client websocket.
-    connectSrc.push('ws://127.0.0.1:*', 'ws://localhost:*')
+    // Vite HMR client websocket, both plain loopback and loopback HTTPS dev.
+    connectSrc.push('ws://127.0.0.1:*', 'ws://localhost:*', 'wss://127.0.0.1:*', 'wss://localhost:*')
   }
 
   const scriptSrc = ["'self'"]
