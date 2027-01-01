@@ -583,3 +583,40 @@ async def test_postgresql_runtime_snapshot_window_when_configured():
             await conn.execute(text("DELETE FROM organizations WHERE id = :o"), {"o": org_id})
         await engine.dispose()
 
+
+
+@pytest.mark.asyncio
+async def test_newest_inventory_before_pagination_and_numeric_search(test_config, db_session):
+    now = _now() - timedelta(seconds=35)
+    org = Organization(id="org-a", name="Org A", slug="org-a")
+    viewer = _viewer()
+    rows = [org, viewer, _agent("agent-a", org.id, "endpoint-a")]
+    for slot, name in enumerate(("alpha.exe", "zed.exe")):
+        process = _process(f"p{slot}", "agent-a", now, 101 + slot, name,
+                           create_time=now - timedelta(seconds=80 - slot * 70))
+        process.snapshot_complete = True
+        process.snapshot_slot = slot
+        rows.append(process)
+    for scan in range(4):
+        for slot, name in enumerate(("Alpha", "Bravo", "Zulu")):
+            state = "stopped" if slot and scan >= 3 - slot or scan == 3 else "running"
+            service = _service(f"s{scan}-{slot}", "agent-a",
+                               now - timedelta(seconds=30 * (2 - scan)), name, status=state)
+            service.snapshot_complete = scan < 3
+            service.snapshot_slot = slot
+            rows.append(service)
+    await _seed_tenant_rows(db_session, rows)
+    app = _make_app(db_session, viewer, org)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            path = "/api/v1/telemetry/processes?sort=create_time&order=desc&limit=1"
+            assert (await _get(client, path)).json()["data"][0]["pid"] == 102
+            assert (await _get(client, path + "&search=101")).json()["data"][0]["pid"] == 101
+            services = "/api/v1/telemetry/services?sort=changed_at&order=desc"
+            data = (await _get(client, services)).json()["data"]
+            assert [row["name"] for row in data] == ["Bravo", "Zulu", "Alpha"]
+            assert data[0]["changed_at"] and data[1]["changed_at"]
+            assert data[2]["changed_at"] is None
+            assert (await _get(client, services + "&limit=1&page=2")).json()["data"][0]["name"] == "Zulu"
+    finally:
+        app.dependency_overrides.clear()

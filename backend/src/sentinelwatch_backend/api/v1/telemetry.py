@@ -178,7 +178,7 @@ async def list_processes(
     page: int = Query(1, ge=1),
     limit: int = Query(50, ge=1, le=1000),
     skip: Optional[int] = Query(None, ge=0),
-    sort: str = Query("collected_at", pattern="^(collected_at|pid|name|cpu_percent|memory_percent)$"),
+    sort: str = Query("collected_at", pattern="^(create_time|collected_at|pid|name|cpu_percent|memory_percent)$"),
     order: str = Query("desc", pattern="^(asc|desc)$"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_analyst),
@@ -201,7 +201,13 @@ async def list_processes(
     if end_time: filters.append(ProcessTelemetry.collected_at <= end_time)
     if search:
         term = f"%{search}%"
-        filters.append(or_(ProcessTelemetry.name.ilike(term), ProcessTelemetry.cmdline.ilike(term), ProcessTelemetry.exe.ilike(term)))
+        matches = [ProcessTelemetry.name.ilike(term), ProcessTelemetry.cmdline.ilike(term),
+                   ProcessTelemetry.exe.ilike(term)]
+        # Keep text matching for numeric executable names too.
+        number = search.strip()
+        if number.isascii() and number.isdecimal() and len(number) <= 10 and int(number) <= 2147483647:
+            matches.append(ProcessTelemetry.pid == int(number))
+        filters.append(or_(*matches))
 
     ranked = select(
         ProcessTelemetry.id.label("id"),
@@ -222,7 +228,7 @@ async def list_processes(
         .outerjoin(Agent, ProcessTelemetry.agent_id == Agent.id)
         .join(ranked, and_(ProcessTelemetry.id == ranked.c.id, ranked.c.row_number == 1))
         .where(*filters)
-        .order_by(sort_order, ProcessTelemetry.id).offset(offset).limit(limit)
+        .order_by(sort_order.nulls_last(), ProcessTelemetry.id).offset(offset).limit(limit)
     )).all()
 
     data = []
@@ -351,6 +357,50 @@ async def get_process(
     return item
 
 
+def _recent_service_changes(organization_id, agent_id, snapshot_at):
+    """Last observed difference across complete snapshots in the past 15 minutes.
+
+    Rank the entire endpoint inventory before applying UI filters. A service
+    absent from the preceding complete scan is newly observed. The oldest
+    scan is a comparison point, never a batch of new installations.
+    """
+    service = ServiceTelemetry
+    keys = (service.agent_id, service.name)
+    fields = ("status", "pid", "start_type", "account", "binary_path")
+    stamp = service.collected_at
+    history = select(
+        service.agent_id, service.name, stamp,
+        func.dense_rank().over(partition_by=service.agent_id, order_by=stamp).label("scan"),
+        *(getattr(service, field) for field in fields),
+        *(func.lag(getattr(service, field)).over(
+            partition_by=keys, order_by=stamp
+        ).label("prev_" + field) for field in fields),
+    ).where(
+        service.agent_id.in_(_organization_agents(organization_id)),
+        service.snapshot_complete.is_(True),
+        stamp.between(snapshot_at - timedelta(minutes=15), snapshot_at),
+    )
+    if agent_id:
+        history = history.where(service.agent_id == agent_id)
+    scans = history.subquery()
+    cols = scans.c
+    previous_scan = func.lag(cols.scan).over(
+        partition_by=(cols.agent_id, cols.name), order_by=cols.collected_at
+    )
+    changed = and_(
+        cols.scan > 1,
+        or_(func.coalesce(previous_scan, 0) != cols.scan - 1,
+            *(cols[field].is_distinct_from(cols["prev_" + field]) for field in fields)),
+    )
+    observations = select(
+        cols.agent_id, cols.name, case((changed, cols.collected_at)).label("changed_at")
+    ).subquery()
+    return select(
+        observations.c.agent_id, observations.c.name,
+        func.max(observations.c.changed_at).label("changed_at"),
+    ).group_by(observations.c.agent_id, observations.c.name).subquery()
+
+
 @router.get("/services", response_model=dict)
 async def list_services(
     agent_id: Optional[str] = Query(None, description="Filter by agent ID"),
@@ -360,7 +410,7 @@ async def list_services(
     page: int = Query(1, ge=1),
     skip: Optional[int] = Query(None, ge=0),
     limit: int = Query(50, ge=1, le=1000),
-    sort: str = Query("collected_at", pattern="^(collected_at|name|status|start_type)$"),
+    sort: str = Query("collected_at", pattern="^(changed_at|collected_at|name|status|start_type)$"),
     order: str = Query("desc", pattern="^(asc|desc)$"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_analyst),
@@ -390,18 +440,36 @@ async def list_services(
         select(func.count()).select_from(ranked).where(ranked.c.row_number == 1)
     )).scalar_one()
     offset = skip if skip is not None else (page - 1) * limit
-    sort_column = getattr(ServiceTelemetry, sort)
-    sort_order = desc(sort_column) if order == "desc" else sort_column.asc()
-    rows = (await db.execute(
+    query = (
         select(ServiceTelemetry, Agent.hostname)
         .outerjoin(Agent, ServiceTelemetry.agent_id == Agent.id)
         .join(ranked, and_(ServiceTelemetry.id == ranked.c.id, ranked.c.row_number == 1))
-        .where(*filters).order_by(sort_order, ServiceTelemetry.id).offset(offset).limit(limit)
-    )).all()
+        .where(*filters)
+    )
+    use_changes = sort == "changed_at" and snapshot_at is not None and not is_stale
+    if use_changes:
+        changes = _recent_service_changes(organization.id, agent_id, snapshot_at)
+        query = query.outerjoin(changes, and_(
+            changes.c.agent_id == ServiceTelemetry.agent_id,
+            changes.c.name == ServiceTelemetry.name,
+            ServiceTelemetry.snapshot_complete.is_(True),
+            changes.c.changed_at <= ServiceTelemetry.collected_at,
+        )).add_columns(changes.c.changed_at)
+        sort_column = changes.c.changed_at
+    else:
+        sort_column = getattr(ServiceTelemetry, sort, ServiceTelemetry.collected_at)
+    sort_order = desc(sort_column) if order == "desc" else sort_column.asc()
+    rows = (await db.execute(query.order_by(
+        sort_order.nulls_last(), ServiceTelemetry.collected_at.desc(),
+        ServiceTelemetry.name, ServiceTelemetry.id
+    ).offset(offset).limit(limit))).all()
     data = []
-    for service, hostname in rows:
+    for row in rows:
+        service, hostname = row[0], row[1]
         item = ServiceTelemetryResponse.model_validate(service, from_attributes=True).model_dump()
         item["agent_hostname"] = hostname
+        if use_changes:
+            item["changed_at"] = row[2]
         data.append(item)
     return {
         "data": data, "total": total,

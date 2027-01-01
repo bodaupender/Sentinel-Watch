@@ -5,7 +5,7 @@ import { useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import api from '@lib/api'
 import { downloadApiFile } from '@lib/download'
-import { asArray, formatRelative, getApiError } from '@lib/api-contracts'
+import { asArray, formatDate, formatRelative, getApiError } from '@lib/api-contracts'
 import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@components/ui/table'
 import { Input } from '@components/ui/input'
@@ -23,6 +23,7 @@ interface ServiceTelemetry {
   agent_id: string
   agent_hostname: string | null
   collected_at: string
+  changed_at?: string | null
   sequence: number
   name: string
   display_name: string | null
@@ -49,7 +50,7 @@ interface ServiceListResponse {
   stale_agents?: number
 }
 
-type SortKey = 'collected_at' | 'name' | 'status' | 'start_type'
+type SortKey = 'changed_at' | 'collected_at' | 'name' | 'status' | 'start_type'
 
 const WRITABLE_PATH_PATTERN = /\\(users|temp|tmp|appdata|public|downloads|programdata)\\/i
 
@@ -69,8 +70,8 @@ export function ServicesPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
-  const [sort, setSort] = useState<SortKey>('name')
-  const [order, setOrder] = useState<'asc' | 'desc'>('asc')
+  const [sort, setSort] = useState<SortKey>('changed_at')
+  const [order, setOrder] = useState<'asc' | 'desc'>('desc')
   const [agentId, setAgentId] = useState(searchParams.get('agent_id') ?? 'all')
   const [status, setStatus] = useState('all')
   const [startType, setStartType] = useState('all')
@@ -116,7 +117,7 @@ export function ServicesPage() {
     if (sort === column) setOrder((current) => (current === 'asc' ? 'desc' : 'asc'))
     else {
       setSort(column)
-      setOrder('asc')
+      setOrder(column === 'changed_at' || column === 'collected_at' ? 'desc' : 'asc')
     }
   }
 
@@ -150,9 +151,9 @@ export function ServicesPage() {
         description="Current service configuration and state from the latest reporting snapshot of each endpoint."
         meta={
           <>
-            <span>Indicators highlight configuration risk, not confirmed compromise</span>
+            <span>Recent changes compare complete scans over 15 minutes. A dash means no observed change or insufficient history.</span>
             <span aria-hidden="true">·</span>
-            <span>{result?.snapshot_at ? `Latest snapshot ${formatRelative(result.snapshot_at)}` : 'No snapshot timestamp reported'}</span>
+            <span>{result?.snapshot_at ? `Latest snapshot ${formatRelative(result.snapshot_at)} · ${formatDate(result.snapshot_at)}` : 'No snapshot timestamp reported'}</span>
           </>
         }
         actions={
@@ -222,12 +223,20 @@ export function ServicesPage() {
         <CardHeader>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <CardTitle className="text-base">Current services {result ? `(${result.total})` : ''}</CardTitle>
-            <div className="flex items-center gap-2">
-              <Select value={sort} onValueChange={(value) => setSort(value as SortKey)}>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="outline" size="sm" disabled={servicesQuery.isFetching}
+                onClick={() => void servicesQuery.refetch()}>
+                {servicesQuery.isFetching ? 'Refreshing…' : 'Refresh'}
+              </Button>
+              <Select value={sort} onValueChange={(value) => {
+                setSort(value as SortKey)
+                setOrder(['name', 'status', 'start_type'].includes(value) ? 'asc' : 'desc')
+              }}>
                 <SelectTrigger className="w-44" aria-label="Sort services">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value="changed_at">Recent changes</SelectItem>
                   <SelectItem value="name">Service name</SelectItem>
                   <SelectItem value="status">State</SelectItem>
                   <SelectItem value="start_type">Startup type</SelectItem>
@@ -282,6 +291,7 @@ export function ServicesPage() {
                               Startup {sortIcon('start_type')}
                             </button>
                           </TableHead>
+                          <TableHead>{sort === 'changed_at' ? 'Change observed (15 min)' : 'Collected'}</TableHead>
                           <TableHead>Account</TableHead>
                           <TableHead>Executable</TableHead>
                           <TableHead className="text-right">Details</TableHead>
@@ -306,6 +316,11 @@ export function ServicesPage() {
                               </TableCell>
                               <TableCell>
                                 <Badge className="badge-info">{service.start_type}</Badge>
+                              </TableCell>
+                              <TableCell className="whitespace-nowrap text-xs">
+                                {sort === 'changed_at'
+                                  ? (service.changed_at ? formatDate(service.changed_at) : '—')
+                                  : formatDate(service.collected_at)}
                               </TableCell>
                               <TableCell className="max-w-[160px] truncate text-sm" title={service.account ?? undefined}>
                                 {service.account ?? '—'}

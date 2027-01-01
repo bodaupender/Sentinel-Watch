@@ -56,14 +56,14 @@ interface ProcessListResponse {
   stale_agents?: number
 }
 
-type SortKey = 'collected_at' | 'pid' | 'name' | 'cpu_percent' | 'memory_percent'
+type SortKey = 'create_time' | 'collected_at' | 'pid' | 'name' | 'cpu_percent' | 'memory_percent'
 
 export function ProcessesPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
-  const [sort, setSort] = useState<SortKey>('name')
-  const [order, setOrder] = useState<'asc' | 'desc'>('asc')
+  const [sort, setSort] = useState<SortKey>('create_time')
+  const [order, setOrder] = useState<'asc' | 'desc'>('desc')
   const [agentId, setAgentId] = useState(searchParams.get('agent_id') ?? 'all')
   const [username, setUsername] = useState('')
   const pageSize = 50
@@ -143,7 +143,7 @@ export function ProcessesPage() {
             <span>Deduplicated by endpoint, PID and process start time</span>
             <span aria-hidden="true">·</span>
             <span>
-              {result?.snapshot_at ? `Latest snapshot ${formatRelative(result.snapshot_at)}` : 'No snapshot timestamp reported'}
+              {result?.snapshot_at ? `Latest snapshot ${formatRelative(result.snapshot_at)} · ${formatDate(result.snapshot_at)}` : 'No snapshot timestamp reported'}
             </span>
           </>
         }
@@ -161,7 +161,7 @@ export function ProcessesPage() {
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 aria-label="Search processes"
-                placeholder="Search process name, executable or command line…"
+                placeholder="Search PID, name, path or command line…"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
                 className="pl-9"
@@ -200,12 +200,20 @@ export function ProcessesPage() {
             <CardTitle className="text-base">
               Current processes {result ? `(${result.total})` : ''}
             </CardTitle>
-            <div className="flex items-center gap-2">
-              <Select value={sort} onValueChange={(value) => setSort(value as SortKey)}>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="outline" size="sm" disabled={processesQuery.isFetching}
+                onClick={() => void processesQuery.refetch()}>
+                {processesQuery.isFetching ? 'Refreshing…' : 'Refresh'}
+              </Button>
+              <Select value={sort} onValueChange={(value) => {
+                setSort(value as SortKey)
+                setOrder(['name', 'status', 'start_type'].includes(value) ? 'asc' : 'desc')
+              }}>
                 <SelectTrigger className="w-44" aria-label="Sort processes">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value="create_time">Start time</SelectItem>
                   <SelectItem value="name">Process name</SelectItem>
                   <SelectItem value="pid">PID</SelectItem>
                   <SelectItem value="cpu_percent">CPU usage</SelectItem>
@@ -236,7 +244,7 @@ export function ProcessesPage() {
                   description={
                     result?.is_stale
                       ? 'No endpoint has reported process telemetry inside the backend freshness window. Reconnect an agent and wait for its next collection.'
-                      : 'Adjust the search, user or endpoint filter, or wait for the next agent collection.'
+                      : 'Only active processes from the latest snapshot are shown. Keep the process open and refresh after a new snapshot arrives.'
                   }
                 />
               ) : (
@@ -267,7 +275,11 @@ export function ProcessesPage() {
                             </button>
                           </TableHead>
                           <TableHead>User</TableHead>
-                          <TableHead>Started</TableHead>
+                          <TableHead>
+                            <button type="button" className="inline-flex items-center gap-1" onClick={() => handleSort('create_time')}>
+                              Started {sortIcon('create_time')}
+                            </button>
+                          </TableHead>
                           <TableHead>Command line</TableHead>
                         </TableRow>
                       </TableHeader>
