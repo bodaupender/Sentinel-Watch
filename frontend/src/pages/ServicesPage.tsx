@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { serviceLink } from '@lib/serviceLink'
 import { Link, useSearchParams } from 'react-router-dom'
 import { ArrowDown, ArrowUp, ArrowUpDown, Download, FilterX, Search, ServerCog, ShieldAlert } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
@@ -303,7 +304,7 @@ export function ServicesPage() {
                           return (
                             <TableRow key={service.id}>
                               <TableCell className="max-w-[240px]">
-                                <Link to={`/service/${service.id}`} className="font-medium hover:text-primary hover:underline">
+                                <Link to={serviceLink(service.agent_id, service.name)} className="font-medium hover:text-primary hover:underline">
                                   {service.name}
                                 </Link>
                                 <p className="truncate text-xs text-muted-foreground" title={service.display_name ?? undefined}>
@@ -337,7 +338,7 @@ export function ServicesPage() {
                               </TableCell>
                               <TableCell className="text-right">
                                 <Button asChild variant="ghost" size="sm">
-                                  <Link to={`/service/${service.id}`}>Inspect</Link>
+                                  <Link to={serviceLink(service.agent_id, service.name)}>Inspect</Link>
                                 </Button>
                               </TableCell>
                             </TableRow>

@@ -29,6 +29,12 @@ export function Breadcrumbs({ className }: { className?: string }) {
   if (segments.length === 0) return null
 
   const crumbs = segments.map((segment, index) => {
+    if (index === 0 && segment === 'service') {
+      return { href: '/services', label: 'Services', isLast: false }
+    }
+    if (index === 1 && segments[0] === 'services' && segment === 'inspect') {
+      return { href: '/services/inspect', label: 'Service details', isLast: true }
+    }
     const href = `/${segments.slice(0, index + 1).join('/')}`
     const isLast = index === segments.length - 1
     const label = routeLabels[segment] ?? (segment.length > 12 ? `${segment.slice(0, 8)}…` : segment)

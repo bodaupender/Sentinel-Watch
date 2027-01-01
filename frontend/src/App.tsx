@@ -89,6 +89,8 @@ export default function App() {
         <Route path="/processes" element={<ProcessesPage />} />
         <Route path="/process-explorer" element={<ProcessExplorerPage />} />
         <Route path="/services" element={<ServicesPage />} />
+        <Route path="/service" element={<Navigate to="/services" replace />} />
+        <Route path="/services/inspect" element={<ServiceInvestigationPage />} />
         <Route path="/service/:id" element={<ServiceInvestigationPage />} />
         <Route path="/windows-events" element={<WindowsEventsPage />} />
         <Route path="/rules" element={<DetectionRulesPage />} />

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { serviceLink } from '@lib/serviceLink'
 import { Link, useParams } from 'react-router-dom'
 import {
   Activity,
@@ -449,7 +450,7 @@ export function EndpointDetailPage() {
             render={(service) => (
               <TableRow key={service.id}>
                 <TableCell>
-                  <Link to={`/service/${service.id}`} className="font-medium hover:text-primary hover:underline">
+                  <Link to={serviceLink(agent.id, service.name)} className="font-medium hover:text-primary hover:underline">
                     {service.name}
                   </Link>
                   <p className="text-xs text-muted-foreground">{service.display_name ?? '—'}</p>

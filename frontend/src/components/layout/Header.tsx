@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { serviceLink } from '@lib/serviceLink'
 import { useNavigate } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -68,6 +69,7 @@ interface ProcessSummary {
 }
 
 interface ServiceSummary {
+  agent_id: string
   id: string
   name: string
   display_name: string | null
@@ -383,7 +385,7 @@ export function Header({
               {(servicesSearch.data?.length ?? 0) > 0 && (
                 <SearchGroup label="Services" icon={<ServerCog className="h-3.5 w-3.5" />}>
                   {servicesSearch.data!.map((service) => (
-                    <SearchResult key={service.id} onClick={() => goTo(`/service/${service.id}`)}>
+                    <SearchResult key={service.id} onClick={() => goTo(serviceLink(service.agent_id, service.name))}>
                       <span className="min-w-0 flex-1 truncate">
                         <span className="font-mono text-xs">{service.name}</span>
                         <span className="ml-2 text-xs text-muted-foreground">{service.agent_hostname ?? 'unknown endpoint'}</span>

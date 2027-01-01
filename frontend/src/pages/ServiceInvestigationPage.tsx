@@ -1,8 +1,11 @@
 import { useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, Navigate, useParams, useSearchParams } from 'react-router-dom'
 import { AlertTriangle, ArrowLeft, Clock, Info, RefreshCw, ServerCog, Shield, ShieldAlert } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import api from '@lib/api'
+import { useAuthStore } from '@hooks/useAuthStore'
+import { describeApiError, MalformedResponseError } from '@lib/apiError'
+import { serviceLink } from '@lib/serviceLink'
 import { formatDate, isRecord } from '@lib/api-contracts'
 import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card'
 import { Badge } from '@components/ui/badge'
@@ -100,42 +103,103 @@ function Detail({ label, children }: { label: string; children: React.ReactNode 
   )
 }
 
+type Lookup = { kind: 'found'; service: ServiceDetail } | { kind: 'absent' | 'stale' | 'expired' }
+
+interface Inventory {
+  data: ServiceDetail[]
+  total_pages: number
+  is_stale: boolean
+}
+
+// The API name filter performs a substring match and treats "_" as a wildcard.
+// Never substitute another service or endpoint, even on a partially matching page.
+async function currentService(agent: string, name: string, signal: AbortSignal): Promise<Lookup> {
+  const params = new URLSearchParams({
+    agent_id: agent, name, sort: 'name', order: 'asc', limit: '1000',
+  })
+  for (let page = 1; ; page++) {
+    params.set('page', String(page))
+    const { data } = await api.get<Inventory>(`/api/v1/telemetry/services?${params}`, { signal, timeout: 15000 })
+    if (!Array.isArray(data?.data) || !Number.isSafeInteger(data.total_pages) || data.total_pages < 0) {
+      throw new MalformedResponseError()
+    }
+    if (data.is_stale) return { kind: 'stale' }
+    const service = data.data.find(row =>
+      row.agent_id === agent && row.name.toLowerCase() === name.toLowerCase()
+    )
+    if (service) return { kind: 'found', service }
+    if (page >= data.total_pages || !data.data.length) return { kind: 'absent' }
+  }
+}
+
 export function ServiceInvestigationPage() {
   const { id } = useParams<{ id: string }>()
+  const [params] = useSearchParams()
+  const agent = params.get('agent_id') ?? ''
+  const name = params.get('name') ?? ''
+  const organization = useAuthStore(state => state.selectedOrganizationId)
   const [activeTab, setActiveTab] = useState('overview')
 
-  const serviceQuery = useQuery<ServiceDetail>({
-    queryKey: ['service', 'detail', id],
-    queryFn: async () => (await api.get(`/api/v1/telemetry/services/${id}`)).data,
-    enabled: Boolean(id),
-    refetchInterval: 30_000,
-    retry: 1,
+  const serviceQuery = useQuery<Lookup>({
+    queryKey: ['service', 'detail', organization, id, agent, name],
+    queryFn: async ({ signal }) => {
+      if (!id) return currentService(agent, name, signal)
+      // Resolve a saved row URL once, then follow the live service identity.
+      try {
+        const { data } = await api.get<ServiceDetail>(
+          `/api/v1/telemetry/services/${encodeURIComponent(id)}`, { signal, timeout: 15000 }
+        )
+        if (!data?.agent_id || !data.name) throw new MalformedResponseError()
+        return { kind: 'found', service: data }
+      } catch (error) {
+        if (describeApiError(error).kind === 'not_found') return { kind: 'expired' }
+        throw error
+      }
+    },
+    enabled: Boolean(id || (agent && name)),
+    refetchInterval: id ? false : 30_000,
+    retry: false,
   })
 
-  const service = serviceQuery.data
-
+  if (!id && (!agent || !name)) return <Navigate to="/services" replace />
   if (serviceQuery.isLoading) return <LoadingState label="Loading service telemetry…" className="min-h-[50vh]" />
-  if (isQueryPaused({ data: serviceQuery.data, fetchStatus: serviceQuery.fetchStatus })) return <ApiPendingState resource="service telemetry" onRetry={() => void serviceQuery.refetch()} className="min-h-[50vh]" />
-  if (serviceQuery.isError) {
-    return <ApiErrorState error={serviceQuery.error} resource="service telemetry" onRetry={() => void serviceQuery.refetch()} className="min-h-[50vh]" />
+  if (isQueryPaused(serviceQuery)) return <ApiPendingState resource="service telemetry" onRetry={() => void serviceQuery.refetch()} className="min-h-[50vh]" />
+  const result = serviceQuery.data
+  const error = serviceQuery.isError ? describeApiError(serviceQuery.error) : null
+  const service = result?.kind === 'found' ? result.service : null
+  if (error && (!service || !error.retryable || id)) {
+    return (
+      <div>
+        <Link to="/services">Back to services</Link>
+        <ApiErrorState error={serviceQuery.error} resource="service telemetry" onRetry={() => void serviceQuery.refetch()} className="min-h-[50vh]" />
+      </div>
+    )
   }
   if (!service) {
+    const expired = result?.kind === 'expired'
+    const stale = result?.kind === 'stale'
     return (
       <EmptyState
         icon={<ServerCog className="h-10 w-10" />}
-        title="Service not found"
-        description="This service telemetry record is no longer available."
+        title={expired ? 'Service record unavailable' : stale ? 'Waiting for fresh service data' : 'Service absent from the latest scan'}
+        description={expired
+          ? 'This link points to an old inventory record. Open the service again from the latest list.'
+          : stale
+            ? 'The endpoint has no recent complete service snapshot. This view will check again automatically.'
+            : 'The selected service was not reported by this endpoint. Check the list or wait for the next scan.'}
         action={
-          <Button asChild variant="outline">
-            <Link to="/services">
-              <ArrowLeft className="mr-2 h-4 w-4" /> Back to services
-            </Link>
-          </Button>
+          <div className="flex gap-2">
+            <Button asChild variant="outline">
+              <Link to="/services"><ArrowLeft className="mr-2 h-4 w-4" /> Back to services</Link>
+            </Button>
+            {!expired && <Button disabled={serviceQuery.isFetching} onClick={() => void serviceQuery.refetch()}>Refresh</Button>}
+          </div>
         }
         className="min-h-[50vh]"
       />
     )
   }
+  if (id) return <Navigate replace to={serviceLink(service.agent_id, service.name)} />
 
   const indicators = deriveIndicators(service)
   const dependencies = Array.isArray(service.dependencies) ? service.dependencies : []
@@ -151,6 +215,11 @@ export function ServiceInvestigationPage() {
         </Button>
       </div>
 
+      {(error || serviceQuery.fetchStatus === 'paused') && (
+        <div role="status" className="mb-3 rounded border p-3 text-sm">
+          Refresh unavailable. Showing the last successful snapshot from {formatDate(service.collected_at)}.
+        </div>
+      )}
       <PageHeader
         title={service.display_name || service.name}
         description={`Service telemetry from ${service.agent_hostname ?? service.agent_id}`}
@@ -317,8 +386,7 @@ export function ServiceInvestigationPage() {
               <div className="mt-4 flex items-start gap-2 text-xs text-muted-foreground">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <p>
-                  The backend exposes the latest service telemetry record, not a configuration-change history. Historical changes cannot be
-                  reconstructed from this API.
+                  This view follows the selected Windows service on this endpoint. Each completed scan can supply a new record ID.
                 </p>
               </div>
             </CardContent>
