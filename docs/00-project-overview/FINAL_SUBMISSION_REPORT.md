@@ -19,6 +19,18 @@ This section supersedes the earlier revision-specific status below where they di
 - **Hosted deployment:** still the previous revision; not updated from this working tree.
 - **Publication state:** no commit, tag, push, staging, or hosted deploy was performed. Five existing Git stashes were preserved.
 
+## 0A. 1 January 2027 API status stabilization and deployment
+
+This section records the controlled deployment performed after the Phase 70A candidate. It supersedes earlier statements that the hosted frontend was still on the previous revision.
+
+- **Root cause:** the header requested public `/ready`; Cloudflare returned 403, so the UI showed `API degraded` while `/health` returned 200. The header now uses public `/health` for API availability and authenticated `GET /api/v1/system/status` for coarse database readiness. The status endpoint requires authentication, returns only `status`, `database` and `timestamp`, uses `no-store`, has a 3-second timeout and exposes no infrastructure details.
+- **Startup behavior:** the dashboard uses a configurable 120-second startup grace (`VITE_API_STARTUP_GRACE_MS`) with bounded retries. `API starting` is shown only before the first healthy response; a later network failure shows `API unavailable`. The login page uses a neutral not-reachable message.
+- **Private operational paths:** backend defense-in-depth now blocks `/ready`, `/health/detailed` and `/metrics` variants for public hostnames, including encoded-slash and trailing-slash forms, returning 404 without diagnostics or internal redirects. Plain loopback monitoring is preserved. Both `api.sentinelwatch.us.ci` and `api-test.sentinelwatch.us.ci` were verified.
+- **Cloudflare Free plan:** regex `matches` is not available on the Free plan, so that rule was not applied. A compatible expression using `lower`, `url_decode(..., "r")`, `eq` and `wildcard` is documented in `docs/deployment/CLOUDFLARE_FREE_PLAN_PRIVATE_PATHS.md`. Cloudflare configuration requires separate approval and is PENDING.
+- **Publication and deployment:** commit `32556a0` was pushed to GitHub `main`; Vercel auto-deployed the frontend (new asset `assets/index-OY4msz-K.js`, replacing `assets/index-CueUudNn.js`). The local backend watcher was restarted with the reviewed code (new listener PID 24716 after stopping PID 18184). Rollback procedures and tunnel metadata are recorded in `docs/verification/2027-01-01-api-status-verification.md`.
+- **Verification:** frontend focused tests 44 passed and production build passed; backend focused combined run 74 passed; wider auth/security/readiness regression 153 passed, 1 skipped; readiness/CORS subset 10 passed; secret scan clean. Live checks with a temporary account (deleted after use) verified login, refresh rotation/replay rejection, logout, dashboard loading, agent heartbeat, live telemetry and the `API healthy` indicator with zero `/ready` requests. The actual seven-file diff is stored with the verification report.
+- **Genuine remaining degradation:** local `/ready` is 503 because host memory was 92–93% (above the 90% threshold) and the database readiness check timed out under load. Thresholds were not changed. Tunnel token rotation status is PENDING Cloudflare account access. The three-cycle cold-boot validation is PENDING separate laptop-restart approval.
+
 ## 1. Fixed defects
 
 ### P0 mandatory fixes

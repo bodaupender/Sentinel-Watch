@@ -52,6 +52,27 @@ Open an authenticated Server-Sent Events stream for the selected organization. S
 
 The browser reconnects with exponential backoff and invalidates cached queries after reconnect. Existing REST polling remains the fallback if the stream is unavailable. The current notification hub is in-process; multi-worker deployments may miss notifications published by another worker, so polling remains necessary.
 
+### System Status
+
+#### GET /api/v1/system/status
+
+Return minimal API and database readiness for the authenticated dashboard header. Requires a valid user access token. The response is intentionally limited to `status`, `database` and `timestamp` and uses `Cache-Control: no-store`.
+
+**Response (200):**
+```json
+{
+  "status": "healthy|degraded|starting",
+  "database": "ready|unavailable|starting",
+  "timestamp": "2027-01-01T00:00:00+00:00"
+}
+```
+
+- `healthy` / `ready`: API answers and the database connectivity check passed.
+- `degraded` / `unavailable`: database connectivity check failed or timed out (3-second deadline).
+- `starting` / `starting`: database initialization is still pending.
+
+This endpoint does not expose driver names, hosts, credentials or exception details. Public `/health` answers API availability only. Overall platform readiness remains on the private `/ready` endpoint.
+
 ### Agent Enrollment
 
 Enrollment tokens are returned in full only when created, stored as a hash, single-use by default, and expire after 7 days by default. Administrators can set a lifetime from 1 to 30 days and can configure a controlled maximum use count. Editing a token cannot extend its expiry beyond 30 days from the time of the update.

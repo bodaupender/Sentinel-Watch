@@ -1,0 +1,579 @@
+diff --git a/backend/src/sentinelwatch_backend/health.py b/backend/src/sentinelwatch_backend/health.py
+index 50b9c45..0e610bb 100644
+--- a/backend/src/sentinelwatch_backend/health.py
++++ b/backend/src/sentinelwatch_backend/health.py
+@@ -11,14 +11,16 @@ from datetime import datetime, timezone
+ from pathlib import Path
+ from typing import Any, Optional
+ 
+-from fastapi import APIRouter, Depends, HTTPException, status
++from fastapi import APIRouter, Depends, HTTPException, Response, status
+ from sqlalchemy import text
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from . import db_init
++from .api.deps import get_current_user
+ from .config import BackendConfig, get_config
+ from .database import get_db, get_db_session
+ from .logging import get_logger
++from .models import User
+ from .security.redaction import redact_text
+ 
+ 
+@@ -404,6 +406,40 @@ async def readiness_check() -> dict[str, Any]:
+     return response
+ 
+ 
++@router.get("/api/v1/system/status")
++async def system_status(
++    response: Response,
++    db: AsyncSession = Depends(get_db),
++    _current_user: User = Depends(get_current_user),
++) -> dict[str, Any]:
++    """Minimal authenticated status for the dashboard header.
++
++    Public ``/health`` answers availability. This endpoint adds only the
++    coarse database state needed to tell healthy from degraded. Detailed
++    infrastructure probes remain on the local-only diagnostic endpoints.
++    """
++    response.headers["Cache-Control"] = "no-store"
++    timestamp = datetime.now(timezone.utc).isoformat()
++    startup = db_init.get_startup_state()
++    if not startup.get("ready"):
++        return {"status": "starting", "database": "starting", "timestamp": timestamp}
++
++    checker = get_health_checker()
++    database_ready = False
++    try:
++        async with asyncio.timeout(_READINESS_TIMEOUT_SECONDS):
++            connectivity = await checker.check_database(db)
++            database_ready = connectivity.healthy
++    except Exception as exc:
++        logger.warning("system_status_database_check_failed", error=redact_text(str(exc)))
++
++    return {
++        "status": "healthy" if database_ready else "degraded",
++        "database": "ready" if database_ready else "unavailable",
++        "timestamp": timestamp,
++    }
++
++
+ @router.get("/health/detailed")
+ async def detailed_health_check(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+     """
+diff --git a/backend/tests/test_system_status.py b/backend/tests/test_system_status.py
+new file mode 100644
+index 0000000..17fbbd0
+--- /dev/null
++++ b/backend/tests/test_system_status.py
+@@ -0,0 +1,141 @@
++"""Authenticated dashboard status endpoint tests."""
++
++from __future__ import annotations
++
++import asyncio
++
++import pytest
++from httpx import ASGITransport, AsyncClient
++
++from sentinelwatch_backend import db_init
++from sentinelwatch_backend import health as health_module
++from sentinelwatch_backend.auth import create_access_token
++from sentinelwatch_backend.database import get_db
++from sentinelwatch_backend.health import HealthChecker, HealthStatus
++from sentinelwatch_backend.main import create_app
++from sentinelwatch_backend.models import User
++from sentinelwatch_backend.models.user import UserRole, UserStatus
++
++
++@pytest.fixture
++async def status_client(test_config, db_session):
++    user = User(
++        id="u-status",
++        username="status-user",
++        email="status@example.test",
++        password_hash="unused",
++        role=UserRole.ANALYST,
++        status=UserStatus.ACTIVE,
++    )
++    db_session.add(user)
++    await db_session.commit()
++    app = create_app(test_config)
++
++    async def override_db():
++        yield db_session
++
++    app.dependency_overrides[get_db] = override_db
++    token = create_access_token({"sub": user.id, "role": "analyst", "pwd_ts": 0})
++    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
++        yield client, {"Authorization": f"Bearer {token}"}
++    app.dependency_overrides.clear()
++
++
++async def test_system_status_requires_authentication(status_client):
++    client, _ = status_client
++    response = await client.get("/api/v1/system/status")
++    assert response.status_code == 401
++    assert "database" not in response.text
++
++
++async def test_system_status_rejects_an_invalid_token(status_client):
++    client, _ = status_client
++    response = await client.get(
++        "/api/v1/system/status", headers={"Authorization": "Bearer invalid-token"}
++    )
++    assert response.status_code == 401
++    assert "database" not in response.text
++
++
++async def test_system_status_is_healthy_when_database_is_ready(status_client):
++    client, headers = status_client
++    db_init._startup_state = {**db_init.get_startup_state(), "ready": True, "attempted": True}
++    response = await client.get("/api/v1/system/status", headers=headers)
++    assert response.status_code == 200, response.text
++    assert response.json()["status"] == "healthy"
++    assert response.json()["database"] == "ready"
++    assert response.headers["cache-control"] == "no-store"
++    assert set(response.json()) == {"status", "database", "timestamp"}
++
++
++async def test_system_status_reports_degraded_database_without_details(status_client, monkeypatch):
++    client, headers = status_client
++    db_init._startup_state = {**db_init.get_startup_state(), "ready": True, "attempted": True}
++
++    async def unavailable(self, db):
++        return HealthStatus(
++            healthy=False,
++            component="database",
++            details={"status": "disconnected", "detail": "private detail"},
++        )
++
++    monkeypatch.setattr(HealthChecker, "check_database", unavailable)
++    response = await client.get("/api/v1/system/status", headers=headers)
++    assert response.status_code == 200
++    assert response.json()["status"] == "degraded"
++    assert response.json()["database"] == "unavailable"
++    assert "private detail" not in response.text
++    assert set(response.json()) == {"status", "database", "timestamp"}
++    assert response.headers["cache-control"] == "no-store"
++
++
++async def test_system_status_timeout_reports_degraded_without_details(status_client, monkeypatch):
++    client, headers = status_client
++    db_init._startup_state = {**db_init.get_startup_state(), "ready": True, "attempted": True}
++    entered = asyncio.Event()
++
++    async def slow(self, db):
++        entered.set()
++        await asyncio.sleep(10)
++        return HealthStatus(healthy=True, component="database", details={})
++
++    monkeypatch.setattr(HealthChecker, "check_database", slow)
++    monkeypatch.setattr(health_module, "_READINESS_TIMEOUT_SECONDS", 0.05)
++    response = await asyncio.wait_for(
++        client.get("/api/v1/system/status", headers=headers), timeout=2
++    )
++    assert entered.is_set()
++    assert response.status_code == 200
++    assert response.json()["status"] == "degraded"
++    assert response.json()["database"] == "unavailable"
++    assert set(response.json()) == {"status", "database", "timestamp"}
++    assert "timeout" not in response.text.lower()
++    assert response.headers["cache-control"] == "no-store"
++
++
++async def test_system_status_exception_reports_degraded_without_details(status_client, monkeypatch):
++    client, headers = status_client
++    db_init._startup_state = {**db_init.get_startup_state(), "ready": True, "attempted": True}
++
++    async def broken(self, db):
++        raise RuntimeError("postgresql://user:secret@host/db failed")
++
++    monkeypatch.setattr(HealthChecker, "check_database", broken)
++    response = await client.get("/api/v1/system/status", headers=headers)
++    assert response.status_code == 200
++    assert response.json()["status"] == "degraded"
++    assert response.json()["database"] == "unavailable"
++    assert "secret" not in response.text
++    assert "postgresql" not in response.text
++    assert set(response.json()) == {"status", "database", "timestamp"}
++
++
++async def test_system_status_reports_starting_before_database_initialization(status_client):
++    client, headers = status_client
++    db_init.reset_startup_state()
++    response = await client.get("/api/v1/system/status", headers=headers)
++    assert response.status_code == 200
++    assert response.json()["status"] == "starting"
++    assert response.json()["database"] == "starting"
++    assert set(response.json()) == {"status", "database", "timestamp"}
++    assert response.headers["cache-control"] == "no-store"
+diff --git a/frontend/src/components/layout/Header.test.tsx b/frontend/src/components/layout/Header.test.tsx
+index d486a60..ec9193c 100644
+--- a/frontend/src/components/layout/Header.test.tsx
++++ b/frontend/src/components/layout/Header.test.tsx
+@@ -49,6 +49,12 @@ import { useAuthStore } from '@hooks/useAuthStore'
+ 
+ const getMock = vi.mocked(api.get)
+ 
++function statusResponse(url: string) {
++  if (url === '/health') return { data: { status: 'healthy', version: '0.1.0' } }
++  if (url === '/api/v1/system/status') return { data: { status: 'healthy' } }
++  return null
++}
++
+ function AgentsProbe({ queryFn }: { queryFn: () => Promise<unknown> }) {
+   useQuery({ queryKey: ['agents', 'probe'], queryFn, retry: false })
+   return null
+@@ -91,6 +97,8 @@ describe('Header organization reconciliation', () => {
+     useAuthStore.setState({ selectedOrganizationId: 'org-from-other-tenant' })
+     localStorage.setItem('sentinelwatch-organization', 'org-from-other-tenant')
+     getMock.mockImplementation((async (url: string) => {
++      const status = statusResponse(url)
++      if (status) return status
+       if (url === '/api/v1/organizations') {
+         return {
+           data: [
+@@ -118,6 +126,8 @@ describe('Header organization reconciliation', () => {
+     const probe = vi.fn().mockResolvedValue({ ok: true })
+     useAuthStore.setState({ selectedOrganizationId: 'org-2' })
+     getMock.mockImplementation((async (url: string) => {
++      const status = statusResponse(url)
++      if (status) return status
+       if (url === '/api/v1/organizations') {
+         return {
+           data: [
+@@ -140,6 +150,8 @@ describe('Header organization reconciliation', () => {
+     useAuthStore.setState({ selectedOrganizationId: 'org-from-other-tenant' })
+     localStorage.setItem('sentinelwatch-organization', 'org-from-other-tenant')
+     getMock.mockImplementation((async (url: string) => {
++      const status = statusResponse(url)
++      if (status) return status
+       if (url === '/api/v1/organizations') return { data: [] }
+       throw new Error(`unexpected request: ${url}`)
+     }) as never)
+@@ -151,3 +163,39 @@ describe('Header organization reconciliation', () => {
+     expect(screen.queryByRole('combobox', { name: /organization/i })).toBeNull()
+   })
+ })
++
++describe('Header API status', () => {
++  it('uses public health and authenticated status, never the blocked /ready path', async () => {
++    getMock.mockImplementation((async (url: string) => {
++      const status = statusResponse(url)
++      if (status) return status
++      if (url === '/api/v1/organizations') return { data: [] }
++      throw new Error(`unexpected request: ${url}`)
++    }) as never)
++
++    renderHeader(vi.fn().mockResolvedValue({ ok: true }))
++
++    await waitFor(() =>
++      expect(screen.getByRole('status').textContent).toContain('API healthy'),
++    )
++    const urls = getMock.mock.calls.map(([url]) => url)
++    expect(urls).toContain('/health')
++    expect(urls).toContain('/api/v1/system/status')
++    expect(urls).not.toContain('/ready')
++  })
++
++  it('shows API degraded when the authenticated database status is degraded', async () => {
++    getMock.mockImplementation((async (url: string) => {
++      if (url === '/health') return { data: { status: 'healthy', version: '0.1.0' } }
++      if (url === '/api/v1/system/status') return { data: { status: 'degraded' } }
++      if (url === '/api/v1/organizations') return { data: [] }
++      throw new Error(`unexpected request: ${url}`)
++    }) as never)
++
++    renderHeader(vi.fn().mockResolvedValue({ ok: true }))
++
++    await waitFor(() =>
++      expect(screen.getByRole('status').textContent).toContain('API degraded'),
++    )
++  })
++})
+diff --git a/frontend/src/components/layout/Header.tsx b/frontend/src/components/layout/Header.tsx
+index c632768..ed576dd 100644
+--- a/frontend/src/components/layout/Header.tsx
++++ b/frontend/src/components/layout/Header.tsx
+@@ -20,6 +20,7 @@ import {
+ } from 'lucide-react'
+ import { useQuery, useQueryClient } from '@tanstack/react-query'
+ import api from '@lib/api'
++import { deriveBackendStatus, STARTUP_GRACE_MS, type SystemStatusPayload } from '@lib/apiStatus'
+ import { asArray, formatRelative, getApiError } from '@lib/api-contracts'
+ import { useAuthStore } from '@hooks/useAuthStore'
+ import { useThemeStore } from '@hooks/useThemeStore'
+@@ -158,27 +159,39 @@ export function Header({
+     queryKey: ['system', 'health'],
+     queryFn: async () => (await api.get<{ status: string; version?: string; timestamp?: string }>('/health')).data,
+     enabled: isAuthenticated,
+-    refetchInterval: 30_000,
+-    retry: 1,
++    refetchInterval: (query) => (query.state.status === 'error' ? 5_000 : 30_000),
++    retry: 2,
++    retryDelay: (attempt) => Math.min(1_000 * 2 ** attempt, 4_000),
+   })
+ 
+-  const readinessQuery = useQuery({
+-    queryKey: ['system', 'ready'],
+-    queryFn: async () => (await api.get<{ status: string }>('/ready')).data,
+-    enabled: isAuthenticated,
++  const systemStatusQuery = useQuery({
++    queryKey: ['system', 'status'],
++    queryFn: async () => (await api.get<SystemStatusPayload>('/api/v1/system/status')).data,
++    enabled: isAuthenticated && healthQuery.isSuccess,
+     refetchInterval: 30_000,
+-    retry: 0,
++    retry: 1,
++    retryDelay: 1_000,
+   })
+ 
+-  const backendStatus: 'checking' | 'online' | 'degraded' | 'offline' = healthQuery.isLoading
+-    ? 'checking'
+-    : healthQuery.isError
+-      ? 'offline'
+-      : readinessQuery.isError
+-        ? 'degraded'
+-        : readinessQuery.isSuccess
+-          ? 'online'
+-          : 'checking'
++  const [startupGraceExpired, setStartupGraceExpired] = useState(false)
++  useEffect(() => {
++    if (!healthQuery.isError) {
++      setStartupGraceExpired(false)
++      return
++    }
++    const timer = window.setTimeout(() => setStartupGraceExpired(true), STARTUP_GRACE_MS)
++    return () => window.clearTimeout(timer)
++  }, [healthQuery.isError])
++
++  const backendStatus = deriveBackendStatus({
++    healthIsLoading: healthQuery.isLoading,
++    healthIsError: healthQuery.isError,
++    healthData: healthQuery.data,
++    startupGraceExpired,
++    statusIsLoading: systemStatusQuery.isLoading,
++    statusIsError: systemStatusQuery.isError,
++    statusData: systemStatusQuery.data,
++  })
+ 
+   const notificationsQuery = useQuery({
+     queryKey: ['notifications', 'header', selectedOrganizationId],
+@@ -255,9 +268,10 @@ export function Header({
+ 
+   const statusMeta = {
+     checking: { label: 'Checking API', className: 'text-muted-foreground', dot: 'bg-muted-foreground' },
+-    online: { label: 'API connected', className: 'text-emerald-600 dark:text-emerald-400', dot: 'bg-emerald-500' },
++    starting: { label: 'API starting', className: 'text-sky-600 dark:text-sky-400', dot: 'bg-sky-500' },
++    healthy: { label: 'API healthy', className: 'text-emerald-600 dark:text-emerald-400', dot: 'bg-emerald-500' },
+     degraded: { label: 'API degraded', className: 'text-amber-600 dark:text-amber-400', dot: 'bg-amber-500' },
+-    offline: { label: 'API unavailable', className: 'text-red-600 dark:text-red-400', dot: 'bg-red-500' },
++    unavailable: { label: 'API unavailable', className: 'text-red-600 dark:text-red-400', dot: 'bg-red-500' },
+   }[backendStatus]
+ 
+   return (
+@@ -407,7 +421,13 @@ export function Header({
+           title={`Backend: ${statusMeta.label}${healthQuery.data?.version ? ` · v${healthQuery.data.version}` : ''}`}
+           role="status"
+         >
+-          {backendStatus === 'offline' ? <WifiOff className="h-3.5 w-3.5" /> : <Wifi className="h-3.5 w-3.5" />}
++          {backendStatus === 'unavailable' ? (
++            <WifiOff className="h-3.5 w-3.5" />
++          ) : backendStatus === 'starting' || backendStatus === 'checking' ? (
++            <Loader2 className="h-3.5 w-3.5 animate-spin" />
++          ) : (
++            <Wifi className="h-3.5 w-3.5" />
++          )}
+           <span className={cn('h-1.5 w-1.5 rounded-full', statusMeta.dot)} aria-hidden="true" />
+           <span>{statusMeta.label}</span>
+         </div>
+diff --git a/frontend/src/lib/apiStatus.test.ts b/frontend/src/lib/apiStatus.test.ts
+new file mode 100644
+index 0000000..13c09d5
+--- /dev/null
++++ b/frontend/src/lib/apiStatus.test.ts
+@@ -0,0 +1,78 @@
++import { describe, expect, it } from 'vitest'
++import {
++  DEFAULT_STARTUP_GRACE_MS,
++  deriveBackendStatus,
++  resolveStartupGraceMs,
++  type BackendStatusInput,
++} from './apiStatus'
++
++const base: BackendStatusInput = {
++  healthIsLoading: false,
++  healthIsError: false,
++  healthData: { status: 'healthy' },
++  startupGraceExpired: false,
++  statusIsLoading: false,
++  statusIsError: false,
++  statusData: { status: 'healthy' },
++}
++
++describe('resolveStartupGraceMs', () => {
++  it('uses a 120 second default and accepts positive overrides', () => {
++    expect(DEFAULT_STARTUP_GRACE_MS).toBe(120_000)
++    expect(resolveStartupGraceMs(undefined)).toBe(120_000)
++    expect(resolveStartupGraceMs('45000')).toBe(45_000)
++    expect(resolveStartupGraceMs(90_000)).toBe(90_000)
++  })
++
++  it('ignores invalid or non-positive overrides', () => {
++    expect(resolveStartupGraceMs('0')).toBe(120_000)
++    expect(resolveStartupGraceMs('-5')).toBe(120_000)
++    expect(resolveStartupGraceMs('not-a-number')).toBe(120_000)
++  })
++})
++
++describe('deriveBackendStatus', () => {
++  it('reports checking while the first health request is pending', () => {
++    expect(deriveBackendStatus({ ...base, healthIsLoading: true })).toBe('checking')
++  })
++
++  it('reports starting for a recent first startup failure, then unavailable', () => {
++    expect(
++      deriveBackendStatus({ ...base, healthIsError: true, healthData: undefined }),
++    ).toBe('starting')
++    expect(
++      deriveBackendStatus({
++        ...base,
++        healthIsError: true,
++        healthData: undefined,
++        startupGraceExpired: true,
++      }),
++    ).toBe('unavailable')
++  })
++
++  it('reports unavailable, not starting, when the API fails after being healthy', () => {
++    expect(deriveBackendStatus({ ...base, healthIsError: true })).toBe('unavailable')
++    expect(
++      deriveBackendStatus({
++        ...base,
++        healthIsError: true,
++        startupGraceExpired: true,
++      }),
++    ).toBe('unavailable')
++  })
++
++  it('reports healthy only when public health and authenticated status are healthy', () => {
++    expect(deriveBackendStatus(base)).toBe('healthy')
++    expect(deriveBackendStatus({ ...base, statusIsLoading: true })).toBe('checking')
++  })
++
++  it('reports degraded when database status is degraded or cannot be checked', () => {
++    expect(deriveBackendStatus({ ...base, statusData: { status: 'degraded' } })).toBe('degraded')
++    expect(deriveBackendStatus({ ...base, statusIsError: true })).toBe('degraded')
++    expect(deriveBackendStatus({ ...base, healthData: { status: 'not_ready' } })).toBe('degraded')
++  })
++
++  it('reports starting when the authenticated status still initializes', () => {
++    expect(deriveBackendStatus({ ...base, statusData: { status: 'starting' } })).toBe('starting')
++  })
++})
+diff --git a/frontend/src/lib/apiStatus.ts b/frontend/src/lib/apiStatus.ts
+new file mode 100644
+index 0000000..bf57384
+--- /dev/null
++++ b/frontend/src/lib/apiStatus.ts
+@@ -0,0 +1,64 @@
++/**
++ * User-facing API status derived from two separate signals:
++ * - Public `/health` answers availability only.
++ * - Authenticated `/api/v1/system/status` answers coarse database readiness.
++ *
++ * A public WAF block or an internal host probe must never decide whether the
++ * dashboard says "API degraded".
++ */
++export type BackendStatus = 'checking' | 'starting' | 'healthy' | 'degraded' | 'unavailable'
++
++/** Default grace period for a new backend process to finish starting. */
++export const DEFAULT_STARTUP_GRACE_MS = 120_000
++
++/** Parse the startup grace from configuration; ignore invalid values. */
++export function resolveStartupGraceMs(value: string | number | undefined): number {
++  const parsed = typeof value === 'number' ? value : Number.parseInt(value ?? '', 10)
++  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_STARTUP_GRACE_MS
++}
++
++/** How long an initial connection failure is shown as "starting". */
++export const STARTUP_GRACE_MS = resolveStartupGraceMs(
++  import.meta.env.VITE_API_STARTUP_GRACE_MS,
++)
++
++export interface HealthPayload {
++  status?: string
++}
++
++export interface SystemStatusPayload {
++  status?: string
++}
++
++export interface BackendStatusInput {
++  healthIsLoading: boolean
++  healthIsError: boolean
++  healthData?: HealthPayload
++  startupGraceExpired: boolean
++  statusIsLoading: boolean
++  statusIsError: boolean
++  statusData?: SystemStatusPayload
++}
++
++export function deriveBackendStatus({
++  healthIsLoading,
++  healthIsError,
++  healthData,
++  startupGraceExpired,
++  statusIsLoading,
++  statusIsError,
++  statusData,
++}: BackendStatusInput): BackendStatus {
++  if (healthIsLoading) return 'checking'
++  if (healthIsError) {
++    // "starting" only applies before the API has answered once. A later
++    // network failure is reported as unavailable, not as a new startup.
++    return startupGraceExpired || healthData !== undefined ? 'unavailable' : 'starting'
++  }
++  if (healthData?.status !== 'healthy') return 'degraded'
++  if (statusIsLoading) return 'checking'
++  if (statusIsError) return 'degraded'
++  if (statusData?.status === 'healthy') return 'healthy'
++  if (statusData?.status === 'starting') return 'starting'
++  return 'degraded'
++}
+diff --git a/frontend/src/pages/LoginPage.tsx b/frontend/src/pages/LoginPage.tsx
+index 8d259c7..03958ed 100644
+--- a/frontend/src/pages/LoginPage.tsx
++++ b/frontend/src/pages/LoginPage.tsx
+@@ -8,6 +8,7 @@ import { z } from 'zod'
+ import { toast } from 'sonner'
+ import { useAuthStore } from '@hooks/useAuthStore'
+ import { authApi } from '@lib/api'
++import { describeApiError } from '@lib/apiError'
+ import { Button } from '@components/ui/button'
+ import { Input } from '@components/ui/input'
+ import { Label } from '@components/ui/label'
+@@ -53,12 +54,20 @@ export function LoginPage() {
+       toast.success('Welcome back!')
+       navigate('/')
+     } catch (error: unknown) {
+-      const axiosError = error as { response?: { data?: { detail?: string; mfa_required?: boolean } } }
++      const axiosError = error as { response?: { status?: number; data?: { detail?: string; mfa_required?: boolean } } }
+       if (axiosError.response?.data?.mfa_required) {
+         setShowMFA(true)
+         toast.info('MFA code required')
+       } else {
+-        toast.error(axiosError.response?.data?.detail || 'Login failed')
++        const detail = axiosError.response?.data?.detail
++        const status = axiosError.response?.status
++        if (typeof detail === 'string' && detail) {
++          toast.error(detail)
++        } else if (!axiosError.response || status === 502 || status === 503 || status === 504) {
++          toast.error('The SentinelWatch API is not reachable yet. It may still be starting. Wait a moment and try again.')
++        } else {
++          toast.error(describeApiError(error).message)
++        }
+       }
+     }
+   }

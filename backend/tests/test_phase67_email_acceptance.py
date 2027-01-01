@@ -56,8 +56,8 @@ from sentinelwatch_backend.notifications.templates import render_notification, s
 from sentinelwatch_backend.notifications.worker import process_outbox_once
 from sentinelwatch_backend.security.mailbox import Challenge
 
-PASSWORD = "Phase67-Email-Acceptance-Pass-2026!"
-NEW_PASSWORD = "Phase67-Email-New-Password-456!"
+PASSWORD = "Phase67-Email-Acceptance-Test-Pass-2026!"
+NEW_PASSWORD = "Phase67-Email-Test-New-Password-456!"
 EVIDENCE_PATH = os.getenv("PHASE67_EMAIL_EVIDENCE_PATH")
 EVIDENCE: dict = {"phase": 67, "secrets_redacted": True, "checks": {}}
 

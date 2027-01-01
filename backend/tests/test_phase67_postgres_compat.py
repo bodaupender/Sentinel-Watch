@@ -47,8 +47,8 @@ pytestmark = pytest.mark.skipif(
     reason="Requires marker-verified disposable PostgreSQL (SW_TEST_DATABASE_ISOLATION=1).",
 )
 
-PASSWORD = "Phase67-PG-Only-Password-2026!"
-NEW_PASSWORD = "Phase67-PG-New-Password-456!"
+PASSWORD = "Phase67-PG-Only-Test-Password-2026!"
+NEW_PASSWORD = "Phase67-PG-Test-New-Password-456!"
 
 
 class RecorderProvider(MockProvider):

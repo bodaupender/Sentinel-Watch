@@ -12,7 +12,7 @@
 - Sign in with an authorized admin or analyst account. Never show passwords, enrollment tokens, `.env` contents, agent identity files, or full command lines that may contain sensitive data.
 - Confirm the endpoint inventory shows the enrolled Windows endpoint (`SentinelWatchAgent` service running), with a recent heartbeat and process/service/startup telemetry. For the Phase 70A local acceptance there is **one** enrolled laptop endpoint; do not claim multiple endpoints unless they are actually shown.
 - Keep alert email, digest and notification workers disabled during the demo. Never delete alerts, reset endpoints, re-enroll the laptop, or run migrations during the demo.
-- Note that the hosted Render/Vercel deployment (if mentioned) may still show the previous revision; demonstrate the local release-candidate build for Phase 70A behavior and state that the hosted deploy is pending approval.
+- The hosted frontend was deployed from GitHub commit `32556a0` on 1 January 2027 and the local backend was restarted with the reviewed code. Public `/health` and authenticated `/api/v1/system/status` drive the header `API healthy` indicator; public `/ready` remains blocked at Cloudflare. If local `/ready` is 503, report the memory check honestly rather than changing thresholds.
 
 ## Suggested 5–7 minute flow
 
