@@ -1,4 +1,5 @@
 import { MailboxCode } from '@components/MailboxCode'
+import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Shield, Loader2, Eye, EyeOff } from 'lucide-react'
@@ -7,7 +8,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { toast } from 'sonner'
 import { useAuthStore } from '@hooks/useAuthStore'
-import { authApi } from '@lib/api'
+import api, { authApi } from '@lib/api'
 import { describeApiError } from '@lib/apiError'
 import { Button } from '@components/ui/button'
 import { Input } from '@components/ui/input'
@@ -38,6 +39,19 @@ export function LoginPage() {
   const [isSigningUp, setIsSigningUp] = useState(false)
   const [mode, setMode] = useState<'signin' | 'signup'>('signin')
 
+  const policy = useQuery({
+    queryKey: ['registration-status'],
+    queryFn: async () => {
+      const { data } = await api.get('/api/v1/auth/register/status', { timeout: 8000 })
+      if (!['open', 'closed', 'unavailable'].includes(data?.status)) throw new Error('Unknown registration policy')
+      return data.status as 'open' | 'closed' | 'unavailable'
+    },
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+  })
+  const registrationOpen = !policy.isError && policy.data === 'open'
   const [code, setCode] = useState('')
   const loginForm = useForm<LoginForm>({
     resolver: zodResolver(loginSchema),
@@ -47,6 +61,16 @@ export function LoginPage() {
     resolver: zodResolver(registrationSchema),
     defaultValues: { username: '', email: '', fullName: '', password: '' },
   })
+
+  const refreshPolicy = async () => {
+    const updated = await policy.refetch()
+    // A temporary queue failure may leave an earlier code valid.
+    if (!updated.isError && updated.data === 'open') return
+    setMode('signin')
+    setShowPassword(false)
+    setCode('')
+    registrationForm.reset()
+  }
 
   const onLogin = async (data: LoginForm) => {
     try {
@@ -73,6 +97,7 @@ export function LoginPage() {
   }
 
   const onRegister = async (data: RegistrationForm) => {
+    if (!registrationOpen || !code.trim()) return
     setIsSigningUp(true)
     try {
       await authApi.register({
@@ -82,14 +107,18 @@ export function LoginPage() {
         password: data.password,
         verification_code: code,
       })
+      setShowPassword(false)
       loginForm.setValue('username', data.username)
       loginForm.setValue('password', '')
+      loginForm.setValue('mfaCode', '')
+      setShowMFA(false)
       registrationForm.reset()
       setCode('')
       setMode('signin')
       toast.success('Account created. Sign in with your new credentials.')
     } catch (error: unknown) {
-      const axiosError = error as { response?: { data?: { detail?: string } } }
+      const axiosError = error as { response?: { status?: number; data?: { detail?: string } } }
+      if ([403, 503].includes(axiosError.response?.status ?? 0)) void refreshPolicy()
       const detail = axiosError.response?.data?.detail
       toast.error(typeof detail === 'string' ? detail : 'Check the form and try again.')
     } finally {
@@ -97,6 +126,7 @@ export function LoginPage() {
     }
   }
 
+  const signupEmail = registrationForm.watch('email')
   const busy = isLoading || isSigningUp
   const registrationErrors = registrationForm.formState.errors
 
@@ -119,7 +149,7 @@ export function LoginPage() {
 
         <CardContent>
           {mode === 'signin' ? (
-            <form id="auth-form" onSubmit={loginForm.handleSubmit(onLogin)} className="space-y-4">
+            <form key={mode} id="auth-form" onSubmit={loginForm.handleSubmit(onLogin)} className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="username">Username</Label>
                 <Input id="username" autoComplete="username" placeholder="Enter your username" {...loginForm.register('username')} disabled={busy} aria-invalid={!!loginForm.formState.errors.username} />
@@ -149,7 +179,7 @@ export function LoginPage() {
               )}
             </form>
           ) : (
-            <form id="auth-form" onSubmit={registrationForm.handleSubmit(onRegister)} className="space-y-4">
+            <form key={mode} id="auth-form" onSubmit={registrationForm.handleSubmit(onRegister)} className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="signup-username">Username</Label>
                 <Input id="signup-username" autoComplete="username" placeholder="Choose a username" {...registrationForm.register('username')} disabled={busy} aria-invalid={!!registrationErrors.username} />
@@ -157,7 +187,7 @@ export function LoginPage() {
               </div>
               <div className="space-y-2">
                 <Label htmlFor="signup-email">Email</Label>
-                <Input id="signup-email" type="email" autoComplete="email" placeholder="you@example.com" {...registrationForm.register('email')} disabled={busy} aria-invalid={!!registrationErrors.email} />
+                <Input id="signup-email" type="email" autoComplete="email" placeholder="you@example.com" {...registrationForm.register('email', { onChange: () => setCode('') })} disabled={busy} aria-invalid={!!registrationErrors.email} />
                 {registrationErrors.email && <p className="text-sm text-destructive">{registrationErrors.email.message}</p>}
               </div>
               <div className="space-y-2">
@@ -172,24 +202,43 @@ export function LoginPage() {
                     {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
                 </div>
+                <p className="text-xs text-muted-foreground">Use a unique passphrase of 12–128 characters. Avoid common passwords and account details.</p>
                 {registrationErrors.password && <p className="text-sm text-destructive">{registrationErrors.password.message}</p>}
               </div>
-              <MailboxCode email={registrationForm.watch('email')} value={code} onChange={setCode} />
+              <MailboxCode key={signupEmail} email={signupEmail} value={code} onChange={setCode}
+                onUnavailable={refreshPolicy} disabled={busy} />
               <p className="text-xs text-muted-foreground">You will own a new organization with an analyst account. Request a code only for your own email address.</p>
             </form>
           )}
         </CardContent>
 
         <CardFooter className="flex flex-col space-y-4">
-          <Button type="submit" className="w-full" form="auth-form" disabled={busy}>
+          <Button type="submit" className="w-full" form="auth-form" disabled={busy || (mode === 'signup' && (!registrationOpen || !code))}>
             {busy ? <><Loader2 className="mr-2 h-4 w-4 animate-spin" />{mode === 'signin' ? 'Signing in...' : 'Creating account...'}</> : mode === 'signin' ? 'Sign in' : 'Create account'}
           </Button>
-          <p className="text-center text-sm text-muted-foreground">
-            {mode === 'signin' ? 'New to SentinelWatch? ' : 'Already have an account? '}
-            <button type="button" className="font-medium text-primary underline-offset-4 hover:underline" onClick={() => setMode(mode === 'signin' ? 'signup' : 'signin')} disabled={busy}>
-              {mode === 'signin' ? 'Create an account' : 'Sign in'}
-            </button>
-          </p>
+          {mode === 'signup' || registrationOpen ? (
+            <p className="text-center text-sm text-muted-foreground">
+              {mode === 'signin' ? 'New to SentinelWatch? ' : 'Already have an account? '}
+              <button type="button" className="font-medium text-primary hover:underline" onClick={() => {
+                if (mode === 'signup') {
+                  registrationForm.reset()
+                  setCode('')
+                }
+                setShowPassword(false)
+                setMode(mode === 'signin' ? 'signup' : 'signin')
+              }} disabled={busy}>
+                {mode === 'signin' ? 'Create an account' : 'Sign in'}
+              </button>
+            </p>
+          ) : (
+            <p className="text-center text-sm text-muted-foreground" role="status">
+              {policy.isFetching ? 'Checking registration…' : policy.isError ? 'Unable to check registration.'
+                : policy.data === 'closed' ? 'Registration is closed. Contact your administrator for access.'
+                : 'Email verification is temporarily unavailable.'}
+              {!policy.isFetching && <button type="button" className="ml-2 font-medium text-primary hover:underline"
+                onClick={() => void policy.refetch()}>Check again</button>}
+            </p>
+          )}
         </CardFooter>
       </Card>
     </div>

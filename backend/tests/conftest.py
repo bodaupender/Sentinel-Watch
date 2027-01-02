@@ -121,3 +121,11 @@ def reset_config(monkeypatch: pytest.MonkeyPatch, request):
     yield
     set_config(None)
     db_init.reset_startup_state()
+
+
+@pytest.fixture
+def simulated_signup_delivery(monkeypatch):
+    """Opt in only for tests with a fake sender or an isolated mock outbox."""
+    from sentinelwatch_backend.security import registration
+
+    monkeypatch.setattr(registration, "delivery_ready", lambda: True)

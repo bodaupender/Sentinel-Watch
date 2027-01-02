@@ -15,11 +15,11 @@ import urllib.parse
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Response, Form, Cookie
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select, update
 
-from ...security import mailbox
+from ...security import mailbox, registration
 from sqlalchemy.exc import IntegrityError
 from ...config import get_config
 from ...database import get_db
@@ -99,6 +99,7 @@ class UserUpdate(BaseModel):
 class UserResponse(BaseModel):
     email_verified_at: Optional[datetime] = None
     managed_creation_enabled: bool = False
+    can_manage_registration: bool = False
     id: str
     username: str
     email: str
@@ -276,14 +277,54 @@ class UserRegistration(BaseModel):
 # Re-export consolidated dependencies so existing imports continue to work
 from ...api.deps import get_current_user, get_current_admin, get_current_organization  # noqa: E402 - re-export kept after schemas for backward compatibility
 
-def require_signup():
-    if not get_config().auth.self_registration_enabled:
+
+class RegistrationUpdate(BaseModel):
+    enabled: StrictBool
+
+
+@router.get("/register/status")
+async def registration_status():
+    return {"status": registration.public_status()}
+
+
+def require_registration_admin(current_user: User = Depends(get_current_admin)):
+    # Each public signup owns an organization. That alone grants no platform rights.
+    if not registration.authorized(current_user):
+        raise HTTPException(403, "Registration administrator required.")
+    return current_user
+
+
+@router.get("/registration/settings")
+async def registration_settings(_current_user: User = Depends(require_registration_admin)):
+    return registration.settings()
+
+
+@router.put("/registration/settings")
+async def update_registration_settings(
+    body: RegistrationUpdate, request: Request,
+    current_user: User = Depends(require_registration_admin),
+):
+    _check_session_origin(request, get_config())
+    policy = registration.set_enabled(body.enabled)
+    audit_log(
+        action="auth.registration.policy_changed", actor_type="user", actor_id=current_user.id,
+        details={"enabled": body.enabled},
+    )
+    return policy
+
+
+def require_signup(request: Request):
+    _check_session_origin(request, get_config())
+    state = registration.public_status()
+    if state == "closed":
         raise HTTPException(403, "Self-registration is disabled. Contact your administrator.")
+    if state != "open":
+        raise HTTPException(503, "Email verification unavailable. Contact the administrator.")
 
 
 @router.post("/register/code", status_code=202)
 async def send_signup_code(body: MailRequest, request: Request, db: AsyncSession = Depends(get_db)):
-    require_signup()
+    require_signup(request)
     return await mailbox.issue(db, request, str(body.email).lower(), "signup")
 
 
@@ -299,10 +340,15 @@ async def register_user(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    require_signup()
+    require_signup(request)
     username = user_data.username.strip()
     email = str(user_data.email).strip().lower()
+    registration.validate_password(user_data.password, username, email)
     await mailbox.consume(db, request, email, "signup", user_data.verification_code)
+    # SQLite already holds a write lock after consuming the challenge. On
+    # PostgreSQL serialize case variants of a username until account commit.
+    if db.get_bind().dialect.name == "postgresql":
+        await db.execute(select(func.pg_advisory_xact_lock(func.hashtext(username.lower()))))
 
     result = await db.execute(
         select(User).where(func.lower(User.username) == username.lower())
@@ -328,7 +374,7 @@ async def register_user(
     slug_base = "".join(character.lower() if character.isalnum() else "-" for character in username)
     slug_base = "-".join(part for part in slug_base.split("-") if part)[:80] or "workspace"
     organization = Organization(
-        name=f"{(user_data.full_name or username).strip()}'s Organization",
+        name=f"{(user.full_name or username)[:240]}'s Organization",
         slug=f"{slug_base}-{secrets.token_hex(4)}",
     )
     membership = OrganizationMembership(
@@ -338,6 +384,12 @@ async def register_user(
     )
     db.add_all([user, organization, membership])
     try:
+        await db.flush()
+        record_audit_event(
+            db, action="auth.registration.completed", organization_id=organization.id,
+            actor_type=AuditActorType.USER, actor_id=user.id, resource_type="user",
+            resource_id=user.id, details={"role": "analyst"}, request=request,
+        )
         await db.commit()
     except IntegrityError:
         await db.rollback()
@@ -859,7 +911,8 @@ async def get_current_user_info(current_user: User = Depends(get_current_user)):
         username=current_user.username,
         email=current_user.email,
         email_verified_at=current_user.email_verified_at,
-        managed_creation_enabled=not get_config().auth.self_registration_enabled,
+        managed_creation_enabled=registration.managed_creation_allowed(),
+        can_manage_registration=registration.authorized(current_user),
         full_name=current_user.full_name,
         role=current_user.role,
         is_active=current_user.is_active,
@@ -943,7 +996,7 @@ async def create_user(
 ):
     """Create a new user (admin only)."""
     # Tenant owners must not reserve global login identities on a public server.
-    if get_config().auth.self_registration_enabled:
+    if not registration.managed_creation_allowed():
         raise HTTPException(403, "Ask the user to verify their own account, then add their membership.")
     user_data.email = str(user_data.email).lower()
     # Check if username or email exists (usernames are case-insensitive).

@@ -640,6 +640,7 @@ async def test_change_email_requires_account_specific_proof(client, security_env
     assert (await client.get(path, headers=owner)).json()["email"] == body["email"]
 
 
+@pytest.mark.usefixtures("simulated_signup_delivery")
 async def test_registration_abuse_expiry_and_resend(client, security_env, monkeypatch):
     from sentinelwatch_backend.security import mailbox
     sent = []
@@ -682,6 +683,7 @@ async def test_invalid_auth_fields_never_echo_values(client):
     assert all(value not in response.text for value in payload.values())
 
 
+@pytest.mark.usefixtures("simulated_signup_delivery")
 async def test_shared_signup_budget_across_recipients(client, security_env, monkeypatch):
     from sentinelwatch_backend.security import mailbox
     async def send(email, code, scope):
@@ -700,3 +702,119 @@ async def test_public_tenant_cannot_provision_global_account(client, security_en
     response = await client.post("/api/v1/auth/users", headers=headers, json={
         "username": "someone", "email": "someone@example.com", "password": PASSWORD})
     assert response.status_code == 403
+
+
+async def test_registration_policy_end_to_end(client, security_env, tmp_path, monkeypatch):
+    import re
+    from sqlalchemy import select
+    from sentinelwatch_backend.models.audit import AuditLog
+    from sentinelwatch_backend.models.notification import NotificationOutbox
+    from sentinelwatch_backend.security import registration
+
+    events = []
+    monkeypatch.setattr("sentinelwatch_backend.api.v1.auth.audit_log", lambda **event: events.append(event))
+    config = security_env.config
+    config.auth.registration_admin_id = "u-admin"
+    config.auth.registration_policy_dir = str(tmp_path)
+    path = "/api/v1/auth/register"
+    control = "/api/v1/auth/registration/settings"
+    admin = await _bearer((await _login(client, ADMIN_USERNAME)).json()["access_token"])
+    viewer = await _bearer((await _login(client, VIEWER_USERNAME)).json()["access_token"])
+    public = await client.get(path + "/status")
+    assert public.json() == {"status": "closed"}
+    assert public.headers["cache-control"] == "no-store"
+    assert (await client.get("/api/v1/auth/me", headers=admin)).json()["can_manage_registration"]
+    assert (await client.get(control)).status_code == 401
+    assert (await client.get(control, headers=viewer)).status_code == 403
+
+    async def toggle(enabled, headers=admin):
+        return await client.put(control, headers=headers, json={"enabled": enabled})
+
+    assert (await toggle(True)).status_code == 403
+    config.auth.self_registration_enabled = True
+    config.notifications.email_enabled = True
+    assert (await toggle(True)).status_code == 503  # mock mail cannot open real signup
+    config.notifications.provider = "brevo"
+    config.notifications.brevo_api_key = "unit-test-only"
+    config.notifications.brevo_sender_email = "sender@example.com"
+    assert (await toggle("false")).status_code == 422
+    assert (await toggle(True, {**admin, "Origin": "https://untrusted.example"})).status_code == 403
+    assert (await toggle(True)).json()["enabled"] is True
+    assert (await client.get(path + "/status")).json() == {"status": "open"}
+    config.notifications.worker_enabled = False
+    assert (await client.get(path + "/status")).json() == {"status": "unavailable"}
+    config.notifications.worker_enabled = True
+    body = {"email": "new@example.com", "username": "NewPerson", "password": PASSWORD}
+    response = await client.post(path + "/code", json=body, headers={"Origin": "https://untrusted.example"})
+    assert response.status_code == 403
+    # ASGITransport does not start the worker. Only the disposable SQLite outbox is used.
+    config.cors.allowed_origins = "http://127.0.0.1:3000,https://sentinelwatch.us.ci"
+    local = {"Origin": "http://127.0.0.1:3000"}
+    online = {"Origin": "https://sentinelwatch.us.ci"}
+    response = await client.post(path + "/code", json=body, headers=local)
+    assert response.status_code == 202, response.text
+    async with security_env.factory() as session:
+        row = await session.scalar(select(NotificationOutbox).where(NotificationOutbox.kind == "verification_code"))
+        assert row.provider == "brevo"
+        code = re.search(r"\b[a-f0-9]{32}\b", row.text_body).group()
+        assert code not in response.text
+    body["verification_code"] = code
+    assert (await toggle(False)).json()["enabled"] is False
+    for url in (path, path + "/code"):
+        assert (await client.post(url, json=body)).status_code == 403
+    assert (await toggle(True)).status_code == 200
+    for weak in ("             ", "Password123!", "Ab" * 12, "new@example.com"):
+        assert (await client.post(path, json={**body, "password": weak})).status_code == 422
+    created = await client.post(path, json=body, headers=online)
+    assert created.status_code == 201, created.text
+    assert created.json()["role"] == "analyst"
+    owner = await _bearer((await _login(client, "NewPerson")).json()["access_token"])
+    assert (await toggle(False, owner)).status_code == 403
+    config.auth.self_registration_enabled = False
+    assert not (await client.get("/api/v1/auth/me", headers=owner)).json()["managed_creation_enabled"]
+    assert registration.public_status() == "closed"
+    config.auth.self_registration_enabled = True
+    assert registration.public_status() == "open"
+    orgs = (await client.get("/api/v1/organizations", headers=owner)).json()
+    assert len(orgs) == 1 and orgs[0]["id"] not in {"org-main", "org-foreign"}
+    async with security_env.factory() as session:
+        event = await session.scalar(select(AuditLog).where(AuditLog.action == "auth.registration.completed"))
+        assert event.organization_id == orgs[0]["id"] and event.actor_id == created.json()["id"]
+    assert (await client.post(path, json=body)).status_code == 400
+    config.auth.registration_admin_id = "u-viewer"
+    assert (await toggle(True)).status_code == 403
+    assert registration.public_status() == "closed"
+    config.auth.registration_admin_id = "u-admin"
+    config.notifications.worker_enabled = False
+    assert (await toggle(False)).json()["selected"] is False
+    changes = [e for e in events if e["action"] == "auth.registration.policy_changed"]
+    assert [e["details"]["enabled"] for e in changes] == [True, False, True, False]
+    assert all(e["actor_id"] == "u-admin" for e in changes)
+    assert code not in str(changes) and PASSWORD not in str(changes)
+    config.auth.registration_policy_dir = "relative"
+    assert (await toggle(True)).status_code == 503
+
+
+@pytest.mark.usefixtures("simulated_signup_delivery")
+async def test_failed_resend_keeps_prior_code(client, security_env, monkeypatch):
+    from fastapi import HTTPException
+    from sentinelwatch_backend.security import mailbox
+
+    security_env.config.auth.self_registration_enabled = True
+    now = 1800000000
+    monkeypatch.setattr(mailbox, "time", SimpleNamespace(time=lambda: now))
+    sent = []
+
+    async def send(email, code, scope):
+        if sent:
+            raise HTTPException(503, "Queue unavailable")
+        sent.append(code)
+
+    monkeypatch.setattr(mailbox, "deliver", send)
+    path = "/api/v1/auth/register"
+    body = {"email": "fresh@example.com", "password": PASSWORD, "username": "fresh"}
+    assert (await client.post(path + "/code", json=body)).status_code == 202
+    now += 61
+    assert (await client.post(path + "/code", json=body)).status_code == 503
+    body["verification_code"] = sent[0]
+    assert (await client.post(path, json=body)).status_code == 201

@@ -279,6 +279,8 @@ class AuthConfig(BaseModel):
     # Public sign-up stays off in every environment unless explicitly enabled.
     # Demo deployments can set SW_BACKEND_AUTH__SELF_REGISTRATION_ENABLED=true.
     self_registration_enabled: bool = False
+    registration_admin_id: str = ""
+    registration_policy_dir: str = ""
     # Refresh cookie SameSite policy. Use "none" only when the dashboard is
     # hosted on a different site (for example Vercel) from the API (Render).
     refresh_cookie_samesite: str = "strict"

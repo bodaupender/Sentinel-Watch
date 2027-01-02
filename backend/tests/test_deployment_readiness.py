@@ -806,6 +806,7 @@ async def test_registration_requires_explicit_opt_in_outside_debug(
     assert "Self-registration is disabled" in response.json()["detail"]
 
 
+@pytest.mark.usefixtures("simulated_signup_delivery")
 async def test_registration_and_login_work_with_demo_opt_in(migrated_sqlite_config, monkeypatch):
     from sentinelwatch_backend.security import mailbox
     delivered = []

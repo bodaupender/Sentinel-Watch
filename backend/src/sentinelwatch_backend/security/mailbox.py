@@ -87,7 +87,10 @@ async def deliver(email, code, scope):
     if row is None or row.status == "suppressed":
         logger.warning("verification_email_not_queued", reason=getattr(row, "last_error", None))
         raise HTTPException(503, "Verification delivery failed. Retry in one minute.")
-    await db.commit()
+    return row
+
+
+def _audit_queued(row, scope):
     audit_log(
         action="notification.verification_email_queued",
         actor_type="system",
@@ -120,12 +123,19 @@ async def issue(db, request, email, scope):
         raise HTTPException(
             429, "Wait one minute before requesting a new code.", headers={"Retry-After": "60"}
         )
-    await db.commit()
+    # Keep the replacement challenge and its durable outbox message atomic.
+    # A failed resend must leave the last usable code intact.
     token = _current_db.set(db)
     try:
-        await deliver(email, code, scope)
+        row = await deliver(email, code, scope)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
     finally:
         _current_db.reset(token)
+    if row is not None:
+        _audit_queued(row, scope)
     logger.info("mailbox_challenge_sent", purpose=scope.split(":")[0])
     return {"detail": "Check your inbox. Use the newest code within 15 minutes."}
 

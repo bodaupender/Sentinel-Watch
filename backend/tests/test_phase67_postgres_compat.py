@@ -120,6 +120,7 @@ def _client(app):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("simulated_signup_delivery")
 async def test_isolated_postgres_auth_email_invitation_and_outbox_flow(pg_env):
     app = pg_env["app"]
     factory = pg_env["factory"]

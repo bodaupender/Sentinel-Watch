@@ -30,7 +30,7 @@ from .api.v1.organizations import router as organizations_router
 from .api.v1.notifications import router as notifications_router
 from .api.v1.events import router as events_router
 from .api.v1.investigations import router as investigations_router
-from .logging import get_logger, setup_logging, setup_audit_logging
+from .logging import audit_log, get_logger, setup_logging, setup_audit_logging
 from .observability import RequestObservabilityMiddleware
 from .retention import RetentionScheduler
 from .storage import router as storage_router
@@ -365,6 +365,7 @@ def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
         allow_credentials=config.cors.allow_credentials,
         allow_methods=config.cors.allowed_methods_list,
         allow_headers=config.cors.allowed_headers_list,
+        expose_headers=["Retry-After"],
     )
 
     import os
@@ -389,6 +390,14 @@ def create_app(config: Optional[BackendConfig] = None) -> FastAPI:
             path=request.url.path,
             tls_enabled=bool(config.tls.enabled or config.tls.terminated_by_proxy),
         )
+        if (
+            request.method == "POST" and response.status_code >= 400
+            and request.url.path in {"/api/v1/auth/register", "/api/v1/auth/register/code"}
+        ):
+            audit_log(
+                action="auth.registration.rejected", actor_type="anonymous", actor_id="signup",
+                result="failure", details={"path": request.url.path, "status": response.status_code},
+            )
         # Token-bearing authentication responses must not be stored anywhere.
         cache_control = cache_control_for_path(request.url.path)
         if cache_control and "cache-control" not in response.headers:

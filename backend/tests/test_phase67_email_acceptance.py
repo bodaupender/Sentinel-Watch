@@ -188,6 +188,7 @@ async def _login(client, username: str, password: str = PASSWORD):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("simulated_signup_delivery")
 async def test_registration_policy_signup_code_hashing_and_cookie_flags(email_env):
     app, config, factory = email_env["app"], email_env["config"], email_env["factory"]
     async with _client(app) as client:
@@ -1166,6 +1167,7 @@ async def test_invitation_security_guards_and_role_boundaries(email_env):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("simulated_signup_delivery")
 async def test_auth_rate_limit_bucket_and_mailbox_attempt_budget(email_env):
     app, config, factory = email_env["app"], email_env["config"], email_env["factory"]
     # Add a dedicated low-budget app to exercise the ASGI rate-limit middleware.

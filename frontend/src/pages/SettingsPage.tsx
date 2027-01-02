@@ -1,3 +1,4 @@
+import { RegistrationSettings } from '@components/RegistrationSettings'
 import { MailboxCode } from '@components/MailboxCode'
 import { useEffect, useMemo, useState } from 'react'
 import { Bell, Copy, KeyRound, Monitor, Moon, Palette, Server, Shield, Sun, User, UserPlus, Users } from 'lucide-react'
@@ -494,6 +495,7 @@ export function SettingsPage() {
 
         {isAdmin && (
           <TabsContent value="admin" className="space-y-4">
+            {user?.can_manage_registration && <RegistrationSettings userId={user.id} />}
             <Card>
               <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>

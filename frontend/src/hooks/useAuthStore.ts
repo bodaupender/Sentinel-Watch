@@ -8,6 +8,7 @@ interface User {
   email: string
   email_verified_at?: string | null
   managed_creation_enabled?: boolean
+  can_manage_registration?: boolean
   full_name?: string
   role: 'admin' | 'analyst' | 'viewer' | 'agent'
   mfa_enabled: boolean
