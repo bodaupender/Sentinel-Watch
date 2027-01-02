@@ -43,7 +43,19 @@ Extract the approved release ZIP (or use a trusted reviewed checkout) and open P
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-What `install.ps1` does:
+On an already managed machine the launcher detects the `SentinelWatch-Backend-Local` task or `SentinelWatchAgent` service. The default install command then skips reinstallation and runs the dashboard in the foreground. This path requires an existing local HTTPS backend. A remote agent alone does not provide one. A stopped or unhealthy backend is reported without launching a replacement. The explicit `-SkipStart` option still performs dependency installation, so avoid it during normal operation.
+
+For a managed backend, run the dashboard directly from the repository root.
+
+```powershell
+node .\scripts\SentinelWatch-Local.mjs
+```
+
+The launcher checks HTTPS on 127.0.0.1 port 8001 using the public root at `C:\ProgramData\Cloudflared\certs\sentinelwatch-root-ca.pem`. To use another approved public CA file, set `$env:SW_LOCAL_CA_FILE` to its full PEM path first. If dashboard dependencies are missing, use `npm ci` inside `frontend` and return to the root. No new agent or API process is created. The proxy uses the verified loopback backend even if a hosted API URL exists in the frontend environment. Open the printed login URL. Ctrl+C stops the foreground dashboard. The script reports only a possible cause from the previous launcher log, which may be stale.
+
+For an installation without Windows registrations, use `scripts\start.ps1 -UseExistingHttps` to select the same path explicitly.
+
+On a fresh standalone development PC, `install.ps1` performs the following steps.
 
 - Creates `backend\.venv` and installs backend dependencies with the SQLite extra.
 - Creates `agent\.venv` and installs Windows agent dependencies.
@@ -71,7 +83,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\stop.ps1
 ```
 
-> **Installer note:** `scripts\install.ps1` creates the agent virtual environment at `agent\.venv`. The local development launcher `scripts\start.ps1` looks for `agent\venv` and otherwise falls back to system Python. If agent startup reports missing dependencies on a clean machine, install the system-wide agent with `scripts\install-agent.ps1` (recommended for enrolled endpoints) or use the agent `.venv` Python. Never commit `.env`, virtual environments, `node_modules`, logs, or local databases.
+> **Installer note** The standalone launcher uses `agent\.venv` first and also recognizes the older `agent\venv` path. Keep local credentials, certificates and databases outside Git.
 
 ### Database choices
 

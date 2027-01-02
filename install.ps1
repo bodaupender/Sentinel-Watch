@@ -15,6 +15,14 @@ if (-not (Test-Path (Join-Path $backendDir 'pyproject.toml')) -or -not (Test-Pat
     throw 'Run this installer from the extracted SentinelWatch project folder.'
 }
 
+. (Join-Path $projectRoot 'scripts\managed-local.ps1')
+if (-not $SkipStart -and (Test-SentinelWatchManagedLocal)) {
+    # Do not reinstall packages used by live services, import .env or generate keys.
+    Write-Host 'Windows-managed installation detected. Reusing the existing runtime.'
+    & (Join-Path $projectRoot 'scripts\start.ps1') -UseExistingHttps
+    return
+}
+
 $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
 $pythonCommand = $null
 $pythonPrefix = @()

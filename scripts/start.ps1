@@ -2,7 +2,8 @@
 param(
     [string]$BackendHost = '127.0.0.1',
     [int]$BackendPort = 8001,
-    [int]$FrontendPort = 3000
+    [int]$FrontendPort = 3000,
+    [switch]$UseExistingHttps
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,6 +15,19 @@ $agentDir = Join-Path $projectRoot 'agent'
 $viteCli = Join-Path $frontendDir 'node_modules\vite\bin\vite.js'
 $node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
 $runDir = Join-Path $projectRoot '.run'
+
+. (Join-Path $PSScriptRoot 'managed-local.ps1')
+if ($UseExistingHttps -or (Test-SentinelWatchManagedLocal)) {
+    if ($BackendHost -ne '127.0.0.1') { throw 'Managed mode requires the loopback backend.' }
+    if (-not $node) { throw 'Node.js 20 or newer is required for the dashboard.' }
+    Write-Host 'Managed mode. Checking existing HTTPS backend and starting only the dashboard.'
+    Push-Location -LiteralPath $projectRoot
+    try {
+        & $node (Join-Path $PSScriptRoot 'SentinelWatch-Local.mjs') $BackendPort $FrontendPort
+        if ($LASTEXITCODE -ne 0) { throw 'Managed dashboard could not start. See the preceding check.' }
+    } finally { Pop-Location }
+    return
+}
 
 if (-not (Test-Path $backendPython)) {
     $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
@@ -66,7 +80,8 @@ foreach ($line in Get-Content -LiteralPath $envPath) {
         [Environment]::SetEnvironmentVariable('SW_BACKEND_AGENT_ENROLLMENT_TOKEN', $Matches[1].Trim(), 'Process')
     }
 }
-$agentPython = Join-Path $agentDir 'venv\Scripts\python.exe'
+$agentPython = Join-Path $agentDir '.venv\Scripts\python.exe'
+if (-not (Test-Path $agentPython)) { $agentPython = Join-Path $agentDir 'venv\Scripts\python.exe' }
 if (-not (Test-Path $agentPython)) { $agentPython = (Get-Command python.exe -ErrorAction Stop).Source }
 & $agentPython -c 'import psutil, win32evtlog, pydantic_settings, cryptography, structlog, tenacity' 2>$null
 if ($LASTEXITCODE -ne 0) {
@@ -110,6 +125,10 @@ try {
     if ($backendReady) {
         Write-Host "Backend is already healthy on port $BackendPort; reusing it." -ForegroundColor DarkGray
     } else {
+        $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        if ($listeners.Port -contains $BackendPort) {
+            throw "Port $BackendPort is occupied but the HTTP health check failed. For SentinelWatch HTTPS use -UseExistingHttps. No backend was started."
+        }
         $backendArgs = "-m uvicorn --factory --app-dir `"$(Join-Path $backendDir 'src')`" sentinelwatch_backend.main:create_app --host $BackendHost --port $BackendPort"
         $backend = Start-LoggedProcess 'backend' $backendPython $backendArgs $backendDir
         $startedProcesses += [PSCustomObject]@{ Name = 'backend'; Process = $backend }
@@ -126,7 +145,12 @@ try {
         Write-Host "Dashboard is already responding on port $FrontendPort; reusing it." -ForegroundColor DarkGray
     } else {
         $frontendArgs = "`"$viteCli`" --host 127.0.0.1 --port $FrontendPort --strictPort"
-        $frontend = Start-LoggedProcess 'frontend' $node $frontendArgs $frontendDir
+        # The standalone development backend above uses HTTP. Vite defaults to HTTPS.
+        $previousTarget = $env:VITE_DEV_API_TARGET
+        try {
+            $env:VITE_DEV_API_TARGET = "http://127.0.0.1:$BackendPort"
+            $frontend = Start-LoggedProcess 'frontend' $node $frontendArgs $frontendDir
+        } finally { $env:VITE_DEV_API_TARGET = $previousTarget }
         $startedProcesses += [PSCustomObject]@{ Name = 'frontend'; Process = $frontend }
         for ($i = 0; $i -lt 30; $i++) {
             if (Test-HttpEndpoint "http://127.0.0.1:$FrontendPort/") { $frontendReady = $true; break }
